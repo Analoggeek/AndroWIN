@@ -26,6 +26,7 @@ import com.androwin.core.hardware.HardwareReport
 import com.androwin.core.vm.VmController
 import com.androwin.ui.DesktopViewerScreen
 import com.androwin.ui.DisplaySession
+import com.androwin.ui.EngineSetupScreen
 import com.androwin.ui.InstallationWizard
 import com.androwin.ui.IsoLibraryScreen
 import com.androwin.ui.PerformanceMonitorScreen
@@ -92,6 +93,7 @@ fun AndroWinApp(scanner: HardwareScanner) {
                     MenuButton("Virtual machines") { screen = Screen.VMS }
                     MenuButton("Desktop viewer") { screen = Screen.DESKTOP }
                     Text("Monitor & maintain", style = MaterialTheme.typography.titleMedium)
+                    MenuButton("Engine setup (download & verify)") { screen = Screen.ENGINE }
                     MenuButton("Performance monitor") { screen = Screen.PERF }
                     MenuButton("Storage") { screen = Screen.STORAGE }
                     MenuButton("ISO library") { screen = Screen.ISOS }
@@ -143,13 +145,18 @@ fun AndroWinApp(scanner: HardwareScanner) {
                     SettingsScreen()
                     MenuButton("Back to dashboard") { screen = Screen.DASHBOARD }
                 }
+
+                Screen.ENGINE -> {
+                    EngineSetupScreen()
+                    MenuButton("Back to dashboard") { screen = Screen.DASHBOARD }
+                }
             }
         }
     }
 }
 
 private enum class Screen {
-    DASHBOARD, WIZARD, VMS, DESKTOP, PERF, STORAGE, ISOS, TROUBLE, SETTINGS
+    DASHBOARD, WIZARD, VMS, DESKTOP, PERF, STORAGE, ISOS, TROUBLE, SETTINGS, ENGINE
 }
 
 @Composable

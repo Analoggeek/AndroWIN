@@ -50,6 +50,21 @@ Full guide: [docs/BUILD.md](docs/BUILD.md).
 4. `scripts/build-android.sh` — assemble the APK with the native engine wired via JNI.
 5. `scripts/package-apk.sh` — signed release APK / AAB + engine package with SHA-256 manifest.
 
+## Current status (0.1.0 — code complete through Milestone 4 scope)
+
+| Area | State |
+| --- | --- |
+| Native engine (QEMU lifecycle, QMP, argv builder) | ✅ implemented, host-tested |
+| Display bridge (RFB/VNC client → Android Bitmap) | ✅ implemented, host-tested |
+| Input bridge (touch/keyboard/wheel → QMP + RFB) | ✅ implemented, host-tested |
+| ISO detection (ISO 9660/El Torito/PE) | ✅ implemented, host-tested |
+| Snapshots, SMB shared folders, audio pipe | ✅ implemented, host-tested |
+| Security (SHA-256 manifest verification) | ✅ implemented, host-tested |
+| Diagnostics engine (KVM/engine/firmware/storage) | ✅ implemented, host-tested |
+| Android UI — all 12 planned screens | ✅ implemented |
+| Host test suites (`tests/native/run_tests.sh`) | ✅ 248 checks, 0 failures (CI) |
+| **Physical-device validation (engine build + Windows boot)** | ⏳ requires build host + phone — see [docs/RELEASE.md](docs/RELEASE.md) |
+
 ## Development roadmap
 
 Six milestones — details in [docs/ROADMAP.md](docs/ROADMAP.md):
