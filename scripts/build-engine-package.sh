@@ -101,15 +101,30 @@ build_zlib() {
 build_libffi() {
   [ -f "${DEPS}/.stamp-libffi" ] && { echo "==> libffi (cached)"; return; }
   echo "==> libffi"
-  # The git tag tarball has configure.ac only (no generated configure), and
-  # GitHub release-asset downloads get rate-limited (HTTP 618) on shared
-  # runners — so fetch the tag tarball and always bootstrap with autoreconf.
-  fetch "https://codeload.github.com/libffi/libffi/tar.gz/refs/tags/v3.4.6" \
-    "${SRC}/libffi.tar.gz" 1 "${SRC}/libffi"
-  cd "${SRC}/libffi"
-  if [ ! -f configure ]; then
-    autoreconf -fiv
+  # The release asset ships autotools-generated configure (the git tag
+  # tarball does not, and libtool 2.5 broke regenerating it). Direct asset
+  # URLs get rate-limited (HTTP 618) on shared runners, so prefer the
+  # authenticated gh api download when a token is available.
+  local tarball="${SRC}/libffi.tar.gz"
+  if [ ! -f "${tarball}" ]; then
+    if command -v gh >/dev/null 2>&1 && [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
+      echo "==> fetching libffi 3.4.6 (gh api release asset)"
+      local asset_id
+      asset_id="$(gh api "repos/libffi/libffi/releases/tags/v3.4.6" \
+        --jq '.assets[] | select(.name == "libffi-3.4.6.tar.gz") | .id')"
+      gh api "repos/libffi/libffi/releases/assets/${asset_id}" \
+        -H "Accept: application/octet-stream" > "${tarball}"
+    else
+      echo "==> fetching libffi 3.4.6 (release asset URL)"
+      curl -fsSL --retry 6 --retry-all-errors --retry-delay 15 \
+        "https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz" \
+        -o "${tarball}"
+    fi
   fi
+  mkdir -p "${SRC}/libffi"
+  rm -rf "${SRC}/libffi"/*
+  tar -xf "${tarball}" -C "${SRC}/libffi" --strip-components=1
+  cd "${SRC}/libffi"
   ./configure --host=aarch64-linux-android --prefix="${DEPS}" \
     --disable-docs --disable-multi-os-directory --disable-shared --enable-static
   make -j "${JOBS}"
