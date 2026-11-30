@@ -51,6 +51,7 @@ fetch() {
 }
 
 # ---------------------------------------------------------------- deps ----
+mkdir -p "${OUT}" "${DEPS}" "${SRC}"
 export PKG_CONFIG_LIBDIR="${DEPS}/lib/pkgconfig"
 export PKG_CONFIG_PATH="${DEPS}/lib/pkgconfig"
 CROSS_FILE="${SRC}/android-cross.ini"
