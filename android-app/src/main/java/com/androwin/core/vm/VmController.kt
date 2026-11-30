@@ -56,7 +56,7 @@ class VmController {
     /** Live status from the native engine (JSON). */
     fun status(vmId: Int): JSONObject = try {
         JSONObject(NativeEngine.getVmStatus(vmId))
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
         Log.e(TAG, "status query failed", e)
         JSONObject().put("state", "unknown")
     }

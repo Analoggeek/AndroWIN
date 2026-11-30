@@ -55,7 +55,7 @@ class IsoDetector(private val context: Context) {
 
         val json = try {
             JSONObject(NativeEngine.inspectIso(privateCopy.absolutePath))
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             JSONObject()
         }
 

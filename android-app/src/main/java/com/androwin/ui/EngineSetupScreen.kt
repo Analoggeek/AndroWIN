@@ -99,7 +99,7 @@ fun EngineSetupScreen() {
                         } else {
                             "REJECTED — package failed verification and was removed.\n${status.details}"
                         }
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         result = "Engine setup failed: ${e.message}"
                     }
                     busy = false

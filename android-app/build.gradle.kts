@@ -24,7 +24,13 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++20")
-                arguments += listOf("-DANDROID_STL=c++_shared")
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    // 16 KB page-size devices (Android 15+): without this the
+                    // native library fails to dlopen and every engine call
+                    // crashes. NDK r27 honours this flag; r28+ aligns always.
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+                )
             }
         }
     }

@@ -9,8 +9,20 @@ package com.androwin.core.engine
  */
 object NativeEngine {
 
+    /**
+     * True when libandrowin.so loaded successfully. When false every native
+     * call throws — callers must catch [Throwable] (Errors such as
+     * UnsatisfiedLinkError are not Exceptions).
+     */
+    val available: Boolean
+
     init {
-        System.loadLibrary("androwin")
+        available = try {
+            System.loadLibrary("androwin")
+            true
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     /** Validate engine availability, load configuration, init logging. */

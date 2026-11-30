@@ -29,7 +29,7 @@ class PerformanceMonitor {
     /** Host-side telemetry straight from the native /proc sampler. */
     fun hostSample(): JSONObject = try {
         JSONObject(NativeEngine.samplePerformance(-1))
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
         JSONObject()
     }
 
@@ -47,7 +47,7 @@ class PerformanceMonitor {
             vmUptimeSeconds = json.optLong("uptime_seconds", 0),
             backend = json.optString("backend", "unknown")
         )
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
         null
     }
 

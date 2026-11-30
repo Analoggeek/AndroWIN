@@ -2,6 +2,26 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [Unreleased] — 0.3.0 (Crash hardening, UI redesign, root website)
+
+### Fixed
+- **App-crash hardening (root-cause sweep)**: all engine/UI error handling now
+  catches `Throwable` (Errors such as `UnsatisfiedLinkError`/`NoClassDefFoundError`
+  were previously uncaught → app died on any engine touch); JNI names+signatures
+  audited 1:1 against the Kotlin facade (34/34 verified); screen-level error
+  boundary keeps the app alive and shows an honest error card
+- **16 KB page-size support** (`ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`): the
+  native library now dlopens on Android 15/16 devices with 16 KB pages, where
+  unaligned libraries fail to load (a likely real-device crash cause)
+
+### Changed
+- **UI redesign**: full design system (brand palette, shapes, typography),
+  professional dashboard with sectioned feature cards, app header with back
+  navigation, desktop viewer no longer embedded in a scroll container
+- **New launcher icon** (generated adaptive icon glyph + brand background)
+- **Website moved to repository root** (`site/` folder removed), landscape
+  hero visual (phone in landscape running Windows 11), favicon added
+
 ## [Unreleased] — 0.2.0 (Resource governance, physical input, release pipeline)
 
 ### Added
