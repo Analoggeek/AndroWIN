@@ -44,6 +44,14 @@ jobs:
           ndk-version: r27c
           add-to-path: false
 
+      - name: Cache engine deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            native-engine/out/deps
+            native-engine/out/src
+          key: engine-deps-${{ hashFiles('scripts/build-engine-package.sh') }}
+
       - name: Build engine package
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
