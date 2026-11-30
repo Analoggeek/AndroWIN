@@ -74,7 +74,7 @@ cpp = '${CXX}'
 ar = '${AR}'
 ranlib = '${RANLIB}'
 strip = '${STRIP}'
-pkg-config = '${PKGCONF_STATIC}'
+pkgconfig = '${PKGCONF_STATIC}'
 
 [host_machine]
 system = 'android'
