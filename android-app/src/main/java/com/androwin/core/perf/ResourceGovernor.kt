@@ -28,6 +28,7 @@ class ResourceGovernor(
         val vmCpuPercent: Double = 0.0,
         val memAvailablePercent: Double = 100.0,
         val thermalC: Double = -1.0,
+        val budgetPercent: Int = 85,
         val note: String = "idle"
     ) {
         val active: Boolean get() = throttlePercent > 0 || balloonMb > 0
@@ -112,6 +113,7 @@ class ResourceGovernor(
             vmCpuPercent = vmCpu,
             memAvailablePercent = memAvailPct,
             thermalC = thermal,
+            budgetPercent = budgetPercent.toInt(),
             note = if (notes.isEmpty()) "within budget" else notes.joinToString("; ")
         )
         return state

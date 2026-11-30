@@ -80,10 +80,10 @@ class VmForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(vmId: Int): Notification =
+    private fun buildNotification(vmId: Int, governor: String = "perf guard: watching"): Notification =
         Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("AndroWIN VM running")
-            .setContentText("VM #$vmId is active. Tap to return to the desktop.")
+            .setContentText("VM #$vmId is active — $governor")
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setOngoing(true)
             .build()
@@ -92,5 +92,6 @@ class VmForegroundService : Service() {
         const val CHANNEL_ID = "androwin_vm"
         const val NOTIFICATION_ID = 1
         const val EXTRA_VM_ID = "vm_id"
+        const val EXTRA_VM_RAM_MB = "vm_ram_mb"
     }
 }

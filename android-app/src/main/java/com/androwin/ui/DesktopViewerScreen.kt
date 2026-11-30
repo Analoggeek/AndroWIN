@@ -28,11 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import android.view.KeyEvent as AndroidKeyEvent
-import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -127,9 +123,10 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
                     AndroidKeyEvent.KEYCODE_VOLUME_DOWN,
                     AndroidKeyEvent.KEYCODE_POWER -> return@onPreviewKeyEvent false
                 }
-                if (ev.type != KeyEventType.KeyDown && ev.type != KeyEventType.KeyUp)
+                val action = nke.action
+                if (action != AndroidKeyEvent.ACTION_DOWN && action != AndroidKeyEvent.ACTION_UP)
                     return@onPreviewKeyEvent false
-                val down = ev.type == KeyEventType.KeyDown
+                val down = action == AndroidKeyEvent.ACTION_DOWN
                 val sym = if (down) {
                     val ch = nke.unicodeChar
                     when {
@@ -204,29 +201,26 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
                         }
                     )
                 }
-                // Mouse scroll wheel -> RFB wheel buttons (8 = up, 16 = down).
-                .onPointerEvent(PointerEventType.Scroll) { change ->
-                    val w = session.frameWidth()
-                    val h = session.frameHeight()
-                    if (w > 0 && h > 0 && viewSize.width > 0) {
-                        val gx = (change.position.x * w / viewSize.width).toInt()
-                        val gy = (change.position.y * h / viewSize.height).toInt()
-                        val btn = if (change.changes[0].scrollDelta.y > 0) 0x08 else 0x10
-                        session.pointer(gx, gy, btn)
-                        session.pointer(gx, gy, 0x00)
-                    }
-                }
-                // Mouse hover (no button held): keep the remote cursor under it.
-                .onPointerEvent(PointerEventType.Move) { change ->
-                    if (!change.changes[0].pressed) {
-                        val w = session.frameWidth()
-                        val h = session.frameHeight()
-                        if (w > 0 && h > 0 && viewSize.width > 0) {
-                            session.pointer(
-                                (change.position.x * w / viewSize.width).toInt(),
-                                (change.position.y * h / viewSize.height).toInt(),
-                                0x00
-                            )
+                // Mouse: scroll wheel -> RFB wheel buttons (8 = up, 16 = down),
+                // hover (no button) -> keep the remote cursor under the pointer.
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val c = ev.changes[0]
+                            val w = session.frameWidth()
+                            val h = session.frameHeight()
+                            if (w > 0 && h > 0 && viewSize.width > 0) {
+                                val gx = (c.position.x * w / viewSize.width).toInt()
+                                val gy = (c.position.y * h / viewSize.height).toInt()
+                                if (c.scrollDelta.y != 0f) {
+                                    val btn = if (c.scrollDelta.y > 0) 0x08 else 0x10
+                                    session.pointer(gx, gy, btn)
+                                    session.pointer(gx, gy, 0x00)
+                                } else if (!c.pressed) {
+                                    session.pointer(gx, gy, 0x00)
+                                }
+                            }
                         }
                     }
                 }

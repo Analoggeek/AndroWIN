@@ -40,8 +40,10 @@ class DownloadManager {
 
         val archive = File(targetDir, "engine-package.bin")
         try {
-            URL(packageUrl).openConnection().use { conn ->
-                conn as HttpURLConnection
+            // java.net.URLConnection is not AutoCloseable on Android — close
+            // the connection explicitly instead of using the use{} scope.
+            val conn = URL(packageUrl).openConnection() as HttpURLConnection
+            try {
                 conn.connectTimeout = 15_000
                 conn.readTimeout = 60_000
                 if (conn.responseCode != 200) {
@@ -50,6 +52,8 @@ class DownloadManager {
                 conn.inputStream.use { input ->
                     archive.outputStream().use { output -> input.copyTo(output) }
                 }
+            } finally {
+                conn.disconnect()
             }
         } catch (e: Exception) {
             Log.e(TAG, "engine download failed", e)
