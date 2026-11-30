@@ -62,7 +62,7 @@ Full guide: [docs/BUILD.md](docs/BUILD.md).
 | Security (SHA-256 manifest verification) | ✅ implemented, host-tested |
 | Diagnostics engine (KVM/engine/firmware/storage) | ✅ implemented, host-tested |
 | Android UI — all 12 planned screens | ✅ implemented |
-| Host test suites (`tests/native/run_tests.sh`) | ✅ 248 checks, 0 failures (CI) |
+| Host test suites (`tests/native/run_tests.sh`) | ✅ 257 checks, 0 failures (CI) |
 | **Physical-device validation (engine build + Windows boot)** | ⏳ requires build host + phone — see [docs/RELEASE.md](docs/RELEASE.md) |
 
 ## Development roadmap
