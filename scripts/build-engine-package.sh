@@ -119,6 +119,13 @@ build_glib() {
   echo "==> glib"
   fetch "https://codeload.github.com/GNOME/glib/tar.gz/refs/tags/2.78.6" \
     "${SRC}/glib.tar.gz" 1 "${SRC}/glib"
+  # glib's gvdb is a git submodule — codeload tarballs ship it as an empty
+  # dir and meson then refuses ("Subproject exists but has no meson.build").
+  # Populate it from the exact commit gvdb.wrap pins.
+  fetch "https://codeload.github.com/GNOME/gvdb/tar.gz/0854af0fdb6d527a8d1999835ac2c5059976c210" \
+    "${SRC}/gvdb.tar.gz" 1 "${SRC}/gvdb"
+  rm -rf "${SRC}/glib/subprojects/gvdb"
+  cp -r "${SRC}/gvdb" "${SRC}/glib/subprojects/gvdb"
   meson setup "${SRC}/glib-build" "${SRC}/glib" \
     --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
     --libdir lib -Dbuildtype=release \
