@@ -139,7 +139,9 @@ build_glib() {
 
 build_pixman() {
   echo "==> pixman"
-  fetch "https://gitlab.freedesktop.org/pixman/-/archive/pixman-0.43.4/pixman-pixman-0.43.4.tar.gz" \
+  # gitlab.freedesktop.org archives are bot-filtered; use a tagged GitHub
+  # mirror of the official repo instead (identical tree, has meson.build).
+  fetch "https://codeload.github.com/sailfishos-mirror/pixman/tar.gz/refs/tags/pixman-0.43.4" \
     "${SRC}/pixman.tar.gz" 1 "${SRC}/pixman"
   meson setup "${SRC}/pixman-build" "${SRC}/pixman" \
     --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
