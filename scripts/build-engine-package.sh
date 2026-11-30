@@ -88,11 +88,13 @@ build_libffi() {
   echo "==> libffi"
   fetch "https://codeload.github.com/libffi/libffi/tar.gz/refs/tags/v3.4.6" \
     "${SRC}/libffi.tar.gz" 1 "${SRC}/libffi"
-  meson setup "${SRC}/libffi-build" "${SRC}/libffi" \
-    --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
-    --libdir lib -Dbuildtype=release -Dtests=false -Ddefault_library=shared
-  ninja -C "${SRC}/libffi-build" -j "${JOBS}"
-  ninja -C "${SRC}/libffi-build" install
+  # libffi 3.4.x is autotools-only (no meson.build in the release tarball).
+  cd "${SRC}/libffi"
+  ./configure --host=aarch64-linux-android --prefix="${DEPS}" \
+    --disable-docs --disable-multi-os-directory --enable-shared --enable-static
+  make -j "${JOBS}"
+  make install
+  cd "${ROOT}"
 }
 
 build_pcre2() {
@@ -115,9 +117,10 @@ build_glib() {
   meson setup "${SRC}/glib-build" "${SRC}/glib" \
     --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
     --libdir lib -Dbuildtype=release \
-    -Dtests=false -Dgtk_doc=false -Dintrospection=disabled \
-    -Dselinux=disabled -Dlibmount=disabled -Dman-pages=disabled \
-    -Ddtrace=false -Dsystemtap=disabled -Diconv=libc -Ddefault_library=shared
+    -Dtests=false -Dgtk_doc=false -Dinstalled_tests=false \
+    -Dselinux=disabled -Dlibmount=disabled -Dman=false \
+    -Ddtrace=false -Dsystemtap=false -Dsysprof=disabled -Dlibelf=disabled \
+    -Dnls=disabled -Ddefault_library=shared
   ninja -C "${SRC}/glib-build" -j "${JOBS}"
   ninja -C "${SRC}/glib-build" install
 }
