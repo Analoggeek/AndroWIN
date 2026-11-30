@@ -58,6 +58,14 @@ export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin
 
 - Source: pinned QEMU release (see `native-engine/README.md`), built from
   `native-engine/qemu/`.
+- **Configure flags are validated against the pinned QEMU source**
+  (`configure` + `scripts/meson-buildoptions.sh`). QEMU rejects unknown
+  options with `ERROR: unknown option` — notably there is no
+  `--meson-cross-file`; QEMU generates its own `config-meson.cross` from
+  `--cross-prefix/--cc/--cxx/--extra-cflags/--extra-ldflags` (the Android
+  sysroot/API-level flags travel through `--extra-cflags/--extra-ldflags`;
+  see `native-engine/meson/android-aarch64-cross.txt.in` for the equivalent
+  meson settings).
 - Host ABI: `arm64-v8a` (one host package contains **all** guest targets).
 - Guest targets: `aarch64-softmmu`, `x86_64-softmmu`, `i386-softmmu`.
 - **Critical:** a desktop `./configure && ninja` command does *not* produce

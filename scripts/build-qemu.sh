@@ -47,24 +47,21 @@ if [ ! -x "${CC}" ]; then
   exit 1
 fi
 
-# 3) Meson cross file (Bionic) --------------------------------------------
-# The template in native-engine/meson/ encodes the Android cross-compilation
-# settings; substitute the pinned NDK toolchain and generate build-android/cross.ini.
+# 3) Configure ------------------------------------------------------------
+# Flags validated against the pinned QEMU source (configure +
+# scripts/meson-buildoptions.sh) — do NOT invent flags: QEMU's configure
+# rejects unknown options with "ERROR: unknown option".
+#
+# QEMU generates its own meson cross file (config-meson.cross) from
+# --cross-prefix/--cc/--cxx and embeds EXTRA_CFLAGS/EXTRA_LDFLAGS in it,
+# including the [host_machine] section. The Android/Bionic settings
+# (sysroot, API level, PIC) are delivered through --extra-cflags/--extra-ldflags.
+# The repo's Android compatibility patches (for host APIs Bionic lacks) apply
+# on top of the pinned QEMU tag and are validated in Milestone 1 (docs/BUILD.md).
 SYSROOT="${TOOLCHAIN}/sysroot"
-CROSS_INI="${ROOT}/native-engine/build-android/cross.ini"
-mkdir -p "${ROOT}/native-engine/build-android"
-sed -e "s|@NDK_CC@|${CC}|g" \
-    -e "s|@NDK_CXX@|${CXX}|g" \
-    -e "s|@NDK_TOOLCHAIN@|${TOOLCHAIN}|g" \
-    -e "s|@NDK_SYSROOT@|${SYSROOT}|g" \
-    -e "s|@API_LEVEL@|${API_LEVEL}|g" \
-    "${ROOT}/native-engine/meson/android-aarch64-cross.txt.in" > "${CROSS_INI}"
-echo "==> Generated Meson cross file: ${CROSS_INI}"
+ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -D__ANDROID_API__=${API_LEVEL}"
+ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC"
 
-# 4) Configure ------------------------------------------------------------
-# QEMU uses Meson+Ninja; the cross file provides the Bionic toolchain. The
-# repo's Android compatibility patches (for host APIs Bionic lacks) apply on
-# top of the pinned QEMU tag and are validated in Milestone 1 (docs/BUILD.md).
 cd "${QEMU_SRC}"
 rm -rf build-android && mkdir -p build-android && cd build-android
 
@@ -72,7 +69,8 @@ rm -rf build-android && mkdir -p build-android && cd build-android
   --cross-prefix="${API_TAG}-" \
   --cc="${CC}" \
   --cxx="${CXX}" \
-  --meson-cross-file="${CROSS_INI}" \
+  --extra-cflags="${ANDROID_CFLAGS}" \
+  --extra-ldflags="${ANDROID_LDFLAGS}" \
   --target-list=aarch64-softmmu,x86_64-softmmu,i386-softmmu \
   --enable-tcg \
   --disable-kvm \
@@ -84,10 +82,10 @@ rm -rf build-android && mkdir -p build-android && cd build-android
   --disable-tools \
   --prefix=/opt/androwin
 
-# 5) Build ----------------------------------------------------------------
+# 4) Build ----------------------------------------------------------------
 ninja -v
 
-# 6) Stage ----------------------------------------------------------------
+# 5) Stage ----------------------------------------------------------------
 mkdir -p "${OUT}"
 for bin in qemu-system-aarch64 qemu-system-x86_64 qemu-system-i386; do
   [ -f "${bin}" ] && cp -v "${bin}" "${OUT}/"
