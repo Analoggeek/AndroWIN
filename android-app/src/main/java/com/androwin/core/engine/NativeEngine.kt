@@ -97,4 +97,9 @@ object NativeEngine {
     external fun displayGetFrame(out: IntArray): Boolean
     external fun displayPointer(x: Int, y: Int, buttons: Byte): Boolean
     external fun displayKey(down: Boolean, keysym: Int): Boolean
+
+    /** Clipboard bridge: app -> guest (RFB ClientCutText). */
+    external fun displayClipboardSet(text: String): Boolean
+    /** Guest -> app: returns the pending ServerCutText, "" when none. */
+    external fun displayClipboardTake(): String
 }

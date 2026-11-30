@@ -102,7 +102,13 @@ def handle(conn: socket.socket, width: int, height: int, do_shift: bool) -> None
         elif msg_type == 6:              # ClientCutText
             header = recv_exact(conn, 7)
             length = struct.unpack(">I", header[3:7])[0]
-            recv_exact(conn, length)
+            text = recv_exact(conn, length)
+            # Echo it back as ServerCutText so the client's capture path
+            # can be tested end-to-end (clipboard loopback).
+            # ServerCutText: type(1)=3, padding(3), length(4 BE), text.
+            conn.sendall(bytes((3, 0, 0, 0)))
+            conn.sendall(struct.pack(">I", length))
+            conn.sendall(text)
         else:
             return
 

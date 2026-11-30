@@ -291,6 +291,9 @@ bool RfbClient::processServerMessages(int timeoutMs, std::vector<RfbRect>& dirty
                 if (len > 1u << 24) { close(); return false; }
                 std::vector<uint8_t> text(len);
                 if (len && !recvAll(text.data(), len)) { close(); return false; }
+                clipboard_.assign(text.begin(), text.end());
+                clipboardDirty_ = true;
+                handledAny = true; // new data arrived (guest clipboard)
                 break;
             }
             default:
@@ -325,6 +328,20 @@ uint32_t RfbClient::keysymFromUnicode(uint32_t codepoint) {
     // For Latin-1 and ASCII the keysym equals the codepoint (X11 convention).
     if (codepoint >= 0x20 && codepoint <= 0xFF) return codepoint;
     return 0; // unmapped
+}
+
+bool RfbClient::sendClipboardText(const std::string& text) {
+    if (fd_ < 0) return false;
+    if (text.size() > (1u << 24)) return false;
+    uint8_t hdr[8] = {0};
+    hdr[0] = 6; // ClientCutText
+    put32(hdr + 4, (uint32_t)text.size());
+    return sendAll(hdr, 8) && sendAll(text.data(), text.size());
+}
+
+std::string RfbClient::takeClipboard() {
+    clipboardDirty_ = false;
+    return clipboard_;
 }
 
 } // namespace androwin

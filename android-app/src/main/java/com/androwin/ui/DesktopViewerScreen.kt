@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -57,6 +58,7 @@ private const val KEY_ENTER = 0xFF0D
  */
 @Composable
 fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
+    val context = LocalContext.current
     var frame by remember { mutableStateOf<ImageBitmap?>(null) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     var status by remember { mutableStateOf("Connecting to VM display…") }
@@ -65,9 +67,13 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
         onDispose { session.close() }
     }
 
-    // Render loop: request updates and pull frames while the screen is visible.
+    // Render loop: request updates, pull frames, and sync the clipboard in
+    // both directions (Android <-> guest) while the screen is visible.
     LaunchedEffect(Unit) {
+        val clipManager = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+            as android.content.ClipboardManager
         var incremental = false
+        var lastSynced = ""
         while (isActive) {
             session.requestUpdate(incremental)
             val bmp = session.frame()
@@ -76,6 +82,26 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
                 status = "Live — ${session.frameWidth()}x${session.frameHeight()}"
                 incremental = true
             }
+
+            // Guest -> app (RFB ServerCutText)
+            val fromGuest = session.takeClipboard()
+            if (fromGuest.isNotEmpty() && fromGuest != lastSynced) {
+                lastSynced = fromGuest
+                clipManager.setPrimaryClip(
+                    android.content.ClipData.newPlainText("AndroWIN", fromGuest)
+                )
+            }
+
+            // App -> guest (RFB ClientCutText)
+            val clip = clipManager.primaryClip
+            val localText = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(context).toString()
+            } else ""
+            if (localText.isNotEmpty() && localText != lastSynced) {
+                lastSynced = localText
+                session.setClipboard(localText)
+            }
+
             delay(33) // ~30 FPS target; real frames only
         }
     }

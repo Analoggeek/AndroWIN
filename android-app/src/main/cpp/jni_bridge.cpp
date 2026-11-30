@@ -239,4 +239,19 @@ Java_com_androwin_core_engine_NativeEngine_displayKey(
     return g_display.sendKey(down == JNI_TRUE, (uint32_t)keysym) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayClipboardSet(
+    JNIEnv* env, jobject, jstring text) {
+    return g_display.sendClipboardText(jstringToStd(env, text)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayClipboardTake(JNIEnv* env, jobject) {
+    std::string text;
+    if (g_display.hasClipboardUpdate()) {
+        text = g_display.takeClipboard();
+    }
+    return env->NewStringUTF(text.c_str());
+}
+
 } // extern "C"

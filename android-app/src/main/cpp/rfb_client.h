@@ -51,6 +51,12 @@ public:
     bool sendPointer(int x, int y, uint8_t buttonMask);
     bool sendKey(bool down, uint32_t keysym);
 
+    // Clipboard bridge: ClientCutText (app -> guest) and ServerCutText
+    // capture (guest -> app). takeClipboard() clears the update flag.
+    bool sendClipboardText(const std::string& text);
+    bool hasClipboardUpdate() const { return clipboardDirty_; }
+    std::string takeClipboard();
+
     // RFB keysym helpers (X11 keysyms used by RFB).
     static uint32_t keysymFromUnicode(uint32_t codepoint);
 
@@ -64,6 +70,8 @@ private:
     int width_ = 0;
     int height_ = 0;
     std::vector<uint32_t> fb_;
+    std::string clipboard_;
+    bool clipboardDirty_ = false;
 };
 
 } // namespace androwin
