@@ -52,10 +52,15 @@ jobs:
         if: failure()
         run: |
           sed -r 's/\x1B\[[0-9;]*[mK]//g' build.log > clean.log
-          MSG=$(grep -iE "error|unresolved|cannot|expecting|not found|FAILED" clean.log | grep -viE "help.gradle|actionable|^\* Try|10 actionable" | head -12 | tr '\n' ' § ' | cut -c1-3800)
-          echo "::error::DIAG: ${MSG}"
-          MSG2=$(grep -E "^e: " clean.log | sed -n '13,30p' | tr '\n' ' § ' | cut -c1-3800)
-          echo "::error::DIAG-EXTRA: ${MSG2}"
+          LN=$(grep -n "FAILED" clean.log | head -1 | cut -d: -f1)
+          START=$((LN>45 ? LN-45 : 1))
+          sed -n "${START},${LN}p" clean.log | grep -vE "^\s*$" | head -30 > /tmp/diag.txt
+          # Workflow commands require % escaping; emit <=800-char chunks.
+          split -b 800 /tmp/diag.txt /tmp/chunk.
+          for f in /tmp/chunk.*; do
+            MSG=$(tr '\n' ' § ' < "$f" | sed 's/%/%25/g' | cut -c1-780)
+            echo "::error::DIAG: ${MSG}"
+          done
           FBLOCK=$(grep -A18 "FAILURE:" clean.log | head -20 | tr '\n' ' § ' | cut -c1-3800)
           echo "::error::FAILURE-BLOCK: ${FBLOCK}"
 

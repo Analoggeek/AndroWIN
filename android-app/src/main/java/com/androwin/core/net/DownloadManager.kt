@@ -55,7 +55,7 @@ class DownloadManager {
             } finally {
                 conn.disconnect()
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "engine download failed", e)
             return EnginePackageStatus(false, "", "download failed: ${e.message}")
         }

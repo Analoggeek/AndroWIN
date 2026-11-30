@@ -32,7 +32,7 @@ class VmRegistry(private val configDir: File) {
                     diskPath = json.optString("disk_path", ""),
                     hasInstallMedia = !json.isNull("iso_path") && json.optString("iso_path").isNotEmpty()
                 )
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 null // a corrupt config is skipped, never crashes the list
             }
         }.sortedBy { it.name.lowercase() }
@@ -49,7 +49,7 @@ class VmRegistry(private val configDir: File) {
             json.put("name", newName)
             file.writeText(json.toString(2))
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             false
         }
     }
@@ -68,7 +68,7 @@ class VmRegistry(private val configDir: File) {
             val qmp = File(entry.diskPath.removeSuffix(".qcow2") + ".qmp")
             qmp.delete()
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             false
         }
     }

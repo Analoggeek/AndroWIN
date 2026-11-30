@@ -53,10 +53,10 @@ class ResourceGovernor(
     fun tick(vmId: Int, vmRamMb: Long): State {
         val host = try {
             JSONObject(NativeEngine.samplePerformance(-1))
-        } catch (e: Exception) { JSONObject() }
+        } catch (e: Throwable) { JSONObject() }
         val vm = try {
             JSONObject(NativeEngine.getPerformanceData(vmId))
-        } catch (e: Exception) { JSONObject() }
+        } catch (e: Throwable) { JSONObject() }
 
         val hostCpu = host.optDouble("host_cpu_percent", 0.0)
         val memTotal = host.optLong("mem_total_kb", 1).coerceAtLeast(1)

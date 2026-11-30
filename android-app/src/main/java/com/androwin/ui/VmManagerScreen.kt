@@ -117,7 +117,7 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                 Button(onClick = {
                     capabilities = try {
                         NativeEngine.getEngineCapabilities()
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         "Engine not loaded: ${e.message}"
                     }
                 }) { Text("Query engine") }

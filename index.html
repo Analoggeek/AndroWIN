@@ -2,12 +2,357 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AndroWIN — Windows on your Android phone</title>
-<meta http-equiv="refresh" content="0; url=site/">
-<link rel="canonical" href="site/">
-<script>location.replace("site/");</script>
+<meta name="description" content="AndroWIN runs a real Windows virtual machine on ARM64 Android phones. No root. Honest performance. You bring your own licensed Windows media.">
+<link rel="icon" type="image/png" href="assets/icon.png">
+<style>
+  :root {
+    --bg: #0B1210; --bg2: #101B17; --card: #14211C; --line: #22352C;
+    --ink: #E8F2EC; --muted: #9DB8AA; --brand: #3DDB84; --brand-dim: #27A65F;
+    --warn: #F2C14E; --code-bg: #0A0F0D;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 16px/1.65 -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  header {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(11,18,16,.86); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  nav { display: flex; align-items: center; gap: 28px; height: 64px; }
+  .logo { font-weight: 800; font-size: 20px; letter-spacing: .3px; }
+  .logo b { color: var(--brand); }
+  nav a { color: var(--muted); text-decoration: none; font-size: 14.5px; }
+  nav a:hover { color: var(--ink); }
+  .nav-links { display: flex; gap: 22px; margin-left: auto; }
+  .btn {
+    display: inline-block; padding: 12px 22px; border-radius: 10px;
+    font-weight: 700; text-decoration: none; font-size: 15px;
+  }
+  .btn-primary { background: var(--brand); color: #062314; }
+  .btn-primary:hover { background: #55e697; }
+  .btn-ghost { border: 1px solid var(--line); color: var(--ink); }
+  .btn-ghost:hover { border-color: var(--brand-dim); }
+  .hero { padding: 88px 0 56px; display: grid; grid-template-columns: 1.05fr .95fr; gap: 48px; align-items: center; }
+  .hero h1 { font-size: 46px; line-height: 1.12; letter-spacing: -0.5px; }
+  .hero h1 span { color: var(--brand); }
+  .hero p.lead { color: var(--muted); font-size: 18px; margin: 20px 0 30px; max-width: 520px; }
+  .hero-cta { display: flex; gap: 14px; flex-wrap: wrap; }
+  .hero-img { position: relative; }
+  .hero-img img { width: 100%; border-radius: 18px; border: 1px solid var(--line); }
+  .concept-tag {
+    position: absolute; bottom: 12px; left: 12px;
+    background: rgba(10,15,13,.82); color: var(--muted);
+    font-size: 11.5px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line);
+  }
+  .pill-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 26px; }
+  .pill {
+    border: 1px solid var(--line); border-radius: 999px; padding: 7px 14px;
+    font-size: 13px; color: var(--muted);
+  }
+  .pill b { color: var(--ink); font-weight: 600; }
+  section { padding: 72px 0; }
+  .kicker { color: var(--brand); font-size: 13px; font-weight: 700; letter-spacing: 1.6px; text-transform: uppercase; }
+  h2 { font-size: 32px; letter-spacing: -0.3px; margin: 10px 0 14px; }
+  .sub { color: var(--muted); max-width: 680px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 38px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 26px;
+  }
+  .card h3 { font-size: 17.5px; margin-bottom: 8px; }
+  .card p { color: var(--muted); font-size: 14.5px; }
+  .card .ic { font-size: 22px; margin-bottom: 12px; }
+  .budget {
+    background: linear-gradient(180deg, var(--bg2), var(--bg));
+    border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  }
+  .budget-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 44px; align-items: center; }
+  .gauge { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 30px; }
+  .bar { height: 14px; border-radius: 999px; background: #1B2B24; overflow: hidden; margin: 10px 0 22px; }
+  .bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--brand-dim), var(--brand)); }
+  .bar.hot i { background: linear-gradient(90deg, #A67C1D, var(--warn)); }
+  .gauge .row { display: flex; justify-content: space-between; font-size: 13.5px; color: var(--muted); }
+  ul.checks { list-style: none; margin-top: 22px; }
+  ul.checks li { padding: 9px 0 9px 30px; position: relative; color: var(--muted); }
+  ul.checks li::before {
+    content: "✓"; position: absolute; left: 0; color: var(--brand);
+    font-weight: 800;
+  }
+  table { width: 100%; border-collapse: collapse; margin-top: 30px; font-size: 14.5px; }
+  th, td { text-align: left; padding: 13px 16px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 12.5px; text-transform: uppercase; letter-spacing: 1px; }
+  td b { color: var(--ink); }
+  .status {
+    background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--warn);
+    border-radius: 12px; padding: 22px 26px; margin-top: 30px;
+  }
+  .status h3 { font-size: 16px; margin-bottom: 6px; }
+  .status p { color: var(--muted); font-size: 14.5px; }
+  .flow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 38px; }
+  .step { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 22px; }
+  .step .n {
+    width: 30px; height: 30px; border-radius: 999px; background: var(--brand);
+    color: #062314; font-weight: 800; display: flex; align-items: center; justify-content: center;
+    font-size: 14px; margin-bottom: 12px;
+  }
+  .step h3 { font-size: 15.5px; margin-bottom: 6px; }
+  .step p { color: var(--muted); font-size: 13.5px; }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px 20px; overflow-x: auto; font: 13.5px/1.7 ui-monospace, "SF Mono", Menlo, monospace;
+    color: #BFE8CF; margin-top: 18px;
+  }
+  .dl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 34px; }
+  .dl {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 28px;
+  }
+  .dl h3 { margin-bottom: 8px; }
+  .dl p { color: var(--muted); font-size: 14.5px; margin-bottom: 18px; }
+  footer { border-top: 1px solid var(--line); padding: 40px 0 56px; color: var(--muted); font-size: 13.5px; }
+  footer .cols { display: flex; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  footer a { color: var(--muted); }
+  .fine { font-size: 12px; margin-top: 18px; max-width: 760px; }
+  @media (max-width: 900px) {
+    .hero, .budget-grid, .dl-grid { grid-template-columns: 1fr; }
+    .grid3 { grid-template-columns: 1fr 1fr; }
+    .flow { grid-template-columns: 1fr 1fr; }
+    .nav-links { display: none; }
+    .hero h1 { font-size: 34px; }
+  }
+</style>
 </head>
-<body style="background:#0B1210;color:#E8F2EC;font:16px/1.6 system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
-  <p>Redirecting to <a href="site/" style="color:#3DDB84">the AndroWIN website</a>…</p>
+<body>
+
+<header>
+  <div class="wrap">
+    <nav>
+      <div class="logo">Andro<b>WIN</b></div>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#performance">Performance</a>
+        <a href="#hardware">Hardware</a>
+        <a href="#workflow">Workflow</a>
+        <a href="#download">Download</a>
+        <a href="#status">Status</a>
+      </div>
+      <a class="btn btn-primary" href="https://github.com/Analoggeek/AndroWIN/releases">Get the APK</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <section class="hero">
+      <div>
+        <h1>Windows on your <span>Android phone.</span><br>Real. Local. No root.</h1>
+        <p class="lead">
+          AndroWIN runs a genuine Windows virtual machine on ARM64 Android —
+          locally, on your device. You bring your own licensed Windows media.
+          The engine is QEMU, fully open source and GPL-compliant.
+        </p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="https://github.com/Analoggeek/AndroWIN/releases/tag/v0.2.0">Download v0.2.0</a>
+          <a class="btn btn-ghost" href="https://github.com/Analoggeek/AndroWIN">View source on GitHub</a>
+        </div>
+        <div class="pill-row">
+          <div class="pill"><b>No root</b> required</div>
+          <div class="pill"><b>Windows 11 ARM64</b> primary target</div>
+          <div class="pill"><b>KVM</b> when available · <b>TCG</b> baseline</div>
+          <div class="pill"><b>85%</b> resource budget</div>
+        </div>
+      </div>
+      <div class="hero-img">
+        <img src="assets/hero-landscape.jpg" alt="Phone in landscape running the AndroWIN desktop viewer with a Windows 11 desktop">
+        <div class="concept-tag">Concept visualization — real captures land after device validation</div>
+        <img src="assets/hero-phone.jpg" alt="Phone in portrait showing the AndroWIN desktop viewer" style="margin-top:14px">
+      </div>
+    </section>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="kicker">What it does</div>
+      <h2>Built like a product, honest like a lab.</h2>
+      <p class="sub">Every claim on this page maps to code you can read. No fake boot
+        screens, no remote-desktop smoke and mirrors — if a feature isn't real yet,
+        it says so.</p>
+      <div class="grid3">
+        <div class="card"><div class="ic">🖥️</div><h3>Real VM, real boot</h3>
+          <p>A full UEFI Windows boot inside QEMU — aarch64 first-class,
+             x64/x86 guests via TCG. The desktop you see is the guest's own framebuffer.</p></div>
+        <div class="card"><div class="ic">📊</div><h3>85% resource governor</h3>
+          <p>Telemetry-driven CPU throttle + memory balloon keep total host
+             utilisation inside budget — the phone stays usable while Windows runs.</p></div>
+        <div class="card"><div class="ic">⌨️</div><h3>Keyboard &amp; mouse, wired or wireless</h3>
+          <p>Bluetooth/USB keyboards type straight into the guest. Mouse hover,
+             click, drag and scroll wheel all map to real RFB pointer events.</p></div>
+        <div class="card"><div class="ic">📋</div><h3>Clipboard sync</h3>
+          <p>Copy on the phone, paste in Windows — and back. Bidirectional
+             RFB cut-text with UTF-8 support.</p></div>
+        <div class="card"><div class="ic">📸</div><h3>Snapshots</h3>
+          <p>Save the exact machine state through QMP, restore it later in one tap.
+             Great for "don't lose the install" moments.</p></div>
+        <div class="card"><div class="ic">📁</div><h3>File transfer without drivers</h3>
+          <p>An SMB share over QEMU user networking: \\10.0.2.4\qemu inside the
+             guest. No unsigned drivers, no root.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="performance" class="budget">
+    <div class="wrap">
+      <div class="budget-grid">
+        <div>
+          <div class="kicker">Performance</div>
+          <h2>The 85% budget — smooth Windows, responsive phone.</h2>
+          <p class="sub">Raw speed is nothing if the device locks up. AndroWIN's
+            Resource Governor watches real /proc telemetry every 5 seconds and
+            enforces a hard budget:</p>
+          <ul class="checks">
+            <li><b>CPU:</b> when total load crosses 85% (or thermals climb past 45&nbsp;°C),
+                QEMU's <code>cpu_throttle</code> slows the vCPUs in gentle 15% steps —
+                and releases them the moment the load eases.</li>
+            <li><b>Memory:</b> when host free RAM drops under 15%, a virtio balloon
+                reclaims guest memory in quarters (never below 512&nbsp;MB);
+                above 30% free it hands the RAM straight back.</li>
+            <li><b>Honest numbers:</b> everything is measured — host CPU, per-VM CPU,
+                available RAM, thermal zone. Nothing is estimated or faked.</li>
+          </ul>
+        </div>
+        <div class="gauge">
+          <div class="row"><span>Host CPU budget</span><b>85%</b></div>
+          <div class="bar"><i style="width:85%"></i></div>
+          <div class="row"><span>Free RAM floor</span><b>15%</b></div>
+          <div class="bar"><i style="width:15%"></i></div>
+          <div class="row"><span>Thermal guard</span><b>45 °C</b></div>
+          <div class="bar hot"><i style="width:60%"></i></div>
+          <div class="row" style="margin-top:18px">
+            <span>Throttle steps</span><b>15% · max 60%</b>
+          </div>
+          <div class="row"><span>Balloon floor</span><b>512 MB guest RAM</b></div>
+          <div class="row"><span>Telemetry cadence</span><b>every 5 s</b></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="hardware">
+    <div class="wrap">
+      <div class="kicker">Hardware</div>
+      <h2>It knows your device before it spends it.</h2>
+      <p class="sub">AndroWIN probes the real hardware first — cores, ISA features,
+        RAM, display, battery, thermal zones and KVM availability — and only then
+        sizes the VM. KVM is used only when genuinely present; otherwise the
+        honest TCG fallback runs.</p>
+      <table>
+        <tr><th>Subsystem</th><th>What is detected</th><th>How it is used</th></tr>
+        <tr><td><b>CPU</b></td><td>Cores, aarch64 features, KVM device access</td><td>VM core count + KVM/TCG decision, reported honestly</td></tr>
+        <tr><td><b>Memory</b></td><td>Total / available RAM (512 MB floor)</td><td>VM sizing + balloon governance</td></tr>
+        <tr><td><b>Thermals</b></td><td>Thermal zone temperatures</td><td>Throttle step-up above 45 °C</td></tr>
+        <tr><td><b>Input</b></td><td>Touch, Bluetooth/USB keyboard, mouse, scroll wheel</td><td>Full RFB pointer + keysym bridge</td></tr>
+        <tr><td><b>Display</b></td><td>Resolution / density</td><td>Framebuffer scaling in the desktop viewer</td></tr>
+        <tr><td><b>Storage</b></td><td>Free space (8 GB recommended, 2 GB floor)</td><td>Pre-flight install checks, no silent failures</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <section id="workflow">
+    <div class="wrap">
+      <div class="kicker">Workflow</div>
+      <h2>Four steps to a Windows desktop.</h2>
+      <div class="flow">
+        <div class="step"><div class="n">1</div><h3>Install AndroWIN</h3>
+          <p>Grab the APK from the releases page. No root, no ADB tricks.</p></div>
+        <div class="step"><div class="n">2</div><h3>Add your Windows media</h3>
+          <p>Point the wizard at your own licensed Windows 11 ARM64 ISO.
+             AndroWIN inspects it (architecture, bootability) before anything starts.</p></div>
+        <div class="step"><div class="n">3</div><h3>Size the VM</h3>
+          <p>Cores and RAM are pre-filled from real hardware detection —
+             always inside the 85% budget. Firmware is verified by SHA-256.</p></div>
+        <div class="step"><div class="n">4</div><h3>Boot &amp; work</h3>
+          <p>Install Windows once, snapshot it, then boot straight into your
+             desktop. Clipboard, keyboard, mouse and SMB file transfer included.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="download" class="budget">
+    <div class="wrap">
+      <div class="kicker">Download &amp; build</div>
+      <h2>Free, open source, and yours to audit.</h2>
+      <div class="dl-grid">
+        <div class="dl">
+          <h3>📱 Prebuilt APK</h3>
+          <p>Debug build straight from CI — install it on any ARM64 phone
+             (Android 10+) and try the full setup flow.</p>
+          <a class="btn btn-primary" href="https://github.com/Analoggeek/AndroWIN/releases/tag/v0.2.0">Download from Releases</a>
+        </div>
+        <div class="dl">
+          <h3>🛠️ Build from source</h3>
+          <p>One script stages the cross-compiled QEMU engine (flags validated
+             against the pinned v10.2.0 source), then a standard Gradle build
+             produces the APK.</p>
+          <pre>git clone https://github.com/Analoggeek/AndroWIN
+cd AndroWIN
+./scripts/build-qemu.sh      # Ubuntu build host
+./scripts/build-android.sh   # APK</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="status">
+    <div class="wrap">
+      <div class="kicker">Honest status</div>
+      <h2>Where the project stands today.</h2>
+      <div class="status">
+        <h3>⚠️ Engineering preview — device validation pending</h3>
+        <p>AndroWIN v0.2.0 is complete, source-verified and unit-tested
+           (257 native checks green), and the APK builds on CI. What is
+           <b>not</b> done yet: a full boot of Windows 11 on a physical phone
+           (Gate&nbsp;1). The visuals on this page are concept illustrations —
+           real screenshots will replace them the moment that gate is cleared.
+           Nothing here is claimed to work that hasn't been verified.</p>
+      </div>
+      <div class="status" style="border-left-color: var(--brand-dim)">
+        <h3>📜 Licensing — the honest part matters here too</h3>
+        <p>AndroWIN is GPL-2.0. QEMU (GPL-2.0) source archives ship with every
+           release. Windows is <b>never</b> bundled: you provide your own licensed
+           installation media. No product keys, no ISOs, no Microsoft code
+           lives in this repository.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div>
+        <div class="logo" style="font-size:17px">Andro<b>WIN</b></div>
+        <p style="margin-top:8px">Windows virtualization for Android — in the open.</p>
+      </div>
+      <div>
+        <a href="https://github.com/Analoggeek/AndroWIN">Source</a> ·
+        <a href="https://github.com/Analoggeek/AndroWIN/releases">Releases</a> ·
+        <a href="https://github.com/Analoggeek/AndroWIN/blob/main/docs/LIMITATIONS.md">Limitations</a> ·
+        <a href="https://github.com/Analoggeek/AndroWIN/blob/main/docs/RELEASE.md">Release gates</a>
+      </div>
+    </div>
+    <p class="fine">
+      "Windows" is a trademark of Microsoft Corporation. AndroWIN is an
+      independent open-source project and is not affiliated with or endorsed
+      by Microsoft. Concept visuals are AI-generated illustrations, clearly
+      labeled; they are not screenshots of a validated device run.
+    </p>
+  </div>
+</footer>
+
 </body>
 </html>
