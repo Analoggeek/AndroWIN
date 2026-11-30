@@ -3,6 +3,20 @@
 The project is **not** release-ready until this matrix passes on physical
 devices. Emulator results do not count for virtualization tests.
 
+## Native unit tests (run on any Linux host, no Android SDK)
+
+`tests/native/run_tests.sh` builds and runs two suites against the exact code
+that ships in the APK, and is executed by CI on every push:
+
+- `test_engine` (75 checks): JSON parser, VmConfig validation + per-arch QEMU
+  argv matrices, QMP client vs a forked fake QEMU server (event queuing,
+  coalesced-read buffering), ISO inspector vs synthetic ISO 9660/El Torito
+  images (`make_test_iso.py`)
+- `test_modules` (64 checks): SHA-256 vs FIPS 180-4 vectors + Python hashlib
+  cross-check, engine manifest verifier (generate/verify/tamper/missing),
+  input bridge (touch→QMP pointer, Android keycode→QEMU QKeyCode), perf
+  sampler (/proc + thermal schema and sanity)
+
 ## Device matrix
 
 | Class | Devices | Focus |
