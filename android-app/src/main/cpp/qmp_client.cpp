@@ -179,6 +179,20 @@ bool QmpClient::cont(std::string& err) {
     return execute("cont", "", reply, err);
 }
 
+bool QmpClient::balloon(long bytes, std::string& err) {
+    std::string reply;
+    return execute("balloon", "{\"value\":" + std::to_string(bytes) + "}", reply, err);
+}
+
+bool QmpClient::cpuThrottle(int percent, std::string& err) {
+    if (percent < 0) percent = 0;
+    if (percent > 99) percent = 99;
+    std::string reply;
+    return execute("human-monitor-command",
+                   "{\"command-line\":\"cpu_throttle " + std::to_string(percent) + "\"}",
+                   reply, err);
+}
+
 bool QmpClient::queryStatus(std::string& stateOut, std::string& err) {
     std::string reply;
     if (!execute("query-status", "", reply, err)) return false;

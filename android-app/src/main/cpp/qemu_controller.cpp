@@ -216,6 +216,44 @@ int QemuController::resumeVm(int vmId) {
     return 0;
 }
 
+// --- Resource governance (85% budget; docs/ARCHITECTURE.md) ----------------
+
+// Balloon the guest toward [megabytes] of resident RAM (QMP "balloon").
+int QemuController::vmSetBalloon(int vmId, long megabytes) {
+    if (megabytes < 128) megabytes = 128;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) return -1;
+    std::string err;
+    if (!q->second->balloon(megabytes * 1024L * 1024L, err)) {
+        LOGE("vmSetBalloon(%d): %s", vmId, err.c_str());
+        return -1;
+    }
+    return 0;
+}
+
+// Throttle vCPU wall time by [percent] (0 = full speed, 99 = heavy).
+int QemuController::vmSetCpuThrottle(int vmId, int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 99) percent = 99;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) return -1;
+    std::string err;
+    if (!q->second->cpuThrottle(percent, err)) {
+        LOGE("vmSetCpuThrottle(%d): %s", vmId, err.c_str());
+        return -1;
+    }
+    throttlePct_[vmId] = percent;
+    return 0;
+}
+
+int QemuController::vmGetCpuThrottle(int vmId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = throttlePct_.find(vmId);
+    return it == throttlePct_.end() ? 0 : it->second;
+}
+
 int QemuController::forceKillVm(int vmId) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = vms_.find(vmId);

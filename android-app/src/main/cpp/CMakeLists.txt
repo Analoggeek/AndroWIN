@@ -19,6 +19,9 @@ add_library(androwin SHARED
     manifest_verifier.cpp
     input_bridge.cpp
     perf_sampler.cpp
+    vm_snapshot.cpp
+    audio_pipe.cpp
+    diagnostics.cpp
 )
 
 target_compile_options(androwin PRIVATE -Wall -Wextra -fvisibility=hidden)

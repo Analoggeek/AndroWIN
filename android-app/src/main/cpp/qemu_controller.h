@@ -41,7 +41,14 @@ public:
     int startVm(const std::string& configPath);
     int stopVm(int vmId);       // graceful ACPI powerdown with timeout -> SIGTERM -> SIGKILL
     int pauseVm(int vmId);      // QMP stop
-    int resumeVm(int vmId);     // QMP cont
+    int resumeVm(int vmId);      // QMP cont
+
+    // --- Resource governance (85% budget; docs/ARCHITECTURE.md) ---
+    // Balloon the guest toward [megabytes] resident RAM (QMP "balloon").
+    int vmSetBalloon(int vmId, long megabytes);
+    // Throttle vCPU wall time by [percent]: 0 = full speed, 99 = heavy.
+    int vmSetCpuThrottle(int vmId, int percent);
+    int vmGetCpuThrottle(int vmId);
     int forceKillVm(int vmId);  // SIGKILL, last resort
 
     std::string statusJson(int vmId);
@@ -73,6 +80,7 @@ private:
     std::map<int, VmHandle> vms_;
     std::map<int, std::unique_ptr<QmpClient>> qmp_;
     int nextId_ = 0;
+    std::map<int, int> throttlePct_;
 };
 
 } // namespace androwin
