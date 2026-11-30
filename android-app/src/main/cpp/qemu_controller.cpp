@@ -25,6 +25,7 @@
 #include <stdexcept>
 
 #include "json.h"
+#include "input_bridge.h"
 
 namespace androwin {
 
@@ -288,11 +289,40 @@ std::string QemuController::capabilitiesJson() {
     return json::Value(json::Object{
         {"engine", "androwin"},
         {"engine_version", "0.1.0"},
-        {"guest_targets", json::Value(json::Value::Array{
+        {"guest_targets", json::Value(json::Array{
             json::Value("aarch64"), json::Value("x86_64"), json::Value("i386")})},
         {"kvm_accessible", json::Value(kvm)},
         {"default_backend", json::Value(kvm ? "kvm" : "tcg")},
     }).dumpPretty();
+}
+
+int QemuController::sendTouch(int vmId, float x, float y, int viewW, int viewH,
+                              bool down, bool isMove) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) return -1;
+
+    TouchPoint p;
+    p.x = x; p.y = y; p.viewWidth = viewW; p.viewHeight = viewH;
+    p.down = down; p.isMove = isMove;
+    std::string events = InputBridge::touchToQmpEvents(p);
+
+    std::string reply, err;
+    return q->second->execute("input-send-event", "{\"events\":" + events + "}", reply, err)
+        ? 0 : -2;
+}
+
+int QemuController::sendKey(int vmId, int androidKeycode, bool down) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) return -1;
+
+    std::string events = InputBridge::keyToQmpEvents(androidKeycode, down);
+    if (events == "[]") return 0; // unmapped key: nothing sent, not an error
+
+    std::string reply, err;
+    return q->second->execute("input-send-event", "{\"events\":" + events + "}", reply, err)
+        ? 0 : -2;
 }
 
 } // namespace androwin

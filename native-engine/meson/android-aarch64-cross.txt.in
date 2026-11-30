@@ -1,0 +1,34 @@
+# Meson cross file — Android NDK (Bionic) host for the AndroWIN QEMU engine.
+# Generated concrete copy lives in native-engine/build-android/cross.ini,
+# produced by scripts/build-qemu.sh (which substitutes the NDK toolchain paths).
+#
+# Note: QEMU's build system assumes a Linux-like host in several places;
+# Android (Bionic) needs the compatibility patches carried in this repo.
+# docs/BUILD.md §3 describes the validation process.
+
+[binaries]
+c = '@NDK_CC@'
+cpp = '@NDK_CXX@'
+ar = '@NDK_TOOLCHAIN@/bin/llvm-ar'
+strip = '@NDK_TOOLCHAIN@/bin/llvm-strip'
+objcopy = '@NDK_TOOLCHAIN@/bin/llvm-objcopy'
+objdump = '@NDK_TOOLCHAIN@/bin/llvm-objdump'
+ranlib = '@NDK_TOOLCHAIN@/bin/llvm-ranlib'
+pkg-config = 'false'
+exe_wrapper = ''
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[properties]
+# Android has no gettext; keep QEMU's i18n disabled in the cross build.
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = ['--sysroot=@NDK_SYSROOT@', '-fPIC', '-D__ANDROID_API__=@API_LEVEL@']
+cpp_args = ['--sysroot=@NDK_SYSROOT@', '-fPIC', '-D__ANDROID_API__=@API_LEVEL@']
+c_link_args = ['--sysroot=@NDK_SYSROOT@', '-fPIC']
+cpp_link_args = ['--sysroot=@NDK_SYSROOT@', '-fPIC']

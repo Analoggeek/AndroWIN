@@ -30,5 +30,28 @@ python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/namefallback.iso" BO
 python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/noloader.iso" --no-boot-loader
 printf 'not an iso at all' > "${ISO_DIR}/garbage.iso"
 
+echo "==> Building module tests (sha256, manifest verifier, input bridge, perf sampler)"
+g++ -std=c++20 -Wall -Wextra -Werror \
+  -I "${SRC}" \
+  "${ROOT}/tests/native/test_modules.cpp" \
+  "${SRC}/sha256.cpp" \
+  "${SRC}/manifest_verifier.cpp" \
+  "${SRC}/input_bridge.cpp" \
+  "${SRC}/perf_sampler.cpp" \
+  -o "${OUT}/test_modules" \
+  -pthread
+
+echo "==> Generating Python hashlib cross-check blob"
+WORK="${OUT}/work"
+mkdir -p "${WORK}"
+python3 -c "
+import hashlib, pathlib
+work = pathlib.Path('${WORK}')
+blob = bytes((i * 37 + 11) % 256 for i in range(100_000))
+(work / 'testblob.bin').write_bytes(blob)
+(work / 'testblob.sha256').write_text(hashlib.sha256(blob).hexdigest())
+"
+
 echo "==> Running"
 "${OUT}/test_engine" "${ISO_DIR}"
+"${OUT}/test_modules" "${WORK}"

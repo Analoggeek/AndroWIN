@@ -19,11 +19,19 @@ data class PerformanceSnapshot(
 /**
  * Performance Engine.
  *
- * Polls the native engine for live telemetry and applies the active
- * performance profile (battery saver / balanced / maximum) with thermal
- * protection and memory-pressure detection.
+ * Polls the native engine for live telemetry (VM-side via QMP, host-side via
+ * the /proc-based PerfSampler) and applies the active performance profile
+ * (battery saver / balanced / maximum) with thermal protection and
+ * memory-pressure detection. All numbers are real measurements.
  */
 class PerformanceMonitor {
+
+    /** Host-side telemetry straight from the native /proc sampler. */
+    fun hostSample(): JSONObject = try {
+        JSONObject(NativeEngine.samplePerformance(-1))
+    } catch (e: Exception) {
+        JSONObject()
+    }
 
     fun snapshot(vmId: Int): PerformanceSnapshot? = try {
         val json = JSONObject(NativeEngine.getPerformanceData(vmId))

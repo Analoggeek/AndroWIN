@@ -38,24 +38,41 @@ git submodule update --init --recursive
 
 # 2) Toolchain ------------------------------------------------------------
 TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64"
-CC="${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang"
-CXX="${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++"
+API_TAG="aarch64-linux-android${API_LEVEL}"
+CC="${TOOLCHAIN}/bin/${API_TAG}-clang"
+CXX="${TOOLCHAIN}/bin/${API_TAG}-clang++"
 
 if [ ! -x "${CC}" ]; then
   echo "ERROR: NDK clang not found at ${CC}" >&2
   exit 1
 fi
 
-# 3) Configure ------------------------------------------------------------
-# This is the target configuration. Android cross-compilation additionally
-# needs a Meson cross-file for Bionic and compatibility patches for host APIs
-# that Bionic lacks — reviewed and validated in Milestone 1.
-mkdir -p build-android && cd build-android
+# 3) Meson cross file (Bionic) --------------------------------------------
+# The template in native-engine/meson/ encodes the Android cross-compilation
+# settings; substitute the pinned NDK toolchain and generate build-android/cross.ini.
+SYSROOT="${TOOLCHAIN}/sysroot"
+CROSS_INI="${ROOT}/native-engine/build-android/cross.ini"
+mkdir -p "${ROOT}/native-engine/build-android"
+sed -e "s|@NDK_CC@|${CC}|g" \
+    -e "s|@NDK_CXX@|${CXX}|g" \
+    -e "s|@NDK_TOOLCHAIN@|${TOOLCHAIN}|g" \
+    -e "s|@NDK_SYSROOT@|${SYSROOT}|g" \
+    -e "s|@API_LEVEL@|${API_LEVEL}|g" \
+    "${ROOT}/native-engine/meson/android-aarch64-cross.txt.in" > "${CROSS_INI}"
+echo "==> Generated Meson cross file: ${CROSS_INI}"
+
+# 4) Configure ------------------------------------------------------------
+# QEMU uses Meson+Ninja; the cross file provides the Bionic toolchain. The
+# repo's Android compatibility patches (for host APIs Bionic lacks) apply on
+# top of the pinned QEMU tag and are validated in Milestone 1 (docs/BUILD.md).
+cd "${QEMU_SRC}"
+rm -rf build-android && mkdir -p build-android && cd build-android
 
 ../configure \
-  --cross-prefix=aarch64-linux-android- \
+  --cross-prefix="${API_TAG}-" \
   --cc="${CC}" \
   --cxx="${CXX}" \
+  --meson-cross-file="${CROSS_INI}" \
   --target-list=aarch64-softmmu,x86_64-softmmu,i386-softmmu \
   --enable-tcg \
   --disable-kvm \
@@ -67,10 +84,10 @@ mkdir -p build-android && cd build-android
   --disable-tools \
   --prefix=/opt/androwin
 
-# 4) Build ----------------------------------------------------------------
+# 5) Build ----------------------------------------------------------------
 ninja -v
 
-# 5) Stage ----------------------------------------------------------------
+# 6) Stage ----------------------------------------------------------------
 mkdir -p "${OUT}"
 for bin in qemu-system-aarch64 qemu-system-x86_64 qemu-system-i386; do
   [ -f "${bin}" ] && cp -v "${bin}" "${OUT}/"

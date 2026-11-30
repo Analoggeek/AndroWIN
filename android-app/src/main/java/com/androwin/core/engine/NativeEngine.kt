@@ -47,4 +47,23 @@ object NativeEngine {
      * Returns a JSON document — see IsoInspector.
      */
     external fun inspectIso(path: String): String
+
+    /**
+     * Verify the stage-2 engine package against its SHA-256 manifest.
+     * Returns a JSON document; "ok" is true only when every required component
+     * is present and untampered. Tampered packages are rejected.
+     */
+    external fun verifyEnginePackage(manifestPath: String, packageDir: String): String
+
+    /** Host telemetry sample (JSON): CPU %, memory, VM process CPU, thermal. */
+    external fun samplePerformance(vmPid: Int): String
+
+    /** Inject a touch as QMP input events. Returns 0 or a negative error code. */
+    external fun sendTouch(
+        vmId: Int, x: Float, y: Float, viewWidth: Int, viewHeight: Int,
+        down: Boolean, isMove: Boolean
+    ): Int
+
+    /** Inject an Android keycode (0 = success, unmapped keys are ignored). */
+    external fun sendKey(vmId: Int, androidKeycode: Int, down: Boolean): Int
 }

@@ -48,6 +48,12 @@ public:
     std::string performanceJson(int vmId);
     std::string capabilitiesJson();
 
+    // Input injection via QMP input-send-event (built by InputBridge).
+    // Returns 0 on success, negative on failure (unmapped key returns 0 with
+    // no event sent — nothing is ever faked into the guest).
+    int sendTouch(int vmId, float x, float y, int viewW, int viewH, bool down, bool isMove);
+    int sendKey(int vmId, int androidKeycode, bool down);
+
 private:
     QemuController() = default;
 

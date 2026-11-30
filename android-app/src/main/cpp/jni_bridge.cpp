@@ -4,6 +4,8 @@
 
 #include "qemu_controller.h"
 #include "iso_inspector.h"
+#include "manifest_verifier.h"
+#include "perf_sampler.h"
 
 namespace {
 
@@ -70,6 +72,36 @@ JNIEXPORT jstring JNICALL
 Java_com_androwin_core_engine_NativeEngine_inspectIso(JNIEnv* env, jobject, jstring path) {
     auto inspection = androwin::IsoInspector::inspect(jstringToStd(env, path));
     return env->NewStringUTF(inspection.toJson().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_androwin_core_engine_NativeEngine_verifyEnginePackage(
+    JNIEnv* env, jobject, jstring manifestPath, jstring packageDir) {
+    auto result = androwin::ManifestVerifier::verify(
+        jstringToStd(env, manifestPath), jstringToStd(env, packageDir));
+    return env->NewStringUTF(result.toJson().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_androwin_core_engine_NativeEngine_samplePerformance(
+    JNIEnv* env, jobject, jint vmPid) {
+    static androwin::PerfSampler sampler;
+    return env->NewStringUTF(sampler.sample(vmPid).toJson().c_str());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_sendTouch(
+    JNIEnv*, jobject, jint vmId, jfloat x, jfloat y, jint viewW, jint viewH,
+    jboolean down, jboolean isMove) {
+    return androwin::QemuController::instance().sendTouch(
+        vmId, x, y, viewW, viewH, down == JNI_TRUE, isMove == JNI_TRUE);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_sendKey(
+    JNIEnv*, jobject, jint vmId, jint androidKeycode, jboolean down) {
+    return androwin::QemuController::instance().sendKey(
+        vmId, androidKeycode, down == JNI_TRUE);
 }
 
 } // extern "C"
