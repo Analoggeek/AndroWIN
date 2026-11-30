@@ -200,6 +200,10 @@ build_qemu() {
   # QEMU's configure writes its own cross file; it takes pkg-config from the
   # PKG_CONFIG env (falling back to <cross-prefix>pkg-config otherwise).
   export PKG_CONFIG="${PKGCONF_STATIC}"
+  # Same pattern for binutils-style tools: the NDK ships llvm-nm/llvm-objcopy,
+  # not <cross-prefix>nm. (configure: nm="${NM-${cross_prefix}nm}", etc.)
+  export NM="${TOOLCHAIN}/bin/llvm-nm"
+  export OBJCOPY="${TOOLCHAIN}/bin/llvm-objcopy"
   # That generated cross file declares system='linux', so QEMU's meson
   # requires librt — Bionic folds it into libc and the NDK ships none.
   # An empty stub archive satisfies find_library('rt').
