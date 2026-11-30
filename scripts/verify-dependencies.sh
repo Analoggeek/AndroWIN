@@ -17,22 +17,25 @@ sha() { sha256sum "$1" | awk '{print $1}'; }
 
 if [ "${1:-}" = "--write-manifest" ]; then
   TARGET="${2:?usage: verify-dependencies.sh --write-manifest FILE}"
-  echo '{'
-  echo '  "product": "AndroWIN",'
-  echo '  "engine_version": "0.1.0",'
-  echo '  "host_architecture": "arm64-v8a",'
-  echo '  "guest_architectures": ["aarch64", "i386", "x86_64"],'
-  echo '  "components": ['
-  first=1
-  for f in "${OUT}"/arm64-v8a/* "${OUT}"/firmware/*; do
-    [ -f "$f" ] || continue
-    [ $first -eq 1 ] || echo ','
-    first=0
-    printf '    {"name": "%s", "required": true, "sha256": "%s"}' "$(basename "$f")" "$(sha "$f")"
-  done
-  echo ''
-  echo '  ]'
-  echo '}'
+  {
+    echo '{'
+    echo '  "product": "AndroWIN",'
+    echo '  "engine_version": "0.1.0",'
+    echo '  "host_architecture": "arm64-v8a",'
+    echo '  "guest_architectures": ["aarch64", "i386", "x86_64"],'
+    echo '  "components": ['
+    first=1
+    for f in "${OUT}"/arm64-v8a/* "${OUT}"/firmware/*; do
+      [ -f "$f" ] || continue
+      [ $first -eq 1 ] || echo ','
+      first=0
+      printf '    {"name": "%s", "required": true, "sha256": "%s"}' "$(basename "$f")" "$(sha "$f")"
+    done
+    echo ''
+    echo '  ]'
+    echo '}'
+  } > "${TARGET}"
+  echo "==> Manifest written to ${TARGET}"
   exit 0
 fi
 

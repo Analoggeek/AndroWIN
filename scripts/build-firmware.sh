@@ -26,6 +26,7 @@ git submodule update --init
 make -C BaseTools -j"$(nproc)"
 
 # ARM64 guest firmware (QEMU_EFI.fd)
+# shellcheck source=/dev/null
 source edksetup.sh
 build -a AARCH64 -t GCC5 -p ArmVirtQemu.dsc -b RELEASE
 cp Build/ArmVirtQemu/RELEASE_GCC5/FV/QEMU_EFI.fd "${OUT}/"
