@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
+            com.androwin.ui.theme.AndroWinTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     AndroWinApp(scanner)
                 }

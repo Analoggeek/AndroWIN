@@ -68,4 +68,14 @@ class DisplaySession {
     fun key(down: Boolean, keysym: Int) {
         try { NativeEngine.displayKey(down, keysym) } catch (e: Throwable) { }
     }
+
+    /** Send the Android clipboard to the guest (RFB ClientCutText). */
+    fun setClipboard(text: String) {
+        try { NativeEngine.displayClipboardSet(text) } catch (e: Throwable) { }
+    }
+
+    /** Take pending guest clipboard text ("" when nothing new arrived). */
+    fun takeClipboard(): String {
+        return try { NativeEngine.displayClipboardTake() } catch (e: Throwable) { "" }
+    }
 }

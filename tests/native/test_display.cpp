@@ -83,6 +83,21 @@ static void testRawFrame(int port) {
     CHECK(client.sendKey(false, 'a'));
     CHECK(client.isConnected());
 
+    // Clipboard loopback: ClientCutText -> (fake server echoes) -> ServerCutText
+    CHECK(!client.hasClipboardUpdate());
+    CHECK(client.sendClipboardText("hello androwin"));
+    std::vector<RfbRect> clipDirty;
+    CHECK(client.processServerMessages(2000, clipDirty));
+    CHECK(client.hasClipboardUpdate());
+    CHECK_EQ(client.takeClipboard(), std::string("hello androwin"));
+    CHECK(!client.hasClipboardUpdate()); // takeClipboard clears the flag
+
+    // Unicode-safe roundtrip (UTF-8 bytes pass through untouched)
+    CHECK(client.sendClipboardText("namaste \xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87"));
+    CHECK(client.processServerMessages(2000, clipDirty));
+    CHECK_EQ(client.takeClipboard(),
+             std::string("namaste \xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87"));
+
     // A timeout with no server data is a clean non-fatal return
     std::vector<RfbRect> timeoutDirty;
     CHECK(!client.processServerMessages(150, timeoutDirty));
