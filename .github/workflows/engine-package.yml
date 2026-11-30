@@ -17,6 +17,7 @@ on:
         default: ""
 
 permissions:
+  checks: write
   contents: write
 
 jobs:
@@ -47,7 +48,16 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           chmod +x scripts/*.sh
-          ./scripts/build-engine-package.sh
+          set -o pipefail
+          ./scripts/build-engine-package.sh 2>&1 | tee build.log
+
+      # Log blobs are not downloadable from some environments; the readable
+      # channel is check-run annotations (see .github/scripts/post-check.py).
+      - name: Post build log tail as check-run
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/post-check.py "Engine package" build.log "${{ job.status }}"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
