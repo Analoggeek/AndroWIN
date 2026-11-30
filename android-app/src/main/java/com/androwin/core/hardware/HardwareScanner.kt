@@ -80,7 +80,11 @@ class HardwareScanner(private val context: Context) {
 
         return HardwareReport(
             model = "${Build.MANUFACTURER} ${Build.MODEL}",
-            soc = Build.SOC_MODEL.ifEmpty { Build.HARDWARE },
+            // Build.SOC_MODEL is API 31+; on Android 10/11 the field does not
+            // exist and direct access throws NoSuchFieldError (a crash).
+            soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                Build.SOC_MODEL.ifEmpty { Build.HARDWARE }
+            else Build.HARDWARE,
             cpuArchitecture = Build.SUPPORTED_ABIS.joinToString(", "),
             cpuCores = cores,
             totalRamBytes = totalRam,

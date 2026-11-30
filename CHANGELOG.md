@@ -2,6 +2,22 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [Unreleased] — 0.3.1 (Blank-screen crash fix, scan off main thread)
+
+### Fixed
+- **Blank screen → auto close (user-reported)**:
+  - `Build.SOC_MODEL` is API 31+ — direct access threw `NoSuchFieldError` on
+    Android 10/11 devices (hard crash in hardware scan). Now SDK-guarded
+  - Crash guard rebuilt: register restart intent (synchronous Binder) then
+    kill the process — the app **restarts fresh** with an honest banner
+    instead of freezing on a blank screen and being killed by the system
+    (the old handler left a dead main looper). Crash-loop guard now
+    time-based (15 s healthy runtime resets it)
+  - Hardware scan runs on a background dispatcher (no main-thread I/O, no
+    ANR) with a loading spinner
+- Nested vertical scrolling removed from inner screens (single scroll
+  container — smoother, no gesture conflicts)
+
 ## [Unreleased] — 0.3.0 (Crash hardening, UI redesign, root website)
 
 ### Fixed
