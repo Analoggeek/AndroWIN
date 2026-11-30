@@ -44,7 +44,16 @@ jobs:
           gradle-version: "8.13"
 
       - name: Assemble debug APK
-        run: gradle :android-app:assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle :android-app:assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Surface compiler errors as annotations
+        if: failure()
+        run: |
+          grep -E "^(e: |error: |FAILURE:|> Task .* FAILED|What went wrong)" build.log | head -40 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
