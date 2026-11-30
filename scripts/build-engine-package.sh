@@ -101,10 +101,10 @@ build_zlib() {
 build_libffi() {
   [ -f "${DEPS}/.stamp-libffi" ] && { echo "==> libffi (cached)"; return; }
   echo "==> libffi"
-  # The official release asset ships autotools-generated files (the plain
-  # git tag tarball has configure.ac only). Fall back to autoreconf if a
-  # fetched archive somehow lacks ./configure.
-  fetch "https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz" \
+  # The git tag tarball has configure.ac only (no generated configure), and
+  # GitHub release-asset downloads get rate-limited (HTTP 618) on shared
+  # runners — so fetch the tag tarball and always bootstrap with autoreconf.
+  fetch "https://codeload.github.com/libffi/libffi/tar.gz/refs/tags/v3.4.6" \
     "${SRC}/libffi.tar.gz" 1 "${SRC}/libffi"
   cd "${SRC}/libffi"
   if [ ! -f configure ]; then

@@ -50,7 +50,9 @@ jobs:
           path: |
             native-engine/out/deps
             native-engine/out/src
-          key: engine-deps-${{ hashFiles('scripts/build-engine-package.sh') }}
+          key: engine-deps-${{ github.run_id }}
+          restore-keys: |
+            engine-deps-
 
       - name: Build engine package
         env:
