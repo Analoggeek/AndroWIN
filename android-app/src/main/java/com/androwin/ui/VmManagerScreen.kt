@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -74,13 +75,47 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                         vm = vm,
                         engineVmId = running[vm.configPath],
                         onStart = {
-                            val vmId = vmController.start(vm.configPath)
-                            if (vmId >= 0) {
-                                running[vm.configPath] = vmId
-                                lastResult = "'${vm.name}' started (VM #$vmId)."
+                            // Pre-flight: tell the user exactly what is missing before spawning.
+                            val arch = vm.architecture.uppercase()
+                            val qemuName = when {
+                                arch.contains("ARM") -> "qemu-system-aarch64"
+                                arch == "X86" -> "qemu-system-i386"
+                                else -> "qemu-system-x86_64"
+                            }
+                            val firmwareName = if (arch.contains("ARM")) "QEMU_EFI.fd" else "OVMF.fd"
+                            val missing = mutableListOf<String>()
+                            val engineBin = File(storage.engineRoot, "components/$qemuName")
+                            if (!engineBin.exists()) {
+                                missing += "QEMU engine binary ($qemuName) — install the engine " +
+                                    "package via \"Engine setup\" (see docs/BUILD.md)"
+                            }
+                            val firmwareFile = File(storage.firmwareRoot, firmwareName)
+                            if (!firmwareFile.exists()) {
+                                missing += "UEFI firmware ($firmwareName) — install it via " +
+                                    "\"Engine setup\" (built by scripts/build-firmware.sh)"
+                            }
+                            if (!File(vm.configPath).exists()) {
+                                missing += "VM config (${vm.configPath}) — recreate the VM in the wizard"
+                            }
+                            if (missing.isNotEmpty()) {
+                                lastResult = "Cannot start '${vm.name}' yet — missing components:\n" +
+                                    missing.joinToString("\n") { "• $it" }
                             } else {
-                                lastResult = "Start of '${vm.name}' failed (code $vmId)" +
-                                    " — engine package missing or config invalid."
+                                val vmId = vmController.start(vm.configPath)
+                                if (vmId >= 0) {
+                                    running[vm.configPath] = vmId
+                                    lastResult = "'${vm.name}' started (VM #$vmId)."
+                                } else when (vmId) {
+                                    -2 -> lastResult = "Config invalid — ${vm.configPath} is missing " +
+                                        "required fields (vm_id, qmp_socket_path, firmware_path, " +
+                                        "disk_path). Recreate the VM in the wizard."
+                                    -3 -> lastResult = "Engine failed to launch ($qemuName) — the " +
+                                        "binary exists but would not start. Reinstall the engine " +
+                                        "package for this device."
+                                    -4 -> lastResult = "QMP channel failed — the engine started but " +
+                                        "its control socket did not respond. Press Stop, then Start again."
+                                    else -> lastResult = "Start of '${vm.name}' failed (code $vmId)."
+                                }
                             }
                         },
                         onStop = {
@@ -137,7 +172,10 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                     label = { Text("Snapshot name") },
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
                     Button(onClick = {
                         val state = File(storage.vmRoot, "$snapshotTag.state").absolutePath
                         val rc = NativeEngine.vmSnapshotSave(0, snapshotTag, state)

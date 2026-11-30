@@ -2,7 +2,22 @@
 
 All notable changes to AndroWIN are documented here.
 
-## [Unreleased] — 0.3.1 (Blank-screen crash fix, scan off main thread)
+## [Unreleased]
+
+## [0.3.2] — 2026-11-30 (Start-error guidance)
+
+### Fixed
+- **"Start per click ye error aa jata h" (user-reported)**: the cryptic
+  "Start failed (code N) — engine package missing or config invalid" is gone.
+  Start now runs a **pre-flight check** and lists exactly what is missing
+  (QEMU engine binary per-arch, UEFI firmware, VM config) with where to get
+  each part ("Engine setup", docs/BUILD.md), and maps every engine error
+  code to an actionable message (-2 config fields, -3 engine launch,
+  -4 QMP channel).
+- **Snapshot button row overflow** (Save/Restore/List/Delete cut off at the
+  screen edge): the row now scrolls horizontally instead of clipping.
+
+## [0.3.1] — 2026-11-30 (Blank-screen crash fix, scan off main thread)
 
 ### Fixed
 - **Blank screen → auto close (user-reported)**:
