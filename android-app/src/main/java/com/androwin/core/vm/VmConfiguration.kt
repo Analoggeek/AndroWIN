@@ -30,7 +30,9 @@ data class VmConfiguration(
     val firmwarePath: String,
     val qmpSocketPath: String,
     val profile: PerformanceProfile,
-    val requestedBackend: ExecutionBackend? // null = auto-select best available
+    val requestedBackend: ExecutionBackend?, // null = auto-select best available
+    val smbSharePath: String = "",   // shared folder: guest sees \\10.0.2.4\qemu
+    val audioBackend: String = "none" // "none" | "wav"
 ) {
     init {
         require(cpuCores in 1..8) { "cpuCores out of safe range" }
@@ -49,6 +51,8 @@ data class VmConfiguration(
         put("iso_path", isoPath ?: JSONObject.NULL)
         put("firmware_path", firmwarePath)
         put("qmp_socket_path", qmpSocketPath)
+        put("smb_share_path", smbSharePath)
+        put("audio_backend", audioBackend)
         put("profile", profile.name.lowercase())
         put("backend", requestedBackend?.name?.lowercase() ?: "auto")
     }

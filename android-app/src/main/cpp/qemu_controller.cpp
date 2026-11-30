@@ -26,6 +26,7 @@
 
 #include "json.h"
 #include "input_bridge.h"
+#include "vm_snapshot.h"
 
 namespace androwin {
 
@@ -323,6 +324,63 @@ int QemuController::sendKey(int vmId, int androidKeycode, bool down) {
     std::string reply, err;
     return q->second->execute("input-send-event", "{\"events\":" + events + "}", reply, err)
         ? 0 : -2;
+}
+
+int QemuController::saveSnapshot(int vmId, const std::string& tag,
+                                 const std::string& stateFile, std::string& err) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) {
+        err = "VM not connected";
+        return -1;
+    }
+    return SnapshotManager::save(*q->second, tag, stateFile, err) ? 0 : -2;
+}
+
+int QemuController::loadSnapshot(int vmId, const std::string& tag,
+                                 const std::string& stateFile, std::string& err) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) {
+        err = "VM not connected";
+        return -1;
+    }
+    return SnapshotManager::load(*q->second, tag, stateFile, err) ? 0 : -2;
+}
+
+int QemuController::deleteSnapshot(int vmId, const std::string& tag, std::string& err) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) {
+        err = "VM not connected";
+        return -1;
+    }
+    return SnapshotManager::remove(*q->second, tag, err) ? 0 : -2;
+}
+
+std::string QemuController::listSnapshotsJson(int vmId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) {
+        return "{\"error\":\"VM not connected\",\"snapshots\":[]}";
+    }
+    std::vector<SnapshotInfo> snaps;
+    std::string err;
+    json::Array arr;
+    if (SnapshotManager::list(*q->second, snaps, err)) {
+        for (const auto& s : snaps) {
+            arr.push_back(json::Value(json::Object{
+                {"tag", json::Value(s.tag)},
+                {"vm_size_kb", json::Value(s.vmSizeKb)},
+                {"date", json::Value(s.date)},
+                {"clock", json::Value(s.clock)},
+            }));
+        }
+    }
+    return json::Value(json::Object{
+        {"snapshots", json::Value(std::move(arr))},
+        {"error", json::Value(err)},
+    }).dump();
 }
 
 } // namespace androwin

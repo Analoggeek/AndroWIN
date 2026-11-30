@@ -17,6 +17,7 @@ g++ -std=c++20 -Wall -Wextra -Werror \
   "${SRC}/vm_config.cpp" \
   "${SRC}/qmp_client.cpp" \
   "${SRC}/iso_inspector.cpp" \
+  "${SRC}/vm_snapshot.cpp" \
   -o "${OUT}/test_engine" \
   -pthread
 

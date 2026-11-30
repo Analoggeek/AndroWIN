@@ -105,6 +105,38 @@ Java_com_androwin_core_engine_NativeEngine_sendKey(
         vmId, androidKeycode, down == JNI_TRUE);
 }
 
+// ---- Snapshots -------------------------------------------------------------
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_vmSnapshotSave(
+    JNIEnv* env, jobject, jint vmId, jstring tag, jstring stateFile) {
+    std::string err;
+    return androwin::QemuController::instance().saveSnapshot(
+        vmId, jstringToStd(env, tag), jstringToStd(env, stateFile), err);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_vmSnapshotLoad(
+    JNIEnv* env, jobject, jint vmId, jstring tag, jstring stateFile) {
+    std::string err;
+    return androwin::QemuController::instance().loadSnapshot(
+        vmId, jstringToStd(env, tag), jstringToStd(env, stateFile), err);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_vmSnapshotDelete(
+    JNIEnv* env, jobject, jint vmId, jstring tag) {
+    std::string err;
+    return androwin::QemuController::instance().deleteSnapshot(
+        vmId, jstringToStd(env, tag), err);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_androwin_core_engine_NativeEngine_vmSnapshotList(
+    JNIEnv* env, jobject, jint vmId) {
+    return env->NewStringUTF(
+        androwin::QemuController::instance().listSnapshotsJson(vmId).c_str());
+}
+
 // ---------------------------------------------------------------------------
 // Display bridge: one active RFB session at a time (the visible VM desktop).
 // ---------------------------------------------------------------------------

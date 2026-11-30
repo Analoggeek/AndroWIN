@@ -22,6 +22,9 @@ struct VmConfig {
     std::string firmwarePath;  // QEMU_EFI.fd / OVMF.fd
     std::string qmpSocketPath; // per-VM QMP unix socket (app-private)
     std::string snapshotPath;  // optional incoming migration / saved state
+    std::string smbSharePath;  // optional host folder exposed as \\10.0.2.4\qemu
+    std::string audioBackend = "none"; // "none" | "wav"
+    std::string audioWavPath;  // wav capture path when audioBackend == "wav"
     bool useKvmIfAvailable = true;
     bool kvmAvailable = false; // set by the real /dev/kvm probe
     int displayWidth = 1280;

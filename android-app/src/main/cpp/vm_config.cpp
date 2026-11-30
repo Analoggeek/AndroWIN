@@ -33,6 +33,10 @@ VmConfig VmConfig::fromJson(const std::string& jsonText) {
     cfg.firmwarePath = root["firmware_path"].asString();
     cfg.qmpSocketPath = root["qmp_socket_path"].asString();
     cfg.snapshotPath = root["snapshot_path"].asString();
+    cfg.smbSharePath = root["smb_share_path"].asString();
+    cfg.audioBackend = root["audio_backend"].asString();
+    if (cfg.audioBackend.empty()) cfg.audioBackend = "none";
+    cfg.audioWavPath = root["audio_wav_path"].asString();
     cfg.useKvmIfAvailable = root["backend"].asString() != "tcg";
     cfg.kvmAvailable = root["kvm_available"].asBool(false);
     if (root["display_width"].isNumber())
@@ -105,8 +109,7 @@ std::vector<std::string> VmConfig::buildArgs() const {
     args.push_back("-drive");
     args.push_back("file=" + diskPath + ",format=qcow2,if=none,id=disk0");
     args.push_back("-device");
-    args.push_back(arch == GuestArch::ARM64 ? "virtio-blk-pci,drive=disk0"
-                                            : "virtio-blk-pci,drive=disk0");
+    args.push_back("virtio-blk-pci,drive=disk0,id=virtiodisk0");
     if (!isoPath.empty()) {
         args.push_back("-cdrom");
         args.push_back(isoPath);
@@ -123,10 +126,40 @@ std::vector<std::string> VmConfig::buildArgs() const {
         args.push_back("-device"); args.push_back("usb-tablet");
     }
 
-    // --- Network: user-mode NAT ---------------------------------------
-    args.push_back("-nic");
-    args.push_back(arch == GuestArch::ARM64 ? "user,model=virtio-net-pci"
-                                            : "user,model=e1000e");
+    // --- Network: user-mode NAT (+ optional SMB share) -----------------
+    // With smb= the guest reaches the host folder at \\10.0.2.4\qemu —
+    // the driver-free Windows file-transfer path (no 9p driver needed).
+    if (!smbSharePath.empty()) {
+        args.push_back("-netdev");
+        args.push_back("user,id=net0,smb=" + smbSharePath);
+        args.push_back("-device");
+        args.push_back(arch == GuestArch::ARM64 ? "virtio-net-pci,netdev=net0"
+                                                : "e1000e,netdev=net0");
+    } else {
+        args.push_back("-nic");
+        args.push_back(arch == GuestArch::ARM64 ? "user,model=virtio-net-pci"
+                                                : "user,model=e1000e");
+    }
+
+    // --- Audio ---------------------------------------------------------
+    // "none" by default; "wav:<path>" gives a verifiable capture path until
+    // the Android AudioTrack backend lands (docs/ROADMAP.md M4).
+    if (audioBackend == "wav" && !audioWavPath.empty()) {
+        args.push_back("-audiodev");
+        args.push_back("wav,id=aud0,path=" + audioWavPath);
+    } else {
+        args.push_back("-audiodev");
+        args.push_back("none,id=aud0");
+    }
+    if (arch == GuestArch::ARM64) {
+        args.push_back("-device");
+        args.push_back("virtio-sound-pci,audiodev=aud0");
+    } else {
+        args.push_back("-device");
+        args.push_back("intel-hda");
+        args.push_back("-device");
+        args.push_back("hda-duplex,audiodev=aud0");
+    }
 
     // --- Display: none (rendered by the native display bridge) --------
     args.push_back("-display"); args.push_back("none");
@@ -141,9 +174,6 @@ std::vector<std::string> VmConfig::buildArgs() const {
     // --- Control: per-VM QMP socket in app-private storage ------------
     args.push_back("-qmp");
     args.push_back("unix:" + qmpSocketPath + ",server=on,wait=off");
-
-    // --- Audio ---------------------------------------------------------
-    args.push_back("-audio"); args.push_back("driver=none,model=virtio");
 
     // --- Saved-state restore (optional) -------------------------------
     if (!snapshotPath.empty()) {

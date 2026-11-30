@@ -69,6 +69,7 @@ fun InstallationWizard(
     }
     var diskGb by remember { mutableStateOf(64) }
     var profile by remember { mutableStateOf(PerformanceProfile.BALANCED) }
+    var sharePath by remember { mutableStateOf("") }
 
     val isoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -184,6 +185,14 @@ fun InstallationWizard(
                         }
                     }
                 }
+
+                Text("Shared folder (optional) — Windows accesses it as \\\\10.0.2.4\\qemu")
+                androidx.compose.material3.OutlinedTextField(
+                    value = sharePath,
+                    onValueChange = { sharePath = it },
+                    placeholder = { Text("Host folder path to share with Windows") },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             // ---- 5: create ---------------------------------------------
@@ -226,7 +235,8 @@ fun InstallationWizard(
                             firmwarePath = File(storage.firmwareRoot, firmwareName).absolutePath,
                             qmpSocketPath = File(storage.vmRoot, "$vmId.qmp").absolutePath,
                             profile = profile,
-                            requestedBackend = null // auto: KVM when genuinely available
+                            requestedBackend = null, // auto: KVM when genuinely available
+                            smbSharePath = sharePath.trim()
                         )
                         val configFile = VmConfigStore.write(config, File(storage.vmRoot, "configs"))
                         onFinished(configFile.absolutePath)

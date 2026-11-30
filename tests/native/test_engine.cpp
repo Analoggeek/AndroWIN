@@ -23,6 +23,7 @@
 #include "../../android-app/src/main/cpp/vm_config.h"
 #include "../../android-app/src/main/cpp/qmp_client.h"
 #include "../../android-app/src/main/cpp/iso_inspector.h"
+#include "../../android-app/src/main/cpp/vm_snapshot.h"
 
 using namespace androwin;
 
@@ -137,6 +138,44 @@ static void testVmConfig() {
         if (vncArgs[i] == "-vnc" && vncArgs[i + 1] == "127.0.0.1:1") vncOk = true;
     CHECK(vncOk);
 
+    // audio devices per architecture
+    bool virtioSound = false, hda = false, audNone = false;
+    for (const auto& a : args) {
+        if (a.rfind("virtio-sound-pci", 0) == 0) virtioSound = true;
+        if (a == "intel-hda") hda = true;
+        if (a == "none,id=aud0") audNone = true;
+    }
+    CHECK(virtioSound); CHECK(!hda); CHECK(audNone);
+    {
+        auto xa2 = VmConfig::fromJson(R"({
+            "vm_id":"vm-a","architecture":"x64","cpu_cores":2,"ram_mb":1024,
+            "disk_path":"/d.qcow2","firmware_path":"/OVMF.fd",
+            "qmp_socket_path":"/q.sock","audio_backend":"wav",
+            "audio_wav_path":"/tmp/audio.wav"
+        })").buildArgs();
+        bool wav = false, hda2 = false;
+        for (const auto& a : xa2) {
+            if (a == "wav,id=aud0,path=/tmp/audio.wav") wav = true;
+            if (a == "hda-duplex,audiodev=aud0") hda2 = true;
+        }
+        CHECK(wav); CHECK(hda2);
+    }
+
+    // SMB share -> -netdev user,smb=... (Windows reaches \\10.0.2.4\qemu)
+    {
+        auto smbArgs = VmConfig::fromJson(R"({
+            "vm_id":"vm-s","architecture":"arm64","cpu_cores":2,"ram_mb":1024,
+            "disk_path":"/d.qcow2","firmware_path":"/QEMU_EFI.fd",
+            "qmp_socket_path":"/q.sock","smb_share_path":"/data/share"
+        })").buildArgs();
+        bool smb = false, virtioNet = false;
+        for (size_t i = 0; i + 1 < smbArgs.size(); ++i) {
+            if (smbArgs[i] == "-netdev" && smbArgs[i + 1] == "user,id=net0,smb=/data/share") smb = true;
+            if (smbArgs[i] == "-device" && smbArgs[i + 1] == "virtio-net-pci,netdev=net0") virtioNet = true;
+        }
+        CHECK(smb); CHECK(virtioNet);
+    }
+
     // KVM becomes honest when the probe says so
     auto kvmCfg = VmConfig::fromJson(kArmConfig);
     kvmCfg.kvmAvailable = true;
@@ -235,6 +274,18 @@ static pid_t startFakeQmpServer(const std::string& sockPath) {
                 sendAll("{\"return\":{}}\n");
             } else if (line.find("\"cont\"") != std::string::npos) {
                 sendAll("{\"return\":{}}\n");
+            } else if (line.find("snapshot-save") != std::string::npos ||
+                       line.find("snapshot-load") != std::string::npos ||
+                       line.find("snapshot-delete") != std::string::npos) {
+                sendAll("{\"return\":{}}\n");
+                sendAll("{\"event\":\"JOB_COMPLETED\",\"data\":{\"id\":\"snap-job\"},\"timestamp\":{\"seconds\":3,\"microseconds\":0}}\n");
+            } else if (line.find("job-wait") != std::string::npos) {
+                sendAll("{\"return\":{}}\n");
+            } else if (line.find("human-monitor-command") != std::string::npos) {
+                sendAll("{\"return\":\"Snapshot list: VM state\\r\\n"
+                        "ID        TAG               VM SIZE        DATE           VM CLOCK\\r\\n"
+                        "1         first                0 2026-11-30 10:00:00   00:00:05.123\\r\\n"
+                        "2         after-update            12M 2026-11-30 11:30:00   00:15:40.500\\r\\n\"}\n");
             } else if (line.find("quit") != std::string::npos) {
                 sendAll("{\"return\":{}}\n");
                 ::_exit(0);
@@ -289,6 +340,50 @@ static void testQmpClient() {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Snapshot manager vs fake QEMU server
+// ---------------------------------------------------------------------------
+static void testSnapshots() {
+    std::string sock = "/tmp/androwin-qmp-snap-" + std::to_string(::getpid()) + ".sock";
+    pid_t server = startFakeQmpServer(sock);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    QmpClient client;
+    CHECK(client.connect(sock, 3000));
+
+    std::string err;
+
+    // save / load / delete roundtrip — each drives its job to completion
+    CHECK(SnapshotManager::save(client, "first", "/data/vms/vm.state", err));
+    CHECK(SnapshotManager::load(client, "first", "/data/vms/vm.state", err));
+    CHECK(SnapshotManager::remove(client, "first", err));
+
+    // empty tag rejected before any protocol traffic
+    CHECK(!SnapshotManager::save(client, "", "/x", err));
+    CHECK(!err.empty());
+
+    // listing parses the HMP "info snapshots" output
+    std::vector<SnapshotInfo> snaps;
+    CHECK(SnapshotManager::list(client, snaps, err));
+    CHECK_EQ(snaps.size(), size_t(2));
+    if (snaps.size() == 2) {
+        CHECK_EQ(snaps[0].tag, std::string("first"));
+        CHECK_EQ(snaps[1].tag, std::string("after-update"));
+        CHECK_EQ(snaps[1].vmSizeKb, 12L * 1024);       // "12M" -> KB
+        CHECK_EQ(snaps[1].date, std::string("2026-11-30 11:30:00"));
+    }
+
+    // parser sanity on canned output variants
+    auto parsed = SnapshotManager::parseInfoSnapshots(
+        "Snapshot list: VM state\nID TAG VM SIZE DATE VM CLOCK\n");
+    CHECK_EQ(parsed.size(), size_t(0));
+
+    client.disconnect();
+    ::kill(server, SIGKILL);
+    ::waitpid(server, nullptr, 0);
+    ::unlink(sock.c_str());
+}
+
+// ---------------------------------------------------------------------------
 // 4. ISO inspector tests (synthetic ISOs generated by make_test_iso.py)
 // ---------------------------------------------------------------------------
 static void testIsoInspector(const std::string& isoDir) {
@@ -329,6 +424,7 @@ int main(int argc, char** argv) {
     testJson();
     testVmConfig();
     testQmpClient();
+    testSnapshots();
     if (argc > 1) {
         testIsoInspector(argv[1]);
     } else {

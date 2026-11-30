@@ -67,6 +67,12 @@ object NativeEngine {
     /** Inject an Android keycode (0 = success, unmapped keys are ignored). */
     external fun sendKey(vmId: Int, androidKeycode: Int, down: Boolean): Int
 
+    // ---- Snapshots (QMP snapshot-save/load/delete + info snapshots) ----
+    external fun vmSnapshotSave(vmId: Int, tag: String, stateFile: String): Int
+    external fun vmSnapshotLoad(vmId: Int, tag: String, stateFile: String): Int
+    external fun vmSnapshotDelete(vmId: Int, tag: String): Int
+    external fun vmSnapshotList(vmId: Int): String
+
     // ---- Display bridge (RFB client -> QEMU -vnc 127.0.0.1:N) ----
     /** Connect the RFB display session. One active session at a time. */
     external fun displayConnect(host: String, port: Int): Boolean

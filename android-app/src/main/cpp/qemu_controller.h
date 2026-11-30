@@ -54,6 +54,14 @@ public:
     int sendTouch(int vmId, float x, float y, int viewW, int viewH, bool down, bool isMove);
     int sendKey(int vmId, int androidKeycode, bool down);
 
+    // Snapshots (via SnapshotManager over QMP). 0 = success, negative = error.
+    int saveSnapshot(int vmId, const std::string& tag, const std::string& stateFile,
+                     std::string& err);
+    int loadSnapshot(int vmId, const std::string& tag, const std::string& stateFile,
+                     std::string& err);
+    int deleteSnapshot(int vmId, const std::string& tag, std::string& err);
+    std::string listSnapshotsJson(int vmId);
+
 private:
     QemuController() = default;
 
