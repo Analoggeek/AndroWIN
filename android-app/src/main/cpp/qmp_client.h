@@ -39,6 +39,14 @@ public:
     bool powerDown(std::string& err);   // system_powerdown (ACPI)
     bool stop(std::string& err);        // pause
     bool cont(std::string& err);        // resume
+
+    // --- Resource governance (see ResourceGovernor on the app side) ----
+    // Set the guest memory balloon target in bytes. Requires the
+    // virtio-balloon-pci device in the VM argv.
+    bool balloon(long bytes, std::string& err);
+    // HMP passthrough: throttle all vCPUs by [percent] of wall time
+    // (0 = full speed, 99 = maximum throttle). Clamped to 0..99.
+    bool cpuThrottle(int percent, std::string& err);
     bool queryStatus(std::string& stateOut, std::string& err);
 
     // Read pending events without blocking forever. Returns false on timeout.

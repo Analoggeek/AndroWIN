@@ -2,6 +2,27 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [Unreleased] — 0.2.0 (Resource governance, physical input, release pipeline)
+
+### Added
+- **Resource Governor (85% budget)**: QMP memory balloon (`virtio-balloon-pci`)
+  + HMP `cpu_throttle`, driven by a 5 s telemetry loop in the foreground
+  service — holds host utilisation under 85% and releases when pressure clears
+- **Physical keyboard & mouse**: Bluetooth/USB keyboards type into the guest
+  (Unicode + special keysyms), mouse hover moves the remote cursor, scroll
+  wheel maps to RFB wheel buttons
+- **APK release pipeline** (`release-apk.yml`): Gradle build on CI, debug APK
+  attached to every `v*` release
+- **Website** (`site/`): GitHub Pages product site with concept visuals,
+  honest status and the performance story
+
+### Fixed
+- `build-qemu.sh` configure flags validated against real QEMU v10.2.0 source
+  (`--meson-cross-file` does not exist — sysroot/API flags moved to
+  `--extra-cflags/--extra-ldflags`)
+- Native library now compiles `vm_snapshot.cpp`, `audio_pipe.cpp`,
+  `diagnostics.cpp` (previously missing from CMakeLists — link error)
+
 ## [Unreleased] — 0.1.0 (Milestone 1–4 code complete)
 
 ### Added

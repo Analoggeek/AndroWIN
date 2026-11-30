@@ -116,6 +116,19 @@ Java_com_androwin_core_engine_NativeEngine_sendKey(
         vmId, androidKeycode, down == JNI_TRUE);
 }
 
+// ---- Resource governance (85% budget) -------------------------------------
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_vmSetBalloon(
+    JNIEnv*, jobject, jint vmId, jlong megabytes) {
+    return androwin::QemuController::instance().vmSetBalloon(vmId, (long)megabytes);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_vmSetCpuThrottle(
+    JNIEnv*, jobject, jint vmId, jint percent) {
+    return androwin::QemuController::instance().vmSetCpuThrottle(vmId, percent);
+}
+
 // ---- Snapshots -------------------------------------------------------------
 JNIEXPORT jint JNICALL
 Java_com_androwin_core_engine_NativeEngine_vmSnapshotSave(

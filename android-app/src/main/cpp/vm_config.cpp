@@ -101,6 +101,9 @@ std::vector<std::string> VmConfig::buildArgs() const {
     // --- Memory + CPU topology ----------------------------------------
     args.push_back("-smp"); args.push_back(std::to_string(cpuCores));
     args.push_back("-m"); args.push_back(std::to_string(ramMB));
+    // Balloon device: the ResourceGovernor reclaims guest RAM through the
+    // QMP "balloon" command when the host approaches its memory budget.
+    args.push_back("-device"); args.push_back("virtio-balloon-pci,id=balloon0");
 
     // --- Firmware (UEFI) ----------------------------------------------
     args.push_back("-bios"); args.push_back(firmwarePath);

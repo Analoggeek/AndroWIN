@@ -8,6 +8,15 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import com.androwin.core.perf.ResourceGovernor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Foreground service that keeps a running VM alive under Android's
@@ -17,19 +26,38 @@ import android.os.PowerManager
 class VmForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val governor = ResourceGovernor()
+    private var governorJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val vmId = intent?.getIntExtra(EXTRA_VM_ID, -1) ?: -1
+        val vmRamMb = intent?.getLongExtra(EXTRA_VM_RAM_MB, 4096L) ?: 4096L
         createChannel()
         startForeground(NOTIFICATION_ID, buildNotification(vmId))
         acquireWakeLock()
+        // Resource governance: hold host utilisation inside the 85% budget
+        // (CPU throttle + memory balloon) for as long as the VM runs.
+        governorJob?.cancel()
+        if (vmId >= 0) {
+            governorJob = scope.launch {
+                while (isActive) {
+                    val st = governor.tick(vmId, vmRamMb)
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.notify(NOTIFICATION_ID, buildNotification(vmId, st.summary()))
+                    delay(5000)
+                }
+            }
+        }
         // VM start/stop is driven by VmController; this service owns process priority.
         return START_STICKY
     }
 
     override fun onDestroy() {
+        governorJob?.cancel()
+        scope.cancel()
         wakeLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()
     }

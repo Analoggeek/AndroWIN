@@ -27,6 +27,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +68,7 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
     var frame by remember { mutableStateOf<ImageBitmap?>(null) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     var status by remember { mutableStateOf("Connecting to VM display…") }
+    val lastKeySyms = remember { mutableStateMapOf<Int, Int>() }
 
     DisposableEffect(Unit) {
         onDispose { session.close() }
@@ -106,7 +113,40 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(8.dp)) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(8.dp)
+            // Physical keyboards (Bluetooth/USB) type straight into the guest.
+            .onPreviewKeyEvent { ev ->
+                val nke = ev.nativeKeyEvent
+                when (nke.keyCode) {
+                    AndroidKeyEvent.KEYCODE_BACK,
+                    AndroidKeyEvent.KEYCODE_HOME,
+                    AndroidKeyEvent.KEYCODE_VOLUME_UP,
+                    AndroidKeyEvent.KEYCODE_VOLUME_DOWN,
+                    AndroidKeyEvent.KEYCODE_POWER -> return@onPreviewKeyEvent false
+                }
+                if (ev.type != KeyEventType.KeyDown && ev.type != KeyEventType.KeyUp)
+                    return@onPreviewKeyEvent false
+                val down = ev.type == KeyEventType.KeyDown
+                val sym = if (down) {
+                    val ch = nke.unicodeChar
+                    when {
+                        ch == 0x20 || (ch in 0x21..0x7E) -> ch
+                        ch in 0xA0..0xFF -> ch
+                        ch > 0 -> 0x01000000 or ch   // Unicode keysym convention
+                        else -> androidKeyToKeysym(nke.keyCode)
+                    }
+                } else {
+                    lastKeySyms[nke.keyCode] ?: androidKeyToKeysym(nke.keyCode)
+                }
+                if (sym == 0) return@onPreviewKeyEvent false
+                if (down) lastKeySyms[nke.keyCode] = sym else lastKeySyms.remove(nke.keyCode)
+                session.key(down, sym)
+                true
+            }
+    ) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
@@ -164,6 +204,32 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
                         }
                     )
                 }
+                // Mouse scroll wheel -> RFB wheel buttons (8 = up, 16 = down).
+                .onPointerEvent(PointerEventType.Scroll) { change ->
+                    val w = session.frameWidth()
+                    val h = session.frameHeight()
+                    if (w > 0 && h > 0 && viewSize.width > 0) {
+                        val gx = (change.position.x * w / viewSize.width).toInt()
+                        val gy = (change.position.y * h / viewSize.height).toInt()
+                        val btn = if (change.changes[0].scrollDelta.y > 0) 0x08 else 0x10
+                        session.pointer(gx, gy, btn)
+                        session.pointer(gx, gy, 0x00)
+                    }
+                }
+                // Mouse hover (no button held): keep the remote cursor under it.
+                .onPointerEvent(PointerEventType.Move) { change ->
+                    if (!change.changes[0].pressed) {
+                        val w = session.frameWidth()
+                        val h = session.frameHeight()
+                        if (w > 0 && h > 0 && viewSize.width > 0) {
+                            session.pointer(
+                                (change.position.x * w / viewSize.width).toInt(),
+                                (change.position.y * h / viewSize.height).toInt(),
+                                0x00
+                            )
+                        }
+                    }
+                }
         ) {
             frame?.let {
                 Image(
@@ -174,6 +240,50 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
             }
         }
     }
+}
+
+/**
+ * Android hardware keycode -> X11 keysym, for keys that carry no unicodeChar
+ * (arrows, function keys, modifiers, punctuation). 0 = unmapped.
+ */
+private fun androidKeyToKeysym(keyCode: Int): Int = when (keyCode) {
+    AndroidKeyEvent.KEYCODE_DPAD_LEFT -> 0xFF51
+    AndroidKeyEvent.KEYCODE_DPAD_UP -> 0xFF52
+    AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> 0xFF53
+    AndroidKeyEvent.KEYCODE_DPAD_DOWN -> 0xFF54
+    AndroidKeyEvent.KEYCODE_ENTER,
+    AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> 0xFF0D
+    AndroidKeyEvent.KEYCODE_DEL -> 0xFF08            // Backspace
+    AndroidKeyEvent.KEYCODE_FORWARD_DEL -> 0xFFFF   // Delete
+    AndroidKeyEvent.KEYCODE_TAB -> 0xFF09
+    AndroidKeyEvent.KEYCODE_ESCAPE -> 0xFF1B
+    AndroidKeyEvent.KEYCODE_SHIFT_LEFT -> 0xFFE1
+    AndroidKeyEvent.KEYCODE_SHIFT_RIGHT -> 0xFFE2
+    AndroidKeyEvent.KEYCODE_CTRL_LEFT -> 0xFFE3
+    AndroidKeyEvent.KEYCODE_CTRL_RIGHT -> 0xFFE4
+    AndroidKeyEvent.KEYCODE_ALT_LEFT -> 0xFFE9
+    AndroidKeyEvent.KEYCODE_ALT_RIGHT -> 0xFFEA
+    AndroidKeyEvent.KEYCODE_META_LEFT -> 0xFFEB
+    AndroidKeyEvent.KEYCODE_META_RIGHT -> 0xFFEC
+    AndroidKeyEvent.KEYCODE_SPACE -> 0x20
+    in AndroidKeyEvent.KEYCODE_F1..AndroidKeyEvent.KEYCODE_F12 ->
+        0xFFBE + (keyCode - AndroidKeyEvent.KEYCODE_F1)
+    in AndroidKeyEvent.KEYCODE_A..AndroidKeyEvent.KEYCODE_Z ->
+        0x61 + (keyCode - AndroidKeyEvent.KEYCODE_A)   // a..z
+    in AndroidKeyEvent.KEYCODE_0..AndroidKeyEvent.KEYCODE_9 ->
+        0x30 + (keyCode - AndroidKeyEvent.KEYCODE_0)   // 0..9
+    AndroidKeyEvent.KEYCODE_MINUS -> 0x2D
+    AndroidKeyEvent.KEYCODE_EQUALS -> 0x3D
+    AndroidKeyEvent.KEYCODE_LEFT_BRACKET -> 0x5B
+    AndroidKeyEvent.KEYCODE_RIGHT_BRACKET -> 0x5D
+    AndroidKeyEvent.KEYCODE_BACKSLASH -> 0x5C
+    AndroidKeyEvent.KEYCODE_SEMICOLON -> 0x3B
+    AndroidKeyEvent.KEYCODE_APOSTROPHE -> 0x27
+    AndroidKeyEvent.KEYCODE_GRAVE -> 0x60
+    AndroidKeyEvent.KEYCODE_COMMA -> 0x2C
+    AndroidKeyEvent.KEYCODE_PERIOD -> 0x2E
+    AndroidKeyEvent.KEYCODE_SLASH -> 0x2F
+    else -> 0
 }
 
 /**

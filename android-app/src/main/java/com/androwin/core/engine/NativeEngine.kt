@@ -78,6 +78,10 @@ object NativeEngine {
     external fun vmSnapshotDelete(vmId: Int, tag: String): Int
     external fun vmSnapshotList(vmId: Int): String
 
+    // Resource governance: balloon guest RAM (MB) / throttle vCPU (0-99 %).
+    external fun vmSetBalloon(vmId: Int, megabytes: Long): Int
+    external fun vmSetCpuThrottle(vmId: Int, percent: Int): Int
+
     // ---- Audio pipe (QEMU audio -> ring -> AudioTrack) ----
     external fun audioConfigure(sampleRate: Int, channels: Int)
     external fun audioRingAvailable(): Int
