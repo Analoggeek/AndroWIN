@@ -42,7 +42,7 @@ fun EngineSetupScreen() {
     var result by remember { mutableStateOf("") }
 
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Engine setup", style = MaterialTheme.typography.headlineSmall)

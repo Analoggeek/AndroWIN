@@ -49,7 +49,7 @@ fun PerformanceMonitorScreen(report: HardwareReport?) {
     }
 
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Performance monitor", style = MaterialTheme.typography.headlineSmall)
@@ -124,7 +124,7 @@ fun SettingsScreen() {
     var confirmDelete by remember { mutableStateOf(prefs.getBoolean("confirm_delete", true)) }
 
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall)
@@ -202,7 +202,7 @@ fun TroubleshootingScreen() {
     }
 
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Troubleshooting center", style = MaterialTheme.typography.headlineSmall)
@@ -270,7 +270,7 @@ fun IsoLibraryScreen() {
     var isoDir by remember { mutableStateOf(File(storage.vmRoot, "iso")) }
 
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("ISO library", style = MaterialTheme.typography.headlineSmall)
@@ -322,7 +322,7 @@ fun StorageScreen() {
     val storage = remember { StorageManager(context) }
 
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Storage", style = MaterialTheme.typography.headlineSmall)
