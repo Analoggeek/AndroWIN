@@ -61,6 +61,13 @@ android {
 }
 
 dependencies {
+    // Compose BOM pins the whole Compose set (ui, material3, tooling) to a
+    // tested-together version. Without it, versionless Compose artifacts
+    // cannot resolve.
+    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+    implementation(composeBom)
+    debugImplementation(composeBom)
+
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
