@@ -234,6 +234,14 @@ ACHEOF
     --enable-tcg \
     --disable-kvm \
     --disable-capstone \
+    --disable-vhost-kernel \
+    --disable-vhost-net \
+    --disable-vhost-vdpa \
+    --disable-vhost-user \
+    --disable-vhost-crypto \
+    --disable-vhost-user-blk-server \
+    --disable-libvduse \
+    --disable-vduse-blk-export \
     --disable-werror \
     --disable-docs \
     --disable-gtk \
