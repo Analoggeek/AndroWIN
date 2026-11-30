@@ -86,10 +86,15 @@ build_zlib() {
 
 build_libffi() {
   echo "==> libffi"
-  fetch "https://codeload.github.com/libffi/libffi/tar.gz/refs/tags/v3.4.6" \
+  # The official release asset ships autotools-generated files (the plain
+  # git tag tarball has configure.ac only). Fall back to autoreconf if a
+  # fetched archive somehow lacks ./configure.
+  fetch "https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz" \
     "${SRC}/libffi.tar.gz" 1 "${SRC}/libffi"
-  # libffi 3.4.x is autotools-only (no meson.build in the release tarball).
   cd "${SRC}/libffi"
+  if [ ! -f configure ]; then
+    autoreconf -fiv
+  fi
   ./configure --host=aarch64-linux-android --prefix="${DEPS}" \
     --disable-docs --disable-multi-os-directory --enable-shared --enable-static
   make -j "${JOBS}"
