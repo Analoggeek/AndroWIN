@@ -73,6 +73,12 @@ object NativeEngine {
     external fun vmSnapshotDelete(vmId: Int, tag: String): Int
     external fun vmSnapshotList(vmId: Int): String
 
+    // ---- Audio pipe (QEMU audio -> ring -> AudioTrack) ----
+    external fun audioConfigure(sampleRate: Int, channels: Int)
+    external fun audioRingAvailable(): Int
+    /** Pull interleaved PCM frames into [out]; returns frames read. */
+    external fun audioPullFrames(out: ShortArray): Int
+
     // ---- Display bridge (RFB client -> QEMU -vnc 127.0.0.1:N) ----
     /** Connect the RFB display session. One active session at a time. */
     external fun displayConnect(host: String, port: Int): Boolean

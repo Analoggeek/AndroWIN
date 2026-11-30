@@ -39,6 +39,7 @@ g++ -std=c++20 -Wall -Wextra -Werror \
   "${SRC}/manifest_verifier.cpp" \
   "${SRC}/input_bridge.cpp" \
   "${SRC}/perf_sampler.cpp" \
+  "${SRC}/audio_pipe.cpp" \
   -o "${OUT}/test_modules" \
   -pthread
 

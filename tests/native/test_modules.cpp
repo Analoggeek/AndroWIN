@@ -22,6 +22,7 @@
 #include "../../android-app/src/main/cpp/manifest_verifier.h"
 #include "../../android-app/src/main/cpp/input_bridge.h"
 #include "../../android-app/src/main/cpp/perf_sampler.h"
+#include "../../android-app/src/main/cpp/audio_pipe.h"
 #include "../../android-app/src/main/cpp/json.h"
 
 using namespace androwin;
@@ -252,6 +253,110 @@ static void testPerfSampler() {
     CHECK(parsed.has("vm_cpu_percent"));
 }
 
+// ---------------------------------------------------------------------------
+static void testAudioPipe(const std::string& workdir) {
+    // Stereo interleaved frames; frame i carries (i, -i) samples.
+    auto frameAt = [](int16_t* dst, long i) {
+        dst[0] = (int16_t)(i & 0x7FFF);
+        dst[1] = (int16_t)(-(i & 0x7FFF));
+    };
+    auto checkFrame = [&](const int16_t* src, long i) {
+        return src[0] == (int16_t)(i & 0x7FFF) && src[1] == (int16_t)(-(i & 0x7FFF));
+    };
+
+    // --- ring: wraparound + order preservation --------------------------
+    AudioRing ring(1024);
+    ring.configure(48000, 2);
+    CHECK_EQ(ring.available(), size_t(0));
+    CHECK_EQ(ring.capacity(), size_t(1024));
+
+    std::vector<int16_t> chunk(2 * 400);
+    for (int i = 0; i < 400; ++i) frameAt(&chunk[i * 2], i);
+    CHECK_EQ(ring.write(chunk.data(), 400), size_t(400));
+
+    std::vector<int16_t> out(2 * 300);
+    CHECK_EQ(ring.read(out.data(), 300), size_t(300));
+    bool orderOk = true;
+    for (int i = 0; i < 300; ++i) orderOk = orderOk && checkFrame(&out[i * 2], i);
+    CHECK(orderOk);
+    CHECK_EQ(ring.available(), size_t(100));
+
+    // write more to wrap the tail past the end of the buffer
+    for (int i = 0; i < 400; ++i) frameAt(&chunk[i * 2], 400 + i);
+    CHECK_EQ(ring.write(chunk.data(), 400), size_t(400));
+    CHECK_EQ(ring.available(), size_t(500));
+
+    std::vector<int16_t> out2(2 * 500);
+    CHECK_EQ(ring.read(out2.data(), 500), size_t(500));
+    orderOk = true;
+    for (int i = 0; i < 500; ++i) orderOk = orderOk && checkFrame(&out2[i * 2], 300 + i);
+    CHECK(orderOk);
+    CHECK_EQ(ring.available(), size_t(0));
+
+    // --- ring: overflow drops the OLDEST frames ------------------------
+    AudioRing small(256);
+    small.configure(48000, 2);
+    std::vector<int16_t> big(2 * 300);
+    for (int i = 0; i < 300; ++i) frameAt(&big[i * 2], i);
+    CHECK_EQ(small.write(big.data(), 300), size_t(256)); // kept 256 newest, 44 dropped
+    CHECK_EQ(small.available(), size_t(256));
+    std::vector<int16_t> tail(2 * 256);
+    CHECK_EQ(small.read(tail.data(), 256), size_t(256));
+    // surviving frames are the newest: indices 44..299
+    CHECK(checkFrame(&tail[0], 44));
+    CHECK(checkFrame(&tail[255 * 2], 299));
+
+    // --- ring: oversized single write keeps only the newest window -----
+    AudioRing tiny(64);
+    tiny.configure(8000, 1);
+    std::vector<int16_t> mono(200);
+    for (int i = 0; i < 200; ++i) mono[i] = (int16_t)i;
+    CHECK_EQ(tiny.write(mono.data(), 200), size_t(64));
+    std::vector<int16_t> monoOut(64);
+    CHECK_EQ(tiny.read(monoOut.data(), 64), size_t(64));
+    CHECK_EQ((int)monoOut[0], 136); // 200 - 64 = 136 is the oldest survivor
+    CHECK_EQ((int)monoOut[63], 199);
+
+    // --- WavWriter: header + sample round-trip -------------------------
+    std::string wavPath = workdir + "/audio-test.wav";
+    {
+        WavWriter wav;
+        CHECK(wav.open(wavPath, 44100, 2));
+        std::vector<int16_t> frames(2 * 1000);
+        for (int i = 0; i < 1000; ++i) frameAt(&frames[i * 2], i);
+        wav.write(frames.data(), 1000);
+        CHECK_EQ(wav.framesWritten(), 1000L);
+        CHECK(wav.close());
+    }
+
+    FILE* f = fopen(wavPath.c_str(), "rb");
+    CHECK(f != nullptr);
+    if (f) {
+        uint8_t hdr[44];
+        CHECK_EQ(fread(hdr, 1, 44, f), size_t(44));
+        CHECK(memcmp(hdr, "RIFF", 4) == 0);
+        CHECK(memcmp(hdr + 8, "WAVE", 4) == 0);
+        CHECK(memcmp(hdr + 12, "fmt ", 4) == 0);
+        uint32_t sampleRate = hdr[24] | (hdr[25] << 8) | (hdr[26] << 16) | (hdr[27] << 24);
+        uint32_t dataSize = hdr[40] | (hdr[41] << 8) | (hdr[42] << 16) | (hdr[43] << 24);
+        uint32_t riffSize = hdr[4] | (hdr[5] << 8) | (hdr[6] << 16) | (hdr[7] << 24);
+        uint16_t channels = hdr[22] | (hdr[23] << 8);
+        uint16_t bits = hdr[34] | (hdr[35] << 8);
+        CHECK_EQ(sampleRate, 44100u);
+        CHECK_EQ(channels, 2u);
+        CHECK_EQ(bits, 16u);
+        CHECK_EQ(dataSize, 1000u * 2 * 2);
+        CHECK_EQ(riffSize, 36u + dataSize);
+
+        std::vector<int16_t> back(2 * 1000);
+        CHECK_EQ(fread(back.data(), sizeof(int16_t) * 2, 1000, f), size_t(1000));
+        bool wavOk = true;
+        for (int i = 0; i < 1000; ++i) wavOk = wavOk && checkFrame(&back[i * 2], i);
+        CHECK(wavOk);
+        fclose(f);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string workdir = argc > 1 ? argv[1] : "/tmp";
     printf("AndroWIN native module tests\n");
@@ -261,6 +366,7 @@ int main(int argc, char** argv) {
     testManifestVerifier(workdir);
     testInputBridge();
     testPerfSampler();
+    testAudioPipe(workdir);
     printf("----------------------------\n");
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

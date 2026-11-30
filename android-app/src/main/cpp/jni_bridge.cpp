@@ -7,6 +7,7 @@
 #include "manifest_verifier.h"
 #include "perf_sampler.h"
 #include "rfb_client.h"
+#include "audio_pipe.h"
 
 namespace {
 
@@ -135,6 +136,37 @@ Java_com_androwin_core_engine_NativeEngine_vmSnapshotList(
     JNIEnv* env, jobject, jint vmId) {
     return env->NewStringUTF(
         androwin::QemuController::instance().listSnapshotsJson(vmId).c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Audio pipe: QEMU audio backend -> ring -> AudioTrack playback thread.
+// ---------------------------------------------------------------------------
+static androwin::AudioRing g_audioRing(8192);
+
+JNIEXPORT void JNICALL
+Java_com_androwin_core_engine_NativeEngine_audioConfigure(
+    JNIEnv*, jobject, jint sampleRate, jint channels) {
+    g_audioRing.configure(sampleRate, channels);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_audioRingAvailable(JNIEnv*, jobject) {
+    return (jint)g_audioRing.available();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_audioPullFrames(
+    JNIEnv* env, jobject, jshortArray out) {
+    jsize len = env->GetArrayLength(out);
+    int channels = g_audioRing.channels();
+    if (channels <= 0) return 0;
+    size_t frames = (size_t)len / channels;
+    std::vector<int16_t> tmp(frames * channels);
+    size_t got = g_audioRing.read(tmp.data(), frames);
+    if (got > 0) {
+        env->SetShortArrayRegion(out, 0, (jsize)(got * channels), tmp.data());
+    }
+    return (jint)got;
 }
 
 // ---------------------------------------------------------------------------
