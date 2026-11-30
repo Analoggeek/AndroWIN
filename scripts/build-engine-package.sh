@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# AndroWIN — build the complete engine package for Android (aarch64 devices):
+#   1) Cross-build engine dependencies (zlib, libffi, pcre2, glib, pixman, libslirp)
+#      for aarch64-linux-android29 (Bionic).
+#   2) Cross-build QEMU v10.2.0 (aarch64/x86_64/i386 softmmu targets, TCG).
+#   3) Build UEFI guest firmware (scripts/build-firmware.sh — host compiler).
+#   4) Stage + package as engine.tar.gz and emit engine-manifest.json with
+#      real SHA-256 hashes (the manifest format the app's ManifestVerifier
+#      parses: engine_version + components[{name, sha256, required}]).
+#
+# Requirements:
+#   - ANDROID_NDK_HOME: Android NDK r26+ root
+#   - Host tools: git, curl, cmake, ninja, meson, pkg-config, python3, tar
+#   - For firmware: nasm, acpica-tools (iasl), uuid-dev
+#
+# Outputs (native-engine/out/):
+#   engine.tar.gz          — components/qemu-system-* + firmware/*.fd
+#   engine-manifest.json   — SHA-256 manifest (release asset "engine-manifest.json")
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="${ROOT}/native-engine/out"
+DEPS="${OUT}/deps"
+SRC="${OUT}/src"
+STAGE="${OUT}/engine"
+JOBS="$(nproc)"
+
+: "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the Android NDK root (r26+)}"
+TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64"
+API=29
+TRIPLE="aarch64-linux-android${API}"
+export CC="${TOOLCHAIN}/bin/${TRIPLE}-clang"
+export CXX="${TOOLCHAIN}/bin/${TRIPLE}-clang++"
+export AR="${TOOLCHAIN}/bin/llvm-ar"
+export RANLIB="${TOOLCHAIN}/bin/llvm-ranlib"
+export STRIP="${TOOLCHAIN}/bin/llvm-strip"
+for tool in "${CC}" "${CXX}" "${AR}"; do
+  [ -x "${tool}" ] || { echo "NDK toolchain missing: ${tool}" >&2; exit 1; }
+done
+
+fetch() {
+  # fetch <url> <dest-tarball> <strip-components> <dest-dir>
+  local url="$1" tarball="$2" strip="$3" dest="$4"
+  mkdir -p "${dest}"
+  if [ ! -f "${tarball}" ]; then
+    echo "==> fetching ${url}"
+    curl -fsSL --retry 3 "${url}" -o "${tarball}"
+  fi
+  rm -rf "${dest:?}"/* 
+  tar -xf "${tarball}" -C "${dest}" --strip-components="${strip}"
+}
+
+# ---------------------------------------------------------------- deps ----
+export PKG_CONFIG_LIBDIR="${DEPS}/lib/pkgconfig"
+export PKG_CONFIG_PATH="${DEPS}/lib/pkgconfig"
+CROSS_FILE="${SRC}/android-cross.ini"
+cat > "${CROSS_FILE}" <<XEOF
+[binaries]
+c = '${CC}'
+cpp = '${CXX}'
+ar = '${AR}'
+ranlib = '${RANLIB}'
+strip = '${STRIP}'
+pkg-config = 'pkg-config'
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+XEOF
+
+build_zlib() {
+  echo "==> zlib"
+  fetch "https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.1" \
+    "${SRC}/zlib.tar.gz" 1 "${SRC}/zlib"
+  cmake -S "${SRC}/zlib" -B "${SRC}/zlib-build" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-${API}" \
+    -DCMAKE_INSTALL_PREFIX="${DEPS}" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=ON
+  cmake --build "${SRC}/zlib-build" -j "${JOBS}"
+  cmake --install "${SRC}/zlib-build"
+}
+
+build_libffi() {
+  echo "==> libffi"
+  fetch "https://codeload.github.com/libffi/libffi/tar.gz/refs/tags/v3.4.6" \
+    "${SRC}/libffi.tar.gz" 1 "${SRC}/libffi"
+  meson setup "${SRC}/libffi-build" "${SRC}/libffi" \
+    --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
+    --libdir lib -Dbuildtype=release -Dtests=false -Ddefault_library=shared
+  ninja -C "${SRC}/libffi-build" -j "${JOBS}"
+  ninja -C "${SRC}/libffi-build" install
+}
+
+build_pcre2() {
+  echo "==> pcre2"
+  fetch "https://codeload.github.com/PCRE2Project/pcre2/tar.gz/refs/tags/pcre2-10.43" \
+    "${SRC}/pcre2.tar.gz" 1 "${SRC}/pcre2"
+  cmake -S "${SRC}/pcre2" -B "${SRC}/pcre2-build" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-${API}" \
+    -DCMAKE_INSTALL_PREFIX="${DEPS}" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=ON -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2GREP=OFF
+  cmake --build "${SRC}/pcre2-build" -j "${JOBS}"
+  cmake --install "${SRC}/pcre2-build"
+}
+
+build_glib() {
+  echo "==> glib"
+  fetch "https://codeload.github.com/GNOME/glib/tar.gz/refs/tags/2.78.6" \
+    "${SRC}/glib.tar.gz" 1 "${SRC}/glib"
+  meson setup "${SRC}/glib-build" "${SRC}/glib" \
+    --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
+    --libdir lib -Dbuildtype=release \
+    -Dtests=false -Dgtk_doc=false -Dintrospection=disabled \
+    -Dselinux=disabled -Dlibmount=disabled -Dman-pages=disabled \
+    -Ddtrace=false -Dsystemtap=disabled -Diconv=libc -Ddefault_library=shared
+  ninja -C "${SRC}/glib-build" -j "${JOBS}"
+  ninja -C "${SRC}/glib-build" install
+}
+
+build_pixman() {
+  echo "==> pixman"
+  fetch "https://gitlab.freedesktop.org/pixman/-/archive/pixman-0.43.4/pixman-pixman-0.43.4.tar.gz" \
+    "${SRC}/pixman.tar.gz" 1 "${SRC}/pixman"
+  meson setup "${SRC}/pixman-build" "${SRC}/pixman" \
+    --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
+    --libdir lib -Dbuildtype=release -Ddefault_library=shared
+  ninja -C "${SRC}/pixman-build" -j "${JOBS}"
+  ninja -C "${SRC}/pixman-build" install
+}
+
+build_libslirp() {
+  echo "==> libslirp"
+  fetch "https://codeload.github.com/qemu/libslirp/tar.gz/refs/tags/v4.9.0" \
+    "${SRC}/libslirp.tar.gz" 1 "${SRC}/libslirp"
+  meson setup "${SRC}/libslirp-build" "${SRC}/libslirp" \
+    --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
+    --libdir lib -Dbuildtype=release -Ddefault_library=shared
+  ninja -C "${SRC}/libslirp-build" -j "${JOBS}"
+  ninja -C "${SRC}/libslirp-build" install
+}
+
+# ---------------------------------------------------------------- qemu ----
+build_qemu() {
+  echo "==> QEMU v10.2.0"
+  fetch "https://codeload.github.com/qemu/qemu/tar.gz/refs/tags/v10.2.0" \
+    "${SRC}/qemu.tar.gz" 1 "${SRC}/qemu"
+  QEMU_SRC="${SRC}/qemu"
+  SYSROOT="${TOOLCHAIN}/sysroot"
+  ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -D__ANDROID_API__=${API} -I${DEPS}/include"
+  ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC -L${DEPS}/lib"
+
+  mkdir -p "${QEMU_SRC}/build-android"
+  cd "${QEMU_SRC}/build-android"
+  ../configure \
+    --cross-prefix="${TRIPLE}-" \
+    --cc="${CC}" \
+    --cxx="${CXX}" \
+    --extra-cflags="${ANDROID_CFLAGS}" \
+    --extra-ldflags="${ANDROID_LDFLAGS}" \
+    --target-list=aarch64-softmmu,x86_64-softmmu,i386-softmmu \
+    --enable-tcg \
+    --disable-kvm \
+    --enable-capstone=disabled \
+    --disable-werror \
+    --disable-docs \
+    --disable-gtk \
+    --disable-sdl \
+    --disable-guest-agent \
+    --disable-tools \
+    --prefix=/opt/androwin
+  ninja qemu-system-aarch64 qemu-system-x86_64 qemu-system-i386 -j "${JOBS}"
+  cd "${ROOT}"
+}
+
+# ------------------------------------------------------------- firmware ---
+build_firmware() {
+  echo "==> UEFI firmware (EDK II)"
+  "${ROOT}/scripts/build-firmware.sh"
+}
+
+# --------------------------------------------------------------- stage ----
+stage_and_package() {
+  mkdir -p "${STAGE}/components" "${STAGE}/firmware"
+  for bin in qemu-system-aarch64 qemu-system-x86_64 qemu-system-i386; do
+    src="${SRC}/qemu/build-android/${bin}"
+    [ -f "${src}" ] || { echo "missing ${src}" >&2; exit 1; }
+    "${STRIP}" --strip-unneeded "${src}"
+    cp -v "${src}" "${STAGE}/components/"
+  done
+  for fw in QEMU_EFI.fd OVMF.fd; do
+    src="${OUT}/firmware/${fw}"
+    [ -f "${src}" ] || { echo "missing ${src}" >&2; exit 1; }
+    cp -v "${src}" "${STAGE}/firmware/"
+  done
+
+  # ustar archive with clean short paths (matches manifest names exactly).
+  tar --format=ustar -czf "${OUT}/engine.tar.gz" -C "${STAGE}" components firmware
+
+  python3 - "${STAGE}" "${OUT}/engine-manifest.json" <<'PYEOF'
+import hashlib, json, sys, os
+stage, out = sys.argv[1], sys.argv[2]
+names = [
+    "components/qemu-system-aarch64",
+    "components/qemu-system-x86_64",
+    "components/qemu-system-i386",
+    "firmware/QEMU_EFI.fd",
+    "firmware/OVMF.fd",
+]
+components = []
+for name in names:
+    path = os.path.join(stage, name)
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    components.append({"name": name, "sha256": h.hexdigest(), "required": True})
+manifest = {"engine_version": "qemu-10.2.0-androwin-1", "components": components}
+with open(out, "w") as f:
+    json.dump(manifest, f, indent=2)
+print("wrote", out)
+PYEOF
+
+  ls -lh "${OUT}/engine.tar.gz"
+  cat "${OUT}/engine-manifest.json"
+}
+
+build_zlib
+build_libffi
+build_pcre2
+build_glib
+build_pixman
+build_libslirp
+build_qemu
+build_firmware
+stage_and_package
+echo "==> Engine package ready: ${OUT}/engine.tar.gz"

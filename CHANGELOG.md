@@ -4,6 +4,28 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.3] — 2026-11-30 (Engine setup: real download + install flow)
+
+### Added
+- **Engine package pipeline** (`scripts/build-engine-package.sh` +
+  `.github/workflows/engine-package.yml`): cross-builds the engine
+  dependencies (zlib, libffi, pcre2, glib, pixman, libslirp) and QEMU v10.2.0
+  for aarch64-linux-android29, builds UEFI firmware via
+  `scripts/build-firmware.sh`, and packages `engine.tar.gz` +
+  `engine-manifest.json` (real SHA-256 hashes) as release assets.
+- **Engine setup now really installs**: DownloadManager extracts the
+  .tar.gz package (path-sanitised ustar extractor), verifies every component
+  against the manifest with the native ManifestVerifier, and only then
+  installs guest firmware into the firmware store. Verified-only rule kept:
+  failed packages are deleted.
+- Engine setup URLs pre-filled with the release asset defaults
+  (…/releases/latest/download/engine.tar.gz + engine-manifest.json).
+- Firmware status shows both `QEMU_EFI.fd` and `OVMF.fd`.
+
+### Fixed
+- `scripts/build-firmware.sh` now initialises EDK II submodules recursively
+  (ArmVirtQemu needs berkeley-softfloat-3 etc.).
+
 ## [0.3.2] — 2026-11-30 (Start-error guidance)
 
 ### Fixed

@@ -30,14 +30,21 @@ import java.io.File
  * incomplete package is rejected and deleted — the engine never loads
  * unverified binaries. Windows ISOs are NOT part of this flow.
  */
+// Default engine package locations (release pipeline assets — see
+// scripts/build-engine-package.sh). Users may override both fields.
+private const val DEFAULT_PACKAGE_URL =
+    "https://github.com/Analoggeek/AndroWIN/releases/latest/download/engine.tar.gz"
+private const val DEFAULT_MANIFEST_URL =
+    "https://github.com/Analoggeek/AndroWIN/releases/latest/download/engine-manifest.json"
+
 @Composable
 fun EngineSetupScreen() {
     val context = LocalContext.current
     val storage = remember { StorageManager(context) }
     val downloads = remember { DownloadManager() }
 
-    var packageUrl by remember { mutableStateOf("") }
-    var manifestUrl by remember { mutableStateOf("") }
+    var packageUrl by remember { mutableStateOf(DEFAULT_PACKAGE_URL) }
+    var manifestUrl by remember { mutableStateOf(DEFAULT_MANIFEST_URL) }
     var busy by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf("") }
 
@@ -60,7 +67,9 @@ fun EngineSetupScreen() {
                 Text("Current state", style = MaterialTheme.typography.titleMedium)
                 Text("Engine components: ${if (components.isDirectory && (components.list()?.isNotEmpty() == true)) "installed" else "not installed"}")
                 Text("Manifest: ${if (manifest.exists()) "present" else "missing"}")
-                Text("Firmware: ${File(storage.firmwareRoot, "QEMU_EFI.fd").let { if (it.exists()) "QEMU_EFI.fd ✓" else "QEMU_EFI.fd ✗" }}")
+                Text("Firmware: " + listOf("QEMU_EFI.fd", "OVMF.fd").joinToString("  ") { f ->
+                    "$f ${if (File(storage.firmwareRoot, f).exists()) "✓" else "✗"}"
+                })
             }
         }
 
@@ -92,7 +101,8 @@ fun EngineSetupScreen() {
                             }
                         }
                         val status = downloads.downloadAndVerifyEngine(
-                            packageUrl, manifestFile, storage.engineRoot
+                            packageUrl, manifestFile, storage.engineRoot,
+                            storage.firmwareRoot
                         )
                         result = if (status.ok) {
                             "Engine ${status.engineVersion} installed and verified."
