@@ -1,0 +1,213 @@
+package com.androwin.ui
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+
+// X11 keysyms (the RFB wire format).
+private const val KEY_ESC = 0xFF1B
+private const val KEY_TAB = 0xFF09
+private const val KEY_CTRL = 0xFFE3
+private const val KEY_SHIFT = 0xFFE1
+private const val KEY_ALT = 0xFFE9
+private const val KEY_SUPER = 0xFFEB
+private const val KEY_DEL = 0xFFFF
+private const val KEY_LEFT = 0xFF51
+private const val KEY_UP = 0xFF52
+private const val KEY_RIGHT = 0xFF53
+private const val KEY_DOWN = 0xFF54
+private const val KEY_SPACE = 0x20
+private const val KEY_ENTER = 0xFF0D
+
+/**
+ * Windows desktop viewer: renders the guest framebuffer and translates touch
+ * into absolute pointer events. The keyboard toolbar provides sticky
+ * modifiers (tap Ctrl once to hold it) plus system keys that a phone
+ * keyboard cannot send. Real render loop over the RFB display session.
+ */
+@Composable
+fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
+    var frame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var viewSize by remember { mutableStateOf(IntSize.Zero) }
+    var status by remember { mutableStateOf("Connecting to VM display…") }
+
+    DisposableEffect(Unit) {
+        onDispose { session.close() }
+    }
+
+    // Render loop: request updates and pull frames while the screen is visible.
+    LaunchedEffect(Unit) {
+        var incremental = false
+        while (isActive) {
+            session.requestUpdate(incremental)
+            val bmp = session.frame()
+            if (bmp != null) {
+                frame = bmp.asImageBitmap()
+                status = "Live — ${session.frameWidth()}x${session.frameHeight()}"
+                incremental = true
+            }
+            delay(33) // ~30 FPS target; real frames only
+        }
+    }
+
+    Column(Modifier.fillMaxSize().padding(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Windows desktop", style = MaterialTheme.typography.titleMedium)
+            Button(onClick = onExit) { Text("Exit") }
+        }
+        Text(status, style = MaterialTheme.typography.bodySmall)
+
+        KeyboardToolbar(session)
+
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .onSizeChanged { viewSize = it }
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        val w = session.frameWidth()
+                        val h = session.frameHeight()
+                        if (w > 0 && h > 0 && viewSize.width > 0) {
+                            val gx = (offset.x * w / viewSize.width).toInt()
+                            val gy = (offset.y * h / viewSize.height).toInt()
+                            session.pointer(gx, gy, 0x01)  // press
+                            session.pointer(gx, gy, 0x00)  // release
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            val w = session.frameWidth()
+                            val h = session.frameHeight()
+                            if (w > 0 && h > 0 && viewSize.width > 0) {
+                                session.pointer(
+                                    (offset.x * w / viewSize.width).toInt(),
+                                    (offset.y * h / viewSize.height).toInt(),
+                                    0x01
+                                )
+                            }
+                        },
+                        onDrag = { change, _ ->
+                            val w = session.frameWidth()
+                            val h = session.frameHeight()
+                            if (w > 0 && h > 0 && viewSize.width > 0) {
+                                session.pointer(
+                                    (change.position.x * w / viewSize.width).toInt(),
+                                    (change.position.y * h / viewSize.height).toInt(),
+                                    0x01
+                                )
+                            }
+                        },
+                        onDragEnd = {
+                            session.pointer(0, 0, 0x00)
+                        }
+                    )
+                }
+        ) {
+            frame?.let {
+                Image(
+                    bitmap = it,
+                    contentDescription = "Windows desktop",
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Sticky-modifier keyboard toolbar. Tapping Ctrl/Shift/Alt/Win latches the
+ * modifier down until tapped again (touch keyboards have no chorded keys).
+ * "Ctrl+Alt+Del" sends the full sequence for Windows security screens.
+ */
+@Composable
+private fun KeyboardToolbar(session: DisplaySession) {
+    val latched = remember { mutableStateMapOf("ctrl" to false, "shift" to false, "alt" to false, "win" to false) }
+
+    fun tap(label: String, keysym: Int) {
+        val now = !(latched[label] ?: false)
+        latched[label] = now
+        session.key(now, keysym)
+    }
+
+    Column {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            listOf(
+                "Ctrl" to KEY_CTRL, "Shift" to KEY_SHIFT, "Alt" to KEY_ALT, "Win" to KEY_SUPER
+            ).forEach { (label, sym) ->
+                val key = label.lowercase()
+                Button(onClick = { tap(key, sym) }) {
+                    Text(if (latched[key] == true) "$label ●" else label)
+                }
+            }
+            OutlinedButton(onClick = {
+                session.key(true, KEY_CTRL); session.key(true, KEY_ALT)
+                session.key(true, KEY_DEL); session.key(false, KEY_DEL)
+                session.key(false, KEY_ALT); session.key(false, KEY_CTRL)
+                latched["ctrl"] = false; latched["alt"] = false
+            }) { Text("Ctrl+Alt+Del") }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            OutlinedButton(onClick = { session.key(true, KEY_ESC); session.key(false, KEY_ESC) }) { Text("Esc") }
+            OutlinedButton(onClick = { session.key(true, KEY_TAB); session.key(false, KEY_TAB) }) { Text("Tab") }
+            OutlinedButton(onClick = { session.key(true, KEY_ENTER); session.key(false, KEY_ENTER) }) { Text("Enter") }
+            OutlinedButton(onClick = { session.key(true, KEY_SPACE); session.key(false, KEY_SPACE) }) { Text("Space") }
+            OutlinedButton(onClick = { session.key(true, KEY_DEL); session.key(false, KEY_DEL) }) { Text("Del") }
+            OutlinedButton(onClick = { session.key(true, KEY_LEFT); session.key(false, KEY_LEFT) }) { Text("←") }
+            OutlinedButton(onClick = { session.key(true, KEY_UP); session.key(false, KEY_UP) }) { Text("↑") }
+            OutlinedButton(onClick = { session.key(true, KEY_DOWN); session.key(false, KEY_DOWN) }) { Text("↓") }
+            OutlinedButton(onClick = { session.key(true, KEY_RIGHT); session.key(false, KEY_RIGHT) }) { Text("→") }
+            (1..12).forEach { n ->
+                OutlinedButton(onClick = {
+                    val sym = 0xFFBE + (n - 1)
+                    session.key(true, sym); session.key(false, sym)
+                }) { Text("F$n") }
+            }
+        }
+    }
+}
