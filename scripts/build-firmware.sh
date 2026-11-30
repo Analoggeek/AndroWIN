@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# AndroWIN — build UEFI firmware images (EDK II) for the VM guests.
+#   AAVMF-style QEMU_EFI.fd  -> aarch64 guest (Windows ARM64)
+#   OVMF.fd                  -> x86_64 guest (Windows x64/x86)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FW_SRC="${ROOT}/native-engine/edk2"
+OUT="${ROOT}/native-engine/out/firmware"
+EDK2_TAG="${EDK2_TAG:-edk2-stable202502}"
+
+echo "==> Building UEFI firmware (${EDK2_TAG})"
+mkdir -p "${OUT}"
+
+if [ ! -d "${FW_SRC}/.git" ]; then
+  git clone https://github.com/tianocore/edk2.git "${FW_SRC}"
+fi
+cd "${FW_SRC}"
+git fetch --tags
+git checkout "${EDK2_TAG}"
+git submodule update --init
+
+# Build host-side firmware images with the standard EDK II flow.
+# These are guest firmware blobs (not Android binaries), so the host compiler
+# is correct here. See docs/BUILD.md for the pinned toolchain requirements.
+make -C BaseTools -j"$(nproc)"
+
+# ARM64 guest firmware (QEMU_EFI.fd)
+source edksetup.sh
+build -a AARCH64 -t GCC5 -p ArmVirtQemu.dsc -b RELEASE
+cp Build/ArmVirtQemu/RELEASE_GCC5/FV/QEMU_EFI.fd "${OUT}/"
+
+# x86_64 guest firmware (OVMF.fd)
+build -a X64 -t GCC5 -p OvmfPkg/OvmfPkgX64.dsc -b RELEASE
+cp Build/OvmfX64/RELEASE_GCC5/FV/OVMF.fd "${OUT}/"
+
+echo "==> Firmware staged in ${OUT}"
