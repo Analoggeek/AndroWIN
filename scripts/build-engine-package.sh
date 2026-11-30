@@ -210,6 +210,17 @@ build_qemu() {
     "${SRC}/qemu.tar.gz" 1 "${SRC}/qemu"
   QEMU_SRC="${SRC}/qemu"
   SYSROOT="${TOOLCHAIN}/sysroot"
+  # QEMU's meson probes has_function('fallocate') without a prefix (false
+  # negative on Bionic) while the FALLOC_* flag probes succeed, which leaves
+  # do_fallocate undefined but its callers compiled (block/file-posix.c).
+  # (1) give the probe its header; (2) tie the flag-only blocks to
+  # CONFIG_FALLOCATE so the inconsistent combination cannot compile.
+  sed -i "s/has_function('fallocate')/has_function('fallocate', prefix: '#include <fcntl.h>')/" \
+    "${QEMU_SRC}/meson.build"
+  sed -i \
+    -e 's/^#ifdef CONFIG_FALLOCATE_ZERO_RANGE$/#if defined(CONFIG_FALLOCATE_ZERO_RANGE) \&\& defined(CONFIG_FALLOCATE)/' \
+    -e 's/^#ifdef CONFIG_FALLOCATE_PUNCH_HOLE$/#if defined(CONFIG_FALLOCATE_PUNCH_HOLE) \&\& defined(CONFIG_FALLOCATE)/' \
+    "${QEMU_SRC}/block/file-posix.c"
   # Bionic ships no prototypes for POSIX shm_open/shm_unlink anywhere in its
   # headers (the symbols exist in libc since API 26). qemu/oslib-posix.c uses
   # them unconditionally. Force-include a compat header that declares them.
