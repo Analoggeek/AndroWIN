@@ -51,7 +51,11 @@ jobs:
       - name: Surface compiler errors as annotations
         if: failure()
         run: |
-          grep -E "^(e: |error: |FAILURE:|> Task .* FAILED|What went wrong)" build.log | head -40 | while IFS= read -r line; do
+          {
+            grep -E "^e: " build.log | head -30
+            awk '/What went wrong/,/^\* Try/' build.log | head -25
+            grep -E "^(Execution failed|> |Caused by|Could not|Failed to)" build.log | head -25
+          } | sort -u | while IFS= read -r line; do
             echo "::error::${line}"
           done
 
