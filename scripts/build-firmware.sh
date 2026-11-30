@@ -18,7 +18,7 @@ fi
 cd "${FW_SRC}"
 git fetch --tags
 git checkout "${EDK2_TAG}"
-git submodule update --init
+git submodule update --init --recursive
 
 # Build host-side firmware images with the standard EDK II flow.
 # These are guest firmware blobs (not Android binaries), so the host compiler
