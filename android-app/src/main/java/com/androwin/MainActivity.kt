@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +27,11 @@ import com.androwin.core.vm.VmController
 import com.androwin.ui.DesktopViewerScreen
 import com.androwin.ui.DisplaySession
 import com.androwin.ui.InstallationWizard
+import com.androwin.ui.IsoLibraryScreen
+import com.androwin.ui.PerformanceMonitorScreen
+import com.androwin.ui.SettingsScreen
+import com.androwin.ui.StorageScreen
+import com.androwin.ui.TroubleshootingScreen
 import com.androwin.ui.VmManagerScreen
 
 /**
@@ -81,12 +87,16 @@ fun AndroWinApp(scanner: HardwareScanner) {
                         onScan = { report = scanner.scan() }
                     )
 
-                    androidx.compose.material3.Button(onClick = { screen = Screen.WIZARD }) {
-                        Text("Install Windows…")
-                    }
-                    androidx.compose.material3.Button(onClick = { screen = Screen.VMS }) {
-                        Text("Virtual machines")
-                    }
+                    Text("Manage", style = MaterialTheme.typography.titleMedium)
+                    MenuButton("Install Windows…") { screen = Screen.WIZARD }
+                    MenuButton("Virtual machines") { screen = Screen.VMS }
+                    MenuButton("Desktop viewer") { screen = Screen.DESKTOP }
+                    Text("Monitor & maintain", style = MaterialTheme.typography.titleMedium)
+                    MenuButton("Performance monitor") { screen = Screen.PERF }
+                    MenuButton("Storage") { screen = Screen.STORAGE }
+                    MenuButton("ISO library") { screen = Screen.ISOS }
+                    MenuButton("Troubleshooting center") { screen = Screen.TROUBLE }
+                    MenuButton("Settings") { screen = Screen.SETTINGS }
                 }
 
                 Screen.WIZARD -> InstallationWizard(
@@ -108,12 +118,46 @@ fun AndroWinApp(scanner: HardwareScanner) {
                         onExit = { screen = Screen.VMS }
                     )
                 }
+
+                Screen.PERF -> {
+                    PerformanceMonitorScreen(report)
+                    MenuButton("Back to dashboard") { screen = Screen.DASHBOARD }
+                }
+
+                Screen.STORAGE -> {
+                    StorageScreen()
+                    MenuButton("Back to dashboard") { screen = Screen.DASHBOARD }
+                }
+
+                Screen.ISOS -> {
+                    IsoLibraryScreen()
+                    MenuButton("Back to dashboard") { screen = Screen.DASHBOARD }
+                }
+
+                Screen.TROUBLE -> {
+                    TroubleshootingScreen()
+                    MenuButton("Back to dashboard") { screen = Screen.DASHBOARD }
+                }
+
+                Screen.SETTINGS -> {
+                    SettingsScreen()
+                    MenuButton("Back to dashboard") { screen = Screen.DASHBOARD }
+                }
             }
         }
     }
 }
 
-private enum class Screen { DASHBOARD, WIZARD, VMS, DESKTOP }
+private enum class Screen {
+    DASHBOARD, WIZARD, VMS, DESKTOP, PERF, STORAGE, ISOS, TROUBLE, SETTINGS
+}
+
+@Composable
+private fun MenuButton(label: String, onClick: () -> Unit) {
+    androidx.compose.material3.Button(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+        Text(label)
+    }
+}
 
 @Composable
 fun HardwarePanel(report: HardwareReport?, onScan: () -> Unit) {

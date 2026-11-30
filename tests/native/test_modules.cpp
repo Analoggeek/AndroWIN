@@ -23,6 +23,7 @@
 #include "../../android-app/src/main/cpp/input_bridge.h"
 #include "../../android-app/src/main/cpp/perf_sampler.h"
 #include "../../android-app/src/main/cpp/audio_pipe.h"
+#include "../../android-app/src/main/cpp/diagnostics.h"
 #include "../../android-app/src/main/cpp/json.h"
 
 using namespace androwin;
@@ -357,6 +358,68 @@ static void testAudioPipe(const std::string& workdir) {
     }
 }
 
+// ---------------------------------------------------------------------------
+static void testDiagnostics(const std::string& workdir) {
+    auto findCheck = [](const std::vector<DiagnosticCheck>& checks,
+                        const std::string& id) -> const DiagnosticCheck* {
+        for (const auto& c : checks) if (c.id == id) return &c;
+        return nullptr;
+    };
+
+    // --- healthy-ish environment ---------------------------------------
+    std::string engineDir = workdir + "/diag-engine";
+    std::string fwDir = workdir + "/diag-fw";
+    mkdir(engineDir.c_str(), 0755);
+    mkdir(fwDir.c_str(), 0755);
+    writeFile(engineDir + "/qemu-system-aarch64", "fake engine");
+    writeFile(fwDir + "/QEMU_EFI.fd", "fake firmware");
+    writeFile(fwDir + "/OVMF.fd", "fake ovmf");
+
+    // engine manifest that matches the staged files
+    auto manifest = ManifestVerifier::generate(engineDir, "AndroWIN", "0.1.0");
+    writeFile(workdir + "/diag-manifest.json", manifest);
+
+    auto diagChecks = Diagnostics::run(engineDir, fwDir, workdir, workdir + "/diag-manifest.json");
+    CHECK_EQ(diagChecks.size(), size_t(6));
+    auto* engine = findCheck(diagChecks, "engine.qemu");
+    CHECK(engine && engine->status == "ok");
+    auto* fwArm = findCheck(diagChecks, "firmware.arm64");
+    CHECK(fwArm && fwArm->status == "ok");
+    auto* fwX64 = findCheck(diagChecks, "firmware.x64");
+    CHECK(fwX64 && fwX64->status == "ok");
+    auto* manifestCheck = findCheck(diagChecks, "manifest.verify");
+    CHECK(manifestCheck && manifestCheck->status == "ok");
+    auto* storage = findCheck(diagChecks, "storage.free");
+    CHECK(storage && (storage->status == "ok" || storage->status == "warn"));
+    auto* kvm = findCheck(diagChecks, "kvm.access");
+    CHECK(kvm && (kvm->status == "ok" || kvm->status == "warn"));
+
+    // --- broken environment: empty dirs, no manifest -------------------
+    std::string emptyEngine = workdir + "/diag-empty";
+    mkdir(emptyEngine.c_str(), 0755);
+    auto bad = Diagnostics::run(emptyEngine, emptyEngine, workdir, "");
+    auto* badEngine = findCheck(bad, "engine.qemu");
+    CHECK(badEngine && badEngine->status == "fail");
+    auto* badFw = findCheck(bad, "firmware.arm64");
+    CHECK(badFw && badFw->status == "fail");
+    auto* noManifest = findCheck(bad, "manifest.verify");
+    CHECK(noManifest && noManifest->status == "warn");
+
+    // --- tampered engine fails manifest verification -------------------
+    writeFile(engineDir + "/qemu-system-aarch64", "TAMPERED");
+    auto tampered = Diagnostics::run(engineDir, fwDir, workdir, workdir + "/diag-manifest.json");
+    auto* tamperedCheck = findCheck(tampered, "manifest.verify");
+    CHECK(tamperedCheck && tamperedCheck->status == "fail");
+
+    // --- JSON schema ---------------------------------------------------
+    auto parsed = json::Value::parse(
+        Diagnostics::runToJson(engineDir, fwDir, workdir, ""));
+    CHECK(parsed.has("checks"));
+    CHECK(parsed["summary"].has("ok"));
+    CHECK(parsed["summary"].has("fail"));
+    CHECK_EQ(parsed["checks"].asArray().size(), size_t(6));
+}
+
 int main(int argc, char** argv) {
     std::string workdir = argc > 1 ? argv[1] : "/tmp";
     printf("AndroWIN native module tests\n");
@@ -367,6 +430,7 @@ int main(int argc, char** argv) {
     testInputBridge();
     testPerfSampler();
     testAudioPipe(workdir);
+    testDiagnostics(workdir);
     printf("----------------------------\n");
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

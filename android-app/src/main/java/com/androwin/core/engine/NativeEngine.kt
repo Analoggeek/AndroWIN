@@ -58,6 +58,11 @@ object NativeEngine {
     /** Host telemetry sample (JSON): CPU %, memory, VM process CPU, thermal. */
     external fun samplePerformance(vmPid: Int): String
 
+    /** Run environment diagnostics (JSON checks with ok/warn/fail status). */
+    external fun runDiagnostics(
+        engineDir: String, firmwareDir: String, dataDir: String, manifestFile: String
+    ): String
+
     /** Inject a touch as QMP input events. Returns 0 or a negative error code. */
     external fun sendTouch(
         vmId: Int, x: Float, y: Float, viewWidth: Int, viewHeight: Int,

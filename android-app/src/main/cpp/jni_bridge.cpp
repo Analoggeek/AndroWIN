@@ -8,6 +8,7 @@
 #include "perf_sampler.h"
 #include "rfb_client.h"
 #include "audio_pipe.h"
+#include "diagnostics.h"
 
 namespace {
 
@@ -89,6 +90,15 @@ Java_com_androwin_core_engine_NativeEngine_samplePerformance(
     JNIEnv* env, jobject, jint vmPid) {
     static androwin::PerfSampler sampler;
     return env->NewStringUTF(sampler.sample(vmPid).toJson().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_androwin_core_engine_NativeEngine_runDiagnostics(
+    JNIEnv* env, jobject, jstring engineDir, jstring firmwareDir,
+    jstring dataDir, jstring manifestFile) {
+    return env->NewStringUTF(androwin::Diagnostics::runToJson(
+        jstringToStd(env, engineDir), jstringToStd(env, firmwareDir),
+        jstringToStd(env, dataDir), jstringToStd(env, manifestFile)).c_str());
 }
 
 JNIEXPORT jint JNICALL
