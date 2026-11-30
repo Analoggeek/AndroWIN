@@ -52,6 +52,25 @@ blob = bytes((i * 37 + 11) % 256 for i in range(100_000))
 (work / 'testblob.sha256').write_text(hashlib.sha256(blob).hexdigest())
 "
 
+echo "==> Building display bridge tests (RFB/VNC client)"
+g++ -std=c++20 -Wall -Wextra -Werror \
+  -I "${SRC}" \
+  "${ROOT}/tests/native/test_display.cpp" \
+  "${SRC}/rfb_client.cpp" \
+  -o "${OUT}/test_display" \
+  -pthread
+
+echo "==> Starting fake VNC servers"
+PORT1=$((20000 + $$ % 10000))
+PORT2=$((PORT1 + 1))
+python3 "${ROOT}/tests/native/fake_vnc_server.py" "${PORT1}" 64 48 &
+FAKE1=$!
+python3 "${ROOT}/tests/native/fake_vnc_server.py" "${PORT2}" 64 48 --shift &
+FAKE2=$!
+trap 'kill ${FAKE1} ${FAKE2} 2>/dev/null || true' EXIT
+sleep 1
+
 echo "==> Running"
 "${OUT}/test_engine" "${ISO_DIR}"
 "${OUT}/test_modules" "${WORK}"
+"${OUT}/test_display" "${PORT1}" "${PORT2}"

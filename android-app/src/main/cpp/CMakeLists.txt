@@ -14,6 +14,7 @@ add_library(androwin SHARED
     vm_config.cpp
     qmp_client.cpp
     iso_inspector.cpp
+    rfb_client.cpp
     sha256.cpp
     manifest_verifier.cpp
     input_bridge.cpp

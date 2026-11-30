@@ -29,7 +29,7 @@ import org.json.JSONObject
  * VMs that actually exist — no placeholder rows, no simulated boots.
  */
 @Composable
-fun VmManagerScreen(vmController: VmController) {
+fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) {
     var lastResult by remember { mutableStateOf("") }
     var capabilities by remember { mutableStateOf("") }
 
@@ -64,6 +64,9 @@ fun VmManagerScreen(vmController: VmController) {
         Card {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("VM controls", style = MaterialTheme.typography.titleMedium)
+                Button(onClick = onShowDesktop) {
+                    Text("Desktop viewer (live VM display)")
+                }
                 Text(
                     "VMs created with the installation wizard appear here. " +
                         "Starting a VM spawns the real QEMU emulator and negotiates QMP — " +

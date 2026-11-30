@@ -23,6 +23,8 @@ import androidx.compose.ui.unit.dp
 import com.androwin.core.hardware.HardwareScanner
 import com.androwin.core.hardware.HardwareReport
 import com.androwin.core.vm.VmController
+import com.androwin.ui.DesktopViewerScreen
+import com.androwin.ui.DisplaySession
 import com.androwin.ui.InstallationWizard
 import com.androwin.ui.VmManagerScreen
 
@@ -54,6 +56,7 @@ fun AndroWinApp(scanner: HardwareScanner) {
     var report by remember { mutableStateOf<HardwareReport?>(null) }
     var screen by remember { mutableStateOf(Screen.DASHBOARD) }
     val vmController = remember { VmController() }
+    val displaySession = remember { DisplaySession() }
 
     Scaffold { padding ->
         Column(
@@ -93,17 +96,24 @@ fun AndroWinApp(scanner: HardwareScanner) {
                 )
 
                 Screen.VMS -> {
-                    VmManagerScreen(vmController)
+                    VmManagerScreen(vmController, onShowDesktop = { screen = Screen.DESKTOP })
                     androidx.compose.material3.Button(onClick = { screen = Screen.DASHBOARD }) {
                         Text("Back to dashboard")
                     }
+                }
+
+                Screen.DESKTOP -> {
+                    DesktopViewerScreen(
+                        session = displaySession,
+                        onExit = { screen = Screen.VMS }
+                    )
                 }
             }
         }
     }
 }
 
-private enum class Screen { DASHBOARD, WIZARD, VMS }
+private enum class Screen { DASHBOARD, WIZARD, VMS, DESKTOP }
 
 @Composable
 fun HardwarePanel(report: HardwareReport?, onScan: () -> Unit) {

@@ -6,6 +6,7 @@
 #include "iso_inspector.h"
 #include "manifest_verifier.h"
 #include "perf_sampler.h"
+#include "rfb_client.h"
 
 namespace {
 
@@ -102,6 +103,66 @@ Java_com_androwin_core_engine_NativeEngine_sendKey(
     JNIEnv*, jobject, jint vmId, jint androidKeycode, jboolean down) {
     return androwin::QemuController::instance().sendKey(
         vmId, androidKeycode, down == JNI_TRUE);
+}
+
+// ---------------------------------------------------------------------------
+// Display bridge: one active RFB session at a time (the visible VM desktop).
+// ---------------------------------------------------------------------------
+static androwin::RfbClient g_display;
+
+JNIEXPORT jboolean JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayConnect(
+    JNIEnv* env, jobject, jstring host, jint port) {
+    return g_display.connect(jstringToStd(env, host), port, 5000) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayClose(JNIEnv*, jobject) {
+    g_display.close();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayRequestUpdate(
+    JNIEnv*, jobject, jboolean incremental) {
+    return g_display.requestUpdate(incremental == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayPoll(JNIEnv*, jobject) {
+    std::vector<androwin::RfbRect> dirty;
+    return g_display.processServerMessages(16, dirty) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayWidth(JNIEnv*, jobject) {
+    return g_display.width();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayHeight(JNIEnv*, jobject) {
+    return g_display.height();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayGetFrame(
+    JNIEnv* env, jobject, jintArray out) {
+    const auto& fb = g_display.framebuffer();
+    jsize len = env->GetArrayLength(out);
+    if ((size_t)len != fb.size()) return JNI_FALSE;
+    env->SetIntArrayRegion(out, 0, len, reinterpret_cast<const jint*>(fb.data()));
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayPointer(
+    JNIEnv*, jobject, jint x, jint y, jbyte buttons) {
+    return g_display.sendPointer(x, y, (uint8_t)buttons) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_androwin_core_engine_NativeEngine_displayKey(
+    JNIEnv*, jobject, jboolean down, jint keysym) {
+    return g_display.sendKey(down == JNI_TRUE, (uint32_t)keysym) ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

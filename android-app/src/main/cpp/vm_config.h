@@ -26,6 +26,7 @@ struct VmConfig {
     bool kvmAvailable = false; // set by the real /dev/kvm probe
     int displayWidth = 1280;
     int displayHeight = 720;
+    int vncDisplay = -1;       // >= 0 => serve RFB on 127.0.0.1:(5900+N)
 
     // Parse a VmConfiguration JSON document (schema from VmConfiguration.kt).
     // Throws std::runtime_error on invalid input.

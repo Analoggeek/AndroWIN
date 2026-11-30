@@ -120,6 +120,23 @@ static void testVmConfig() {
     CHECK(has("user,model=virtio-net-pci"));
     CHECK_EQ(args[0], std::string("qemu-system-aarch64"));
 
+    // No VNC endpoint unless configured (display is -display none)
+    bool hasVnc = false;
+    for (const auto& a : args) if (a.rfind("127.0.0.1:", 0) == 0) hasVnc = true;
+    CHECK(!hasVnc);
+
+    // With vnc_display set, the loopback RFB endpoint appears
+    auto vncCfg = VmConfig::fromJson(R"({
+        "vm_id":"vm-vnc","architecture":"arm64","cpu_cores":2,"ram_mb":1024,
+        "disk_path":"/d.qcow2","firmware_path":"/QEMU_EFI.fd",
+        "qmp_socket_path":"/vm-vnc.qmp","vnc_display":1
+    })");
+    auto vncArgs = vncCfg.buildArgs();
+    bool vncOk = false;
+    for (size_t i = 0; i + 1 < vncArgs.size(); ++i)
+        if (vncArgs[i] == "-vnc" && vncArgs[i + 1] == "127.0.0.1:1") vncOk = true;
+    CHECK(vncOk);
+
     // KVM becomes honest when the probe says so
     auto kvmCfg = VmConfig::fromJson(kArmConfig);
     kvmCfg.kvmAvailable = true;

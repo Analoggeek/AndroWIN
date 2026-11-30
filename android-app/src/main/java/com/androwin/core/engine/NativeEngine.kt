@@ -66,4 +66,18 @@ object NativeEngine {
 
     /** Inject an Android keycode (0 = success, unmapped keys are ignored). */
     external fun sendKey(vmId: Int, androidKeycode: Int, down: Boolean): Int
+
+    // ---- Display bridge (RFB client -> QEMU -vnc 127.0.0.1:N) ----
+    /** Connect the RFB display session. One active session at a time. */
+    external fun displayConnect(host: String, port: Int): Boolean
+    external fun displayClose()
+    external fun displayRequestUpdate(incremental: Boolean): Boolean
+    /** Process server messages for a frame; true when new data arrived. */
+    external fun displayPoll(): Boolean
+    external fun displayWidth(): Int
+    external fun displayHeight(): Int
+    /** Copy the RGB32 framebuffer into [out] as 0xFFRRGGBB ints (size w*h). */
+    external fun displayGetFrame(out: IntArray): Boolean
+    external fun displayPointer(x: Int, y: Int, buttons: Byte): Boolean
+    external fun displayKey(down: Boolean, keysym: Int): Boolean
 }

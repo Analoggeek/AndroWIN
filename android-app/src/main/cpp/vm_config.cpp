@@ -39,6 +39,8 @@ VmConfig VmConfig::fromJson(const std::string& jsonText) {
         cfg.displayWidth = static_cast<int>(root["display_width"].asLong());
     if (root["display_height"].isNumber())
         cfg.displayHeight = static_cast<int>(root["display_height"].asLong());
+    if (root["vnc_display"].isNumber())
+        cfg.vncDisplay = static_cast<int>(root["vnc_display"].asLong());
 
     // Validation — fail early and loudly, never start a mis-configured VM.
     if (cfg.vmId.empty()) throw std::runtime_error("VmConfig: vm_id required");
@@ -128,6 +130,13 @@ std::vector<std::string> VmConfig::buildArgs() const {
 
     // --- Display: none (rendered by the native display bridge) --------
     args.push_back("-display"); args.push_back("none");
+
+    // --- RFB endpoint for the in-app display bridge -------------------
+    // Loopback only: the Android app connects to its own QEMU on-device.
+    if (vncDisplay >= 0) {
+        args.push_back("-vnc");
+        args.push_back("127.0.0.1:" + std::to_string(vncDisplay));
+    }
 
     // --- Control: per-VM QMP socket in app-private storage ------------
     args.push_back("-qmp");
