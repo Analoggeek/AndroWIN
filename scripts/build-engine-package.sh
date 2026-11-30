@@ -195,7 +195,11 @@ build_qemu() {
     "${SRC}/qemu.tar.gz" 1 "${SRC}/qemu"
   QEMU_SRC="${SRC}/qemu"
   SYSROOT="${TOOLCHAIN}/sysroot"
-  ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -D__ANDROID_API__=${API} -I${DEPS}/include"
+  # qemu/osdep.h never includes <sys/mman.h> (glibc gets shm_open via another
+  # path); on Bionic the shm_open/shm_unlink declarations live there, so
+  # force-include it. Also drop the redundant -D__ANDROID_API__ (the NDK
+  # clang already defines it) to silence the redefine warning.
+  ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -I${DEPS}/include -include sys/mman.h"
   ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC -L${DEPS}/lib -llog"
   # QEMU's configure writes its own cross file; it takes pkg-config from the
   # PKG_CONFIG env (falling back to <cross-prefix>pkg-config otherwise).
