@@ -12,8 +12,7 @@
         android:allowBackup="false"
         android:label="AndroWIN"
         android:icon="@mipmap/ic_launcher"
-        android:theme="@style/Theme.AndroWIN"
-        android:extractNativeLibs="true">
+        android:theme="@style/Theme.AndroWIN">
 
         <activity
             android:name=".MainActivity"

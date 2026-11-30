@@ -64,6 +64,12 @@ android {
     buildFeatures {
         compose = true
     }
+
+    packaging {
+        // Equivalent of android:extractNativeLibs="true" (kept out of the
+        // manifest per AGP guidance) — native libs load from the APK directly.
+        jniLibs.useLegacyPackaging = true
+    }
 }
 
 dependencies {

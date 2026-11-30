@@ -1,5 +1,6 @@
 package com.androwin
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -51,8 +52,9 @@ import com.androwin.ui.VmManagerScreen
  * AndroWIN main entry point.
  *
  * Design: dark slate + boot-green brand system (com.androwin.ui.theme),
- * dashboard grid navigation, and a screen-level error boundary so a failing
- * screen shows an honest error card instead of killing the app.
+ * dashboard grid navigation, and a process-level crash guard: any uncaught
+ * error (including native engine Errors) relaunches this activity with an
+ * honest error banner instead of killing the app.
  */
 class MainActivity : ComponentActivity() {
 
@@ -60,23 +62,65 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashGuard()
+        val lastCrash = intent.getStringExtra(EXTRA_LAST_CRASH)
+        // A successful composition resets the crash-loop counter.
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_COUNT, 0).apply()
         setContent {
             com.androwin.ui.theme.AndroWinTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    AndroWinApp(scanner)
+                    AndroWinApp(scanner, lastCrash)
                 }
             }
         }
     }
+
+    /**
+     * Crash guard: an uncaught Throwable (Kotlin exception, JNI Error, even
+     * a composition failure) relaunches the UI with the error preserved and
+     * shown honestly. Three consecutive immediate crashes hand control back
+     * to the system so a broken build can never loop silently.
+     */
+    private fun installCrashGuard() {
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val default = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val count = prefs.getInt(KEY_COUNT, 0)
+            prefs.edit().putInt(KEY_COUNT, count + 1).apply()
+            if (count >= 2) {
+                // Crash loop — let the system show its own dialog.
+                default?.uncaughtException(thread, throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+            try {
+                val restart = Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    .putExtra(
+                        EXTRA_LAST_CRASH,
+                        "${throwable.javaClass.simpleName}: ${throwable.message ?: "no message"}"
+                    )
+                startActivity(restart)
+            } catch (t: Throwable) {
+                default?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    companion object {
+        const val EXTRA_LAST_CRASH = "last_crash"
+        private const val PREFS = "crash_guard"
+        private const val KEY_COUNT = "count"
+    }
 }
 
 @Composable
-fun AndroWinApp(scanner: HardwareScanner) {
+fun AndroWinApp(scanner: HardwareScanner, lastCrash: String? = null) {
     var report by remember { mutableStateOf<HardwareReport?>(null) }
     var screen by remember { mutableStateOf(Screen.DASHBOARD) }
+    var dismissedCrash by remember { mutableStateOf(false) }
     val vmController = remember { VmController() }
     val displaySession = remember { DisplaySession() }
 
@@ -92,12 +136,10 @@ fun AndroWinApp(scanner: HardwareScanner) {
             // The desktop viewer owns the whole surface (no scroll — it is a
             // live pointer/keyboard surface). Every other screen scrolls.
             if (screen == Screen.DESKTOP) {
-                ScreenBoundary {
-                    DesktopViewerScreen(
-                        session = displaySession,
-                        onExit = { screen = Screen.VMS }
-                    )
-                }
+                DesktopViewerScreen(
+                    session = displaySession,
+                    onExit = { screen = Screen.VMS }
+                )
             } else {
                 Column(
                     modifier = Modifier
@@ -106,33 +148,34 @@ fun AndroWinApp(scanner: HardwareScanner) {
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    ScreenBoundary {
-                        when (screen) {
-                            Screen.DASHBOARD -> Dashboard(
-                                report = report,
-                                onScan = { report = scanner.scan() },
-                                onNavigate = { screen = it }
-                            )
+                    if (lastCrash != null && !dismissedCrash) {
+                        CrashBanner(lastCrash) { dismissedCrash = true }
+                    }
+                    when (screen) {
+                        Screen.DASHBOARD -> Dashboard(
+                            report = report,
+                            onScan = { report = scanner.scan() },
+                            onNavigate = { screen = it }
+                        )
 
-                            Screen.WIZARD -> InstallationWizard(
-                                report = report,
-                                onFinished = { screen = Screen.VMS },
-                                onCancel = { screen = Screen.DASHBOARD }
-                            )
+                        Screen.WIZARD -> InstallationWizard(
+                            report = report,
+                            onFinished = { screen = Screen.VMS },
+                            onCancel = { screen = Screen.DASHBOARD }
+                        )
 
-                            Screen.VMS -> VmManagerScreen(
-                                vmController,
-                                onShowDesktop = { screen = Screen.DESKTOP }
-                            )
+                        Screen.VMS -> VmManagerScreen(
+                            vmController,
+                            onShowDesktop = { screen = Screen.DESKTOP }
+                        )
 
-                            Screen.PERF -> PerformanceMonitorScreen(report)
-                            Screen.STORAGE -> StorageScreen()
-                            Screen.ISOS -> IsoLibraryScreen()
-                            Screen.TROUBLE -> TroubleshootingScreen()
-                            Screen.SETTINGS -> SettingsScreen()
-                            Screen.ENGINE -> EngineSetupScreen()
-                            Screen.DESKTOP -> Unit // handled above
-                        }
+                        Screen.PERF -> PerformanceMonitorScreen(report)
+                        Screen.STORAGE -> StorageScreen()
+                        Screen.ISOS -> IsoLibraryScreen()
+                        Screen.TROUBLE -> TroubleshootingScreen()
+                        Screen.SETTINGS -> SettingsScreen()
+                        Screen.ENGINE -> EngineSetupScreen()
+                        Screen.DESKTOP -> Unit // handled above
                     }
                 }
             }
@@ -140,29 +183,10 @@ fun AndroWinApp(scanner: HardwareScanner) {
     }
 }
 
-// ── Error boundary ─────────────────────────────────────────────────────────
-
-/**
- * Screens run inside this boundary: any Throwable during composition or
- * handlers renders an honest error card instead of terminating the app.
- */
-@Composable
-private fun ScreenBoundary(content: @Composable () -> Unit) {
-    var error by remember { mutableStateOf<Throwable?>(null) }
-    val failure = error
-    if (failure != null) {
-        ErrorCard(failure)
-    } else {
-        try {
-            content()
-        } catch (t: Throwable) {
-            error = t
-        }
-    }
-}
+// ── Honest crash report ────────────────────────────────────────────────────
 
 @Composable
-private fun ErrorCard(t: Throwable) {
+private fun CrashBanner(lastCrash: String, onDismiss: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.errorContainer
@@ -170,12 +194,13 @@ private fun ErrorCard(t: Throwable) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Screen error", style = MaterialTheme.typography.titleMedium)
+            Text("Recovered from a crash", style = MaterialTheme.typography.titleMedium)
             Text(
-                "This screen failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}. " +
-                    "The app stays open — go back and try another screen.",
+                "The previous screen failed: $lastCrash. The app stayed open so you " +
+                    "can keep working — please report this error.",
                 style = MaterialTheme.typography.bodyMedium
             )
+            OutlinedButton(onClick = onDismiss) { Text("Dismiss") }
         }
     }
 }
@@ -357,11 +382,4 @@ private enum class Screen(val title: String) {
     TROUBLE("Troubleshooting"),
     SETTINGS("Settings"),
     ENGINE("Engine setup")
-}
-
-@Composable
-private fun MenuButton(label: String, onClick: () -> Unit) {
-    Button(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
-        Text(label)
-    }
 }
