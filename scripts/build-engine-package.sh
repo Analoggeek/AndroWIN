@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AndroWIN — build the complete engine package for Android (aarch64 devices):
-#   1) Cross-build engine dependencies (zlib, libffi, pcre2, glib, pixman, libslirp)
-#      for aarch64-linux-android29 (Bionic).
+#   1) Cross-build engine dependencies (zlib, libffi, pcre2, glib, pixman,
+#      libslirp) FOR ANDROID — all static, so the QEMU binaries are
+#      self-contained (only Bionic system libs at runtime).
 #   2) Cross-build QEMU v10.2.0 (aarch64/x86_64/i386 softmmu targets, TCG).
 #   3) Build UEFI guest firmware (scripts/build-firmware.sh — host compiler).
 #   4) Stage + package as engine.tar.gz and emit engine-manifest.json with
@@ -34,7 +35,8 @@ export CXX="${TOOLCHAIN}/bin/${TRIPLE}-clang++"
 export AR="${TOOLCHAIN}/bin/llvm-ar"
 export RANLIB="${TOOLCHAIN}/bin/llvm-ranlib"
 export STRIP="${TOOLCHAIN}/bin/llvm-strip"
-for tool in "${CC}" "${CXX}" "${AR}"; do
+READELF="${TOOLCHAIN}/bin/llvm-readelf"
+for tool in "${CC}" "${CXX}" "${AR}" "${READELF}"; do
   [ -x "${tool}" ] || { echo "NDK toolchain missing: ${tool}" >&2; exit 1; }
 done
 
@@ -46,14 +48,24 @@ fetch() {
     echo "==> fetching ${url}"
     curl -fsSL --retry 3 "${url}" -o "${tarball}"
   fi
-  rm -rf "${dest:?}"/* 
+  rm -rf "${dest:?}"/*
   tar -xf "${tarball}" -C "${dest}" --strip-components="${strip}"
 }
 
 # ---------------------------------------------------------------- deps ----
 mkdir -p "${OUT}" "${DEPS}" "${SRC}"
+
+# Static-only dependency chain: pkg-config must report private libs too so
+# QEMU's final link resolves glib's pcre2/ffi needs. A wrapper adds --static.
+PKGCONF_STATIC="${SRC}/pkg-config-static"
+cat > "${PKGCONF_STATIC}" <<'PCEOF'
+#!/bin/sh
+exec pkg-config --static "$@"
+PCEOF
+chmod +x "${PKGCONF_STATIC}"
 export PKG_CONFIG_LIBDIR="${DEPS}/lib/pkgconfig"
 export PKG_CONFIG_PATH="${DEPS}/lib/pkgconfig"
+
 CROSS_FILE="${SRC}/android-cross.ini"
 cat > "${CROSS_FILE}" <<XEOF
 [binaries]
@@ -62,7 +74,7 @@ cpp = '${CXX}'
 ar = '${AR}'
 ranlib = '${RANLIB}'
 strip = '${STRIP}'
-pkg-config = 'pkg-config'
+pkg-config = '${PKGCONF_STATIC}'
 
 [host_machine]
 system = 'android'
@@ -79,7 +91,7 @@ build_zlib() {
     -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-${API}" \
     -DCMAKE_INSTALL_PREFIX="${DEPS}" -DCMAKE_BUILD_TYPE=Release \
-    -DBUILD_SHARED_LIBS=ON
+    -DBUILD_SHARED_LIBS=OFF
   cmake --build "${SRC}/zlib-build" -j "${JOBS}"
   cmake --install "${SRC}/zlib-build"
 }
@@ -96,7 +108,7 @@ build_libffi() {
     autoreconf -fiv
   fi
   ./configure --host=aarch64-linux-android --prefix="${DEPS}" \
-    --disable-docs --disable-multi-os-directory --enable-shared --enable-static
+    --disable-docs --disable-multi-os-directory --disable-shared --enable-static
   make -j "${JOBS}"
   make install
   cd "${ROOT}"
@@ -110,7 +122,7 @@ build_pcre2() {
     -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-${API}" \
     -DCMAKE_INSTALL_PREFIX="${DEPS}" -DCMAKE_BUILD_TYPE=Release \
-    -DBUILD_SHARED_LIBS=ON -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2GREP=OFF
+    -DBUILD_SHARED_LIBS=OFF -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2GREP=OFF
   cmake --build "${SRC}/pcre2-build" -j "${JOBS}"
   cmake --install "${SRC}/pcre2-build"
 }
@@ -132,7 +144,7 @@ build_glib() {
     -Dtests=false -Dgtk_doc=false -Dinstalled_tests=false \
     -Dselinux=disabled -Dlibmount=disabled -Dman=false \
     -Ddtrace=false -Dsystemtap=false -Dsysprof=disabled -Dlibelf=disabled \
-    -Dnls=disabled -Ddefault_library=shared
+    -Dnls=disabled -Ddefault_library=static
   ninja -C "${SRC}/glib-build" -j "${JOBS}"
   ninja -C "${SRC}/glib-build" install
 }
@@ -145,7 +157,7 @@ build_pixman() {
     "${SRC}/pixman.tar.gz" 1 "${SRC}/pixman"
   meson setup "${SRC}/pixman-build" "${SRC}/pixman" \
     --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
-    --libdir lib -Dbuildtype=release -Ddefault_library=shared
+    --libdir lib -Dbuildtype=release -Ddefault_library=static
   ninja -C "${SRC}/pixman-build" -j "${JOBS}"
   ninja -C "${SRC}/pixman-build" install
 }
@@ -154,9 +166,12 @@ build_libslirp() {
   echo "==> libslirp"
   fetch "https://codeload.github.com/qemu/libslirp/tar.gz/refs/tags/v4.9.0" \
     "${SRC}/libslirp.tar.gz" 1 "${SRC}/libslirp"
+  # static=true: the shared-lib path leaks its version script into test
+  # executables (ncsitest) which lld rejects; static avoids the whole issue.
   meson setup "${SRC}/libslirp-build" "${SRC}/libslirp" \
     --cross-file "${CROSS_FILE}" --prefix "${DEPS}" \
-    --libdir lib -Dbuildtype=release -Ddefault_library=shared
+    --libdir lib -Dbuildtype=release \
+    -Dstatic=true
   ninja -C "${SRC}/libslirp-build" -j "${JOBS}"
   ninja -C "${SRC}/libslirp-build" install
 }
@@ -169,7 +184,7 @@ build_qemu() {
   QEMU_SRC="${SRC}/qemu"
   SYSROOT="${TOOLCHAIN}/sysroot"
   ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -D__ANDROID_API__=${API} -I${DEPS}/include"
-  ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC -L${DEPS}/lib"
+  ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC -L${DEPS}/lib -llog"
 
   mkdir -p "${QEMU_SRC}/build-android"
   cd "${QEMU_SRC}/build-android"
@@ -206,6 +221,11 @@ stage_and_package() {
   for bin in qemu-system-aarch64 qemu-system-x86_64 qemu-system-i386; do
     src="${SRC}/qemu/build-android/${bin}"
     [ -f "${src}" ] || { echo "missing ${src}" >&2; exit 1; }
+    # Self-containment assertion: static deps must not leak back as .so needs.
+    if "${READELF}" -d "${src}" | grep -E "NEEDED" | grep -E "glib|pixman|slirp|pcre|ffi"; then
+      echo "ERROR: ${bin} dynamically links engine deps — they must be static" >&2
+      exit 1
+    fi
     "${STRIP}" --strip-unneeded "${src}"
     cp -v "${src}" "${STAGE}/components/"
   done
