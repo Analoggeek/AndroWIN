@@ -52,10 +52,14 @@ jobs:
         if: failure()
         run: |
           sed -r 's/\x1B\[[0-9;]*[mK]//g' build.log > clean.log
-          MSG=$(grep -iE "error|unresolved|cannot|expecting|not found|FAILED" clean.log | grep -viE "help.gradle|actionable|^\* Try|10 actionable" | head -12 | tr '\n' ' § ' | cut -c1-3800)
-          echo "::error::DIAG: ${MSG}"
-          MSG2=$(grep -E "^e: " clean.log | sed -n '13,30p' | tr '\n' ' § ' | cut -c1-3800)
-          echo "::error::DIAG-EXTRA: ${MSG2}"
+          # Bulletproof: emit the 45 lines before the first FAILED task —
+          # compiler diagnostics always live there.
+          LN=$(grep -n "FAILED" clean.log | head -1 | cut -d: -f1)
+          START=$((LN>45 ? LN-45 : 1))
+          sed -n "${START},${LN}p" clean.log | grep -vE "^\s*$" | head -28 | tr '\n' ' § ' | cut -c1-3700 > /tmp/diag.txt
+          echo "::error::DIAG-RAW: $(cat /tmp/diag.txt)"
+          MSG=$(grep -E "^e: " clean.log | head -12 | tr '\n' ' § ' | cut -c1-3700)
+          echo "::error::KOTLIN: ${MSG}"
           FBLOCK=$(grep -A18 "FAILURE:" clean.log | head -20 | tr '\n' ' § ' | cut -c1-3800)
           echo "::error::FAILURE-BLOCK: ${FBLOCK}"
 
