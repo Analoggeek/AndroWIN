@@ -84,6 +84,7 @@ endian = 'little'
 XEOF
 
 build_zlib() {
+  [ -f "${DEPS}/.stamp-zlib" ] && { echo "==> zlib (cached)"; return; }
   echo "==> zlib"
   fetch "https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.1" \
     "${SRC}/zlib.tar.gz" 1 "${SRC}/zlib"
@@ -94,9 +95,11 @@ build_zlib() {
     -DBUILD_SHARED_LIBS=OFF
   cmake --build "${SRC}/zlib-build" -j "${JOBS}"
   cmake --install "${SRC}/zlib-build"
+  touch "${DEPS}/.stamp-zlib"
 }
 
 build_libffi() {
+  [ -f "${DEPS}/.stamp-libffi" ] && { echo "==> libffi (cached)"; return; }
   echo "==> libffi"
   # The official release asset ships autotools-generated files (the plain
   # git tag tarball has configure.ac only). Fall back to autoreconf if a
@@ -112,9 +115,11 @@ build_libffi() {
   make -j "${JOBS}"
   make install
   cd "${ROOT}"
+  touch "${DEPS}/.stamp-libffi"
 }
 
 build_pcre2() {
+  [ -f "${DEPS}/.stamp-pcre2" ] && { echo "==> pcre2 (cached)"; return; }
   echo "==> pcre2"
   fetch "https://codeload.github.com/PCRE2Project/pcre2/tar.gz/refs/tags/pcre2-10.43" \
     "${SRC}/pcre2.tar.gz" 1 "${SRC}/pcre2"
@@ -125,9 +130,11 @@ build_pcre2() {
     -DBUILD_SHARED_LIBS=OFF -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2GREP=OFF
   cmake --build "${SRC}/pcre2-build" -j "${JOBS}"
   cmake --install "${SRC}/pcre2-build"
+  touch "${DEPS}/.stamp-pcre2"
 }
 
 build_glib() {
+  [ -f "${DEPS}/.stamp-glib" ] && { echo "==> glib (cached)"; return; }
   echo "==> glib"
   fetch "https://codeload.github.com/GNOME/glib/tar.gz/refs/tags/2.78.6" \
     "${SRC}/glib.tar.gz" 1 "${SRC}/glib"
@@ -147,9 +154,11 @@ build_glib() {
     -Dnls=disabled -Ddefault_library=static
   ninja -C "${SRC}/glib-build" -j "${JOBS}"
   ninja -C "${SRC}/glib-build" install
+  touch "${DEPS}/.stamp-glib"
 }
 
 build_pixman() {
+  [ -f "${DEPS}/.stamp-pixman" ] && { echo "==> pixman (cached)"; return; }
   echo "==> pixman"
   # gitlab.freedesktop.org archives are bot-filtered; use a tagged GitHub
   # mirror of the official repo instead (identical tree, has meson.build).
@@ -160,9 +169,11 @@ build_pixman() {
     --libdir lib -Dbuildtype=release -Ddefault_library=static
   ninja -C "${SRC}/pixman-build" -j "${JOBS}"
   ninja -C "${SRC}/pixman-build" install
+  touch "${DEPS}/.stamp-pixman"
 }
 
 build_libslirp() {
+  [ -f "${DEPS}/.stamp-libslirp" ] && { echo "==> libslirp (cached)"; return; }
   echo "==> libslirp"
   fetch "https://codeload.github.com/qemu/libslirp/tar.gz/refs/tags/v4.9.0" \
     "${SRC}/libslirp.tar.gz" 1 "${SRC}/libslirp"
@@ -174,6 +185,7 @@ build_libslirp() {
     -Dstatic=true
   ninja -C "${SRC}/libslirp-build" -j "${JOBS}"
   ninja -C "${SRC}/libslirp-build" install
+  touch "${DEPS}/.stamp-libslirp"
 }
 
 # ---------------------------------------------------------------- qemu ----
@@ -197,7 +209,7 @@ build_qemu() {
     --target-list=aarch64-softmmu,x86_64-softmmu,i386-softmmu \
     --enable-tcg \
     --disable-kvm \
-    --enable-capstone=disabled \
+    --disable-capstone \
     --disable-werror \
     --disable-docs \
     --disable-gtk \
