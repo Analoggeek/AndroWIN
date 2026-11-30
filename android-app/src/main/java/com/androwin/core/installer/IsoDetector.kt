@@ -3,6 +3,8 @@ package com.androwin.core.installer
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.androwin.core.engine.NativeEngine
+import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
@@ -13,7 +15,11 @@ data class IsoInfo(
     val sizeBytes: Long,
     val sha256: String,
     val architecture: DetectedArchitecture,
-    val bootable: Boolean
+    val bootable: Boolean,
+    val validIso: Boolean = false,
+    val bootLoader: String = "",
+    val peMachine: String = "",
+    val privateCopy: File? = null
 )
 
 enum class DetectedArchitecture { ARM64, X64, X86, UNKNOWN }
@@ -33,13 +39,45 @@ class IsoDetector(private val context: Context) {
         val name = queryDisplayName(uri)
         val size = querySize(uri)
         val sha = sha256(uri)
+        return IsoInfo(uri, name, size, sha, DetectedArchitecture.UNKNOWN, false)
+    }
 
-        // Full PE/UEFI architecture detection (parsing boot/efi/boot*.efi and
-        // install.wim metadata) is implemented alongside the native engine in M3.
-        val arch = DetectedArchitecture.UNKNOWN
-        val bootable = false // verified in M3 — never claim bootable before it is proven
+    /**
+     * Full import flow: copy into app-private storage, then run the native
+     * ISO inspector (ISO 9660 + El Torito + PE machine parsing). The result
+     * carries the real detected architecture and bootability — never guessed.
+     */
+    fun importAndInspect(uri: Uri, destDir: File): IsoInfo {
+        val name = queryDisplayName(uri)
+        val size = querySize(uri)
+        val sha = sha256(uri)
+        val privateCopy = importToPrivateStorage(uri, destDir)
 
-        return IsoInfo(uri, name, size, sha, arch, bootable)
+        val json = try {
+            JSONObject(NativeEngine.inspectIso(privateCopy.absolutePath))
+        } catch (e: Exception) {
+            JSONObject()
+        }
+
+        val arch = when (json.optString("architecture", "unknown")) {
+            "arm64" -> DetectedArchitecture.ARM64
+            "x64" -> DetectedArchitecture.X64
+            "x86" -> DetectedArchitecture.X86
+            else -> DetectedArchitecture.UNKNOWN
+        }
+
+        return IsoInfo(
+            uri = uri,
+            displayName = name,
+            sizeBytes = size,
+            sha256 = sha,
+            architecture = arch,
+            bootable = json.optBoolean("bootable", false),
+            validIso = json.optBoolean("valid_iso", false),
+            bootLoader = json.optString("boot_loader", ""),
+            peMachine = json.optString("pe_machine", ""),
+            privateCopy = privateCopy
+        )
     }
 
     fun verifyIntegrity(uri: Uri, expectedSha256: String): Boolean =

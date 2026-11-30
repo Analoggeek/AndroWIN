@@ -1,0 +1,323 @@
+// AndroWIN native engine — host-side unit tests.
+//
+// Covers the real logic that ships in the APK:
+//   1. json.h parser/writer (config + QMP messages depend on it)
+//   2. VmConfig validation + per-architecture QEMU argument builder
+//   3. QmpClient against a real AF_UNIX fake QEMU QMP server (forked child)
+//
+// Build & run:  tests/native/run_tests.sh   (needs g++, no Android SDK)
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <signal.h>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <chrono>
+
+#include "../../android-app/src/main/cpp/json.h"
+#include "../../android-app/src/main/cpp/vm_config.h"
+#include "../../android-app/src/main/cpp/qmp_client.h"
+#include "../../android-app/src/main/cpp/iso_inspector.h"
+
+using namespace androwin;
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond) do { \
+    ++checks; \
+    if (!(cond)) { \
+        ++failures; \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
+
+#define CHECK_EQ(a, b) do { \
+    ++checks; \
+    auto va = (a); auto vb = (b); \
+    if (!(va == vb)) { \
+        ++failures; \
+        fprintf(stderr, "FAIL %s:%d: %s == %s\n", __FILE__, __LINE__, #a, #b); \
+    } \
+} while (0)
+
+#define CHECK_THROWS(expr) do { \
+    ++checks; \
+    bool threw = false; \
+    try { (void)(expr); } catch (const std::exception&) { threw = true; } \
+    if (!threw) { ++failures; fprintf(stderr, "FAIL %s:%d: expected throw: %s\n", __FILE__, __LINE__, #expr); } \
+} while (0)
+
+// ---------------------------------------------------------------------------
+// 1. JSON tests
+// ---------------------------------------------------------------------------
+static void testJson() {
+    auto v = json::Value::parse(R"({"a": 1, "b": [true, null, "x\ny"], "c": {"d": -2.5}})");
+    CHECK(v.isObject());
+    CHECK_EQ(v["a"].asLong(), 1L);
+    CHECK(v["b"].isArray());
+    CHECK_EQ(v["b"].asArray().size(), size_t(3));
+    CHECK(v["b"].asArray()[0].asBool());
+    CHECK(v["b"].asArray()[1].isNull());
+    CHECK_EQ(v["b"].asArray()[2].asString(), std::string("x\ny"));
+    CHECK_EQ(v["c"]["d"].asNumber(), -2.5);
+
+    // roundtrip
+    auto reparsed = json::Value::parse(v.dump());
+    CHECK_EQ(reparsed["c"]["d"].asNumber(), -2.5);
+
+    // escapes
+    auto s = json::Value::parse(R"("q\"\\\/")");
+    CHECK_EQ(s.asString(), std::string("q\"\\/"));
+
+    // errors
+    CHECK_THROWS(json::Value::parse("{"));
+    CHECK_THROWS(json::Value::parse("[1,]"));
+    CHECK_THROWS(json::Value::parse("\"unterminated"));
+    CHECK_THROWS(json::Value::parse("tru"));
+    CHECK_THROWS(json::Value::parse("{} extra"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. VmConfig tests
+// ---------------------------------------------------------------------------
+static const char* kArmConfig = R"({
+    "vm_id": "vm-1",
+    "name": "Win11 ARM",
+    "architecture": "arm64",
+    "cpu_cores": 4,
+    "ram_bytes": 4294967296,
+    "disk_path": "/data/vms/vm-1.qcow2",
+    "iso_path": "/data/iso/win11arm.iso",
+    "firmware_path": "/data/fw/QEMU_EFI.fd",
+    "qmp_socket_path": "/data/vms/vm-1.qmp",
+    "backend": "auto",
+    "kvm_available": false
+})";
+
+static void testVmConfig() {
+    auto cfg = VmConfig::fromJson(kArmConfig);
+    CHECK_EQ(cfg.emulatorName(), std::string("qemu-system-aarch64"));
+    CHECK_EQ(cfg.effectiveBackend(), std::string("tcg")); // no KVM claimed
+
+    auto args = cfg.buildArgs();
+    auto has = [&](const std::string& needle) {
+        for (const auto& a : args) if (a.find(needle) != std::string::npos) return true;
+        return false;
+    };
+    CHECK(has("virt,gic-version=3"));
+    CHECK(has("tcg,thread=multi"));
+    CHECK(has("unix:/data/vms/vm-1.qmp,server=on,wait=off"));
+    CHECK(has("file=/data/vms/vm-1.qcow2,format=qcow2,if=none,id=disk0"));
+    CHECK(has("QEMU_EFI.fd"));
+    CHECK(has("/data/iso/win11arm.iso"));   // -cdrom install media
+    CHECK(has("virtio-gpu-pci"));
+    CHECK(has("user,model=virtio-net-pci"));
+    CHECK_EQ(args[0], std::string("qemu-system-aarch64"));
+
+    // KVM becomes honest when the probe says so
+    auto kvmCfg = VmConfig::fromJson(kArmConfig);
+    kvmCfg.kvmAvailable = true;
+    CHECK_EQ(kvmCfg.effectiveBackend(), std::string("kvm"));
+    auto kvmArgs = kvmCfg.buildArgs();
+    bool accelKvm = false;
+    for (size_t i = 0; i + 1 < kvmArgs.size(); ++i)
+        if (kvmArgs[i] == "-accel" && kvmArgs[i + 1] == "kvm") accelKvm = true;
+    CHECK(accelKvm);
+
+    // x64 config
+    auto x64 = VmConfig::fromJson(R"({
+        "vm_id": "vm-2", "name": "Win10 x64", "architecture": "x64",
+        "cpu_cores": 2, "ram_mb": 2048,
+        "disk_path": "/d.qcow2", "firmware_path": "/OVMF.fd",
+        "qmp_socket_path": "/vm-2.qmp"
+    })");
+    CHECK_EQ(x64.emulatorName(), std::string("qemu-system-x86_64"));
+    auto xa = x64.buildArgs();
+    bool q35 = false, e1000e = false, ovmf = false;
+    for (const auto& a : xa) {
+        if (a == "q35") q35 = true;
+        if (a.find("e1000e") != std::string::npos) e1000e = true;
+        if (a == "/OVMF.fd") ovmf = true;
+    }
+    CHECK(q35); CHECK(e1000e); CHECK(ovmf);
+
+    // validation failures
+    CHECK_THROWS(VmConfig::fromJson(R"({"vm_id":"x","architecture":"arm64",
+        "cpu_cores":2,"disk_path":"/d","firmware_path":"/f","qmp_socket_path":"/q",
+        "ram_mb":128})")); // below 512 MB minimum
+    CHECK_THROWS(VmConfig::fromJson(R"({"vm_id":"x","architecture":"risc-v",
+        "cpu_cores":2,"disk_path":"/d","firmware_path":"/f","qmp_socket_path":"/q",
+        "ram_mb":1024})")); // unknown arch
+    CHECK_THROWS(VmConfig::fromJson(R"({"vm_id":"","architecture":"arm64",
+        "cpu_cores":2,"disk_path":"/d","firmware_path":"/f","qmp_socket_path":"/q",
+        "ram_mb":1024})")); // missing vm_id
+    CHECK_THROWS(VmConfig::fromJson(R"({"vm_id":"x","architecture":"arm64",
+        "cpu_cores":99,"disk_path":"/d","firmware_path":"/f","qmp_socket_path":"/q",
+        "ram_mb":1024})")); // cores out of range
+}
+
+// ---------------------------------------------------------------------------
+// 3. QMP client vs fake QEMU server
+// ---------------------------------------------------------------------------
+static pid_t startFakeQmpServer(const std::string& sockPath) {
+    pid_t pid = ::fork();
+    if (pid != 0) return pid;
+
+    // Child: minimal QMP server
+    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
+    ::unlink(sockPath.c_str());
+    if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) ::_exit(1);
+    ::listen(srv, 1);
+
+    int cli = ::accept(srv, nullptr, nullptr);
+    if (cli < 0) ::_exit(2);
+
+    auto sendAll = [&](const std::string& s) {
+        size_t sent = 0;
+        while (sent < s.size()) {
+            ssize_t n = ::write(cli, s.data() + sent, s.size() - sent);
+            if (n <= 0) ::_exit(3);
+            sent += (size_t)n;
+        }
+    };
+
+    sendAll("{\"QMP\":{\"version\":{\"qemu\":{\"major\":10,\"minor\":2}},\"capabilities\":[]}}\n");
+
+    // Read line-delimited commands
+    std::string buf;
+    char tmp[512];
+    while (true) {
+        ssize_t n = ::read(cli, tmp, sizeof tmp);
+        if (n <= 0) ::_exit(0);
+        buf.append(tmp, (size_t)n);
+        size_t nl;
+        while ((nl = buf.find('\n')) != std::string::npos) {
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (line.find("qmp_capabilities") != std::string::npos) {
+                sendAll("{\"return\":{}}\n");
+            } else if (line.find("system_powerdown") != std::string::npos) {
+                sendAll("{\"return\":{}}\n");
+                sendAll("{\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true,\"reason\":\"guest-pulled-acpi\"},\"timestamp\":{\"seconds\":1,\"microseconds\":0}}\n");
+            } else if (line.find("query-status") != std::string::npos) {
+                sendAll("{\"return\":{\"status\":\"running\",\"running\":true}}\n");
+            } else if (line.find("system-reset") != std::string::npos) {
+                // Event BEFORE the reply — exercises the client's event queue.
+                sendAll("{\"event\":\"RESET\",\"data\":{\"reason\":\"system-reset\"},\"timestamp\":{\"seconds\":2,\"microseconds\":0}}\n");
+                sendAll("{\"return\":{}}\n");
+            } else if (line.find("\"stop\"") != std::string::npos) {
+                sendAll("{\"return\":{}}\n");
+            } else if (line.find("\"cont\"") != std::string::npos) {
+                sendAll("{\"return\":{}}\n");
+            } else if (line.find("quit") != std::string::npos) {
+                sendAll("{\"return\":{}}\n");
+                ::_exit(0);
+            } else {
+                sendAll("{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"no\"}}\n");
+            }
+        }
+    }
+}
+
+static void testQmpClient() {
+    std::string sock = "/tmp/androwin-qmp-test-" + std::to_string(::getpid()) + ".sock";
+    pid_t server = startFakeQmpServer(sock);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    QmpClient client;
+    CHECK(client.connect(sock, 3000));
+    CHECK(client.isConnected());
+
+    std::string state, err;
+    CHECK(client.queryStatus(state, err));
+    CHECK_EQ(state, std::string("running"));
+
+    std::string reply, err2;
+    CHECK(client.execute("stop", "", reply, err2));
+    CHECK(client.execute("cont", "", reply, err2));
+
+    // Event that arrives BEFORE its command reply must be queued, not lost.
+    CHECK(client.execute("system-reset", "", reply, err2));
+    std::string resetData;
+    CHECK(client.waitEvent("RESET", 1000, resetData));
+    CHECK(resetData.find("system-reset") != std::string::npos);
+
+    // powerdown + SHUTDOWN event
+    CHECK(client.powerDown(err));
+    std::string data;
+    CHECK(client.waitEvent("SHUTDOWN", 3000, data));
+    CHECK(data.find("guest-pulled-acpi") != std::string::npos);
+
+    // unknown command surfaces an error, not a hang
+    CHECK(!client.execute("definitely-not-a-command", "", reply, err2));
+    CHECK(err2.find("CommandNotFound") != std::string::npos);
+
+    // connection failure on a dead socket
+    QmpClient dead;
+    CHECK(!dead.connect("/tmp/androwin-no-such.sock", 300));
+
+    client.disconnect();
+    ::kill(server, SIGKILL);
+    ::waitpid(server, nullptr, 0);
+    ::unlink(sock.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// 4. ISO inspector tests (synthetic ISOs generated by make_test_iso.py)
+// ---------------------------------------------------------------------------
+static void testIsoInspector(const std::string& isoDir) {
+    auto check = [&](const std::string& file, bool valid, bool bootable,
+                     const std::string& arch, const std::string& machine) {
+        auto r = IsoInspector::inspect(isoDir + "/" + file);
+        fprintf(stderr, "  iso %-22s valid=%d bootable=%d arch=%s pe=%s\n",
+                file.c_str(), r.validIso, r.bootable, r.architecture.c_str(),
+                r.peMachine.c_str());
+        CHECK_EQ(r.validIso, valid);
+        CHECK_EQ(r.bootable, bootable);
+        CHECK_EQ(r.architecture, arch);
+        if (!machine.empty()) CHECK_EQ(r.peMachine, machine);
+    };
+
+    // PE machine type is authoritative
+    check("arm64.iso", true, true, "arm64", "AA64");
+    check("x64.iso", true, true, "x64", "8664");
+    check("x86.iso", true, true, "x86", "014C");
+    // name fallback: loader named BOOTAA64.EFI with a bogus machine code
+    check("namefallback.iso", true, true, "arm64", "");
+    // El Torito catalog present but no loader file
+    check("noloader.iso", true, true, "unknown", "");
+    // not an ISO at all
+    check("garbage.iso", false, false, "unknown", "");
+
+    // JSON schema sanity
+    auto r = IsoInspector::inspect(isoDir + "/arm64.iso");
+    auto v = json::Value::parse(r.toJson());
+    CHECK_EQ(v["architecture"].asString(), std::string("arm64"));
+    CHECK(v["bootable"].asBool());
+    CHECK(v["valid_iso"].asBool());
+}
+
+int main(int argc, char** argv) {
+    printf("AndroWIN native engine tests\n");
+    printf("----------------------------\n");
+    testJson();
+    testVmConfig();
+    testQmpClient();
+    if (argc > 1) {
+        testIsoInspector(argv[1]);
+    } else {
+        fprintf(stderr, "NOTE: no ISO dir given, skipping ISO inspector tests\n");
+    }
+    printf("----------------------------\n");
+    printf("%d checks, %d failures\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

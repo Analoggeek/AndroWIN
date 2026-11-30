@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
+import org.json.JSONObject
 import java.io.File
 
 /** Result of a full device scan. Never overstates capabilities. */
@@ -49,6 +50,9 @@ enum class CompatibilityLevel { FULLY_SUPPORTED, PARTIALLY_SUPPORTED, UNSUPPORTE
  */
 class HardwareScanner(private val context: Context) {
 
+    /** Native-side probe (kernel version + /dev/kvm open attempt). JSON. */
+    private external fun nativeProbe(): String
+
     fun scan(): HardwareReport {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
@@ -66,6 +70,14 @@ class HardwareScanner(private val context: Context) {
             else -> CompatibilityLevel.PARTIALLY_SUPPORTED
         }
 
+        // Native cross-check: the engine probes /dev/kvm itself; both sides
+        // must agree before the UI ever shows "KVM available".
+        val nativeKvm = try {
+            JSONObject(nativeProbe()).optBoolean("kvm_accessible", false)
+        } catch (e: Throwable) {
+            false
+        }
+
         return HardwareReport(
             model = "${Build.MANUFACTURER} ${Build.MODEL}",
             soc = Build.SOC_MODEL.ifEmpty { Build.HARDWARE },
@@ -77,7 +89,7 @@ class HardwareScanner(private val context: Context) {
             androidVersion = Build.VERSION.RELEASE,
             kernelVersion = System.getProperty("os.version") ?: "unknown",
             freeStorageBytes = freeStorage,
-            kvmAccessible = kvm,
+            kvmAccessible = kvm && nativeKvm,
             thermalStatus = powerManager.currentThermalStatus,
             batteryPercent = batteryPercent(),
             compatibilityLevel = level

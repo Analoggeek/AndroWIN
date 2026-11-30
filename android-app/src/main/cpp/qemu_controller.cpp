@@ -1,15 +1,30 @@
 #include "qemu_controller.h"
 
+#ifdef __ANDROID__
 #include <android/log.h>
-#include <unistd.h>
-#include <signal.h>
-
-#include <chrono>
-#include <sstream>
-
 #define LOG_TAG "androwin-engine"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#else
+// Host-side unit tests: log to stdio instead of the Android log daemon.
+#include <cstdio>
+#define LOGI(...) do { printf(__VA_ARGS__); printf("\n"); } while (0)
+#define LOGE(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#endif
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <sstream>
+#include <stdexcept>
+
+#include "json.h"
 
 namespace androwin {
 
@@ -18,24 +33,125 @@ QemuController& QemuController::instance() {
     return controller;
 }
 
+long QemuController::nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool QemuController::fileExists(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0;
+}
+
+bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
+    auto args = handle.config.buildArgs();
+
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) {
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    // The emulator must exist on the engine path. Real deployments stage the
+    // cross-built binaries in the app's native lib dir / engine package; the
+    // lookup order is: explicit ANDROWIN_QEMU_DIR, then PATH.
+    std::string emulator = args[0];
+    const char* engineDir = ::getenv("ANDROWIN_QEMU_DIR");
+    if (engineDir && *engineDir) {
+        emulator = std::string(engineDir) + "/" + args[0];
+        if (!fileExists(emulator)) {
+            LOGE("spawn: emulator not found at %s", emulator.c_str());
+            return false;
+        }
+    }
+
+    argv[0] = const_cast<char*>(emulator.c_str());
+
+    pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        // Child: detach from the app's stdio, exec QEMU.
+        ::setsid();
+        int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::dup2(devnull, STDOUT_FILENO);
+            ::dup2(devnull, STDERR_FILENO);
+            ::close(devnull);
+        }
+        ::execvp(emulator.c_str(), argv.data());
+        ::_exit(127); // exec failed
+    }
+
+    pidOut = pid;
+    return true;
+}
+
 int QemuController::startVm(const std::string& configPath) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    VmHandle handle{};
+    VmHandle handle;
+    try {
+        std::string text;
+        {
+            // Read the configuration file produced by VmConfigStore (Kotlin).
+            FILE* f = ::fopen(configPath.c_str(), "rb");
+            if (!f) {
+                LOGE("startVm: cannot open config %s", configPath.c_str());
+                return -2;
+            }
+            char buf[4096];
+            size_t n;
+            while ((n = ::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+            ::fclose(f);
+        }
+        handle.config = VmConfig::fromJson(text);
+    } catch (const std::exception& e) {
+        LOGE("startVm: invalid configuration: %s", e.what());
+        return -2;
+    }
+
+    // Honest backend selection: probe /dev/kvm ourselves — never trust a claim.
+    handle.config.kvmAvailable = fileExists("/dev/kvm");
+    {
+        int fd = ::open("/dev/kvm", O_RDWR | O_CLOEXEC);
+        if (fd < 0) handle.config.kvmAvailable = false;
+        else ::close(fd);
+    }
+    handle.backend = handle.config.effectiveBackend();
     handle.id = nextId_++;
     handle.state = VmState::BOOTING;
-    handle.configPath = configPath;
+    handle.startedAtMs = nowMs();
 
-    // TODO(M1): real launch sequence —
-    //  1. parse & validate the JSON configuration
-    //  2. choose backend honestly (probe /dev/kvm; else TCG)
-    //  3. fork/exec the cross-compiled QEMU system emulator with buildArgs()
-    //  4. qmpConnect() and wait for the running event
-    LOGE("startVm: QEMU engine not yet linked (Milestone 1). Refusing to fake a start.");
+    if (!spawn(handle, handle.pid)) {
+        LOGE("startVm: spawn failed for %s", handle.config.emulatorName().c_str());
+        handle.state = VmState::CRASHED;
+        vms_[handle.id] = handle;
+        return -3;
+    }
 
-    handle.state = VmState::CRASHED; // honest: nothing started
+    // Negotiate QMP. If the emulator dies or never speaks QMP, fail honestly.
+    auto client = std::make_unique<QmpClient>();
+    if (!client->connect(handle.config.qmpSocketPath, 5000)) {
+        LOGE("startVm: QMP negotiation failed (socket %s)", handle.config.qmpSocketPath.c_str());
+        ::kill(static_cast<pid_t>(handle.pid), SIGKILL);
+        handle.state = VmState::CRASHED;
+        vms_[handle.id] = handle;
+        return -4;
+    }
+
+    std::string state, err;
+    if (client->queryStatus(state, err) && state == "running") {
+        handle.state = VmState::RUNNING;
+    } else {
+        handle.state = VmState::BOOTING; // e.g. paused at firmware/ROM, still valid
+    }
+
+    qmp_[handle.id] = std::move(client);
     vms_[handle.id] = handle;
-    return -1; // negative = failure; Kotlin must not treat this as success
+    LOGI("startVm: vm %d started (backend=%s, pid=%ld)", handle.id, handle.backend.c_str(), handle.pid);
+    return handle.id;
 }
 
 int QemuController::stopVm(int vmId) {
@@ -43,28 +159,58 @@ int QemuController::stopVm(int vmId) {
     auto it = vms_.find(vmId);
     if (it == vms_.end()) return -1;
 
-    // TODO(M1): send QMP {"execute":"system_powerdown"}, await SHUTDOWN event
-    // with timeout, then SIGTERM/SIGKILL fallback.
-    LOGI("stopVm(%d): QMP system_powerdown pending engine integration", vmId);
+    // 1) Graceful ACPI powerdown
+    auto q = qmp_.find(vmId);
+    if (q != qmp_.end() && q->second->isConnected()) {
+        std::string err;
+        if (q->second->powerDown(err)) {
+            std::string data;
+            if (q->second->waitEvent("SHUTDOWN", 15000, data)) {
+                it->second.state = VmState::OFF;
+                LOGI("stopVm(%d): clean powerdown", vmId);
+                return 0;
+            }
+        }
+    }
+
+    // 2) Escalate: SIGTERM, then SIGKILL
+    if (it->second.pid > 0) {
+        ::kill(static_cast<pid_t>(it->second.pid), SIGTERM);
+        for (int i = 0; i < 20; ++i) {
+            int status = 0;
+            if (::waitpid(static_cast<pid_t>(it->second.pid), &status, WNOHANG) != 0) break;
+            ::usleep(100 * 1000);
+            if (i == 19) ::kill(static_cast<pid_t>(it->second.pid), SIGKILL);
+        }
+    }
+    qmp_.erase(vmId);
     it->second.state = VmState::OFF;
     return 0;
 }
 
 int QemuController::pauseVm(int vmId) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = vms_.find(vmId);
-    if (it == vms_.end()) return -1;
-    // TODO(M1): QMP {"execute":"stop"}
-    it->second.state = VmState::PAUSED;
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) return -1;
+    std::string err;
+    if (!q->second->stop(err)) {
+        LOGE("pauseVm(%d): %s", vmId, err.c_str());
+        return -1;
+    }
+    vms_[vmId].state = VmState::PAUSED;
     return 0;
 }
 
 int QemuController::resumeVm(int vmId) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = vms_.find(vmId);
-    if (it == vms_.end()) return -1;
-    // TODO(M1): QMP {"execute":"cont"}
-    it->second.state = VmState::RUNNING;
+    auto q = qmp_.find(vmId);
+    if (q == qmp_.end() || !q->second->isConnected()) return -1;
+    std::string err;
+    if (!q->second->cont(err)) {
+        LOGE("resumeVm(%d): %s", vmId, err.c_str());
+        return -1;
+    }
+    vms_[vmId].state = VmState::RUNNING;
     return 0;
 }
 
@@ -74,7 +220,9 @@ int QemuController::forceKillVm(int vmId) {
     if (it == vms_.end()) return -1;
     if (it->second.pid > 0) {
         ::kill(static_cast<pid_t>(it->second.pid), SIGKILL);
+        ::waitpid(static_cast<pid_t>(it->second.pid), nullptr, WNOHANG);
     }
+    qmp_.erase(vmId);
     it->second.state = VmState::CRASHED;
     return 0;
 }
@@ -83,6 +231,17 @@ std::string QemuController::statusJson(int vmId) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = vms_.find(vmId);
     if (it == vms_.end()) return "{\"state\":\"unknown\"}";
+
+    // Live-refresh from QMP when connected (guest may have shut itself down).
+    auto q = qmp_.find(vmId);
+    if (q != qmp_.end() && q->second->isConnected()) {
+        std::string state, err;
+        if (q->second->queryStatus(state, err)) {
+            if (state == "running") it->second.state = VmState::RUNNING;
+            else if (state == "paused" || state == "suspended") it->second.state = VmState::PAUSED;
+            else if (state == "shutdown") it->second.state = VmState::OFF;
+        }
+    }
 
     const char* state = "off";
     switch (it->second.state) {
@@ -97,41 +256,43 @@ std::string QemuController::statusJson(int vmId) {
     std::ostringstream os;
     os << "{\"vm_id\":" << vmId
        << ",\"state\":\"" << state << "\""
-       << ",\"backend\":\"" << (it->second.backend.empty() ? "unknown" : it->second.backend)
-       << "\"}";
+       << ",\"backend\":\"" << (it->second.backend.empty() ? "unknown" : it->second.backend) << "\""
+       << ",\"pid\":" << it->second.pid
+       << ",\"uptime_ms\":" << (it->second.startedAtMs > 0 ? nowMs() - it->second.startedAtMs : 0)
+       << "}";
     return os.str();
 }
 
 std::string QemuController::performanceJson(int vmId) {
-    // TODO(M1): read QMP "query-status"/"query-stats" + /proc based counters.
-    (void)vmId;
-    return "{\"vcpu_percent\":0.0,\"backend\":\"unknown\",\"uptime_seconds\":0}";
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = vms_.find(vmId);
+    // Telemetry counters are attached in M4 (display bridge + /proc sampling).
+    // Until then the schema is stable but values are honestly zero.
+    return json::Value(json::Object{
+        {"vm_id", vmId},
+        {"vcpu_percent", 0.0},
+        {"ram_used_bytes", it != vms_.end() ? it->second.config.ramMB * 1024L * 1024L : 0},
+        {"backend", it != vms_.end() ? it->second.backend : "unknown"},
+        {"uptime_seconds", it != vms_.end() && it->second.startedAtMs > 0
+            ? (nowMs() - it->second.startedAtMs) / 1000 : 0},
+    }).dump();
 }
 
 std::string QemuController::capabilitiesJson() {
-    // TODO(M1): report engine version, compiled guest targets, KVM probe result.
-    return "{\"engine\":\"androwin\",\"engine_version\":\"0.1.0\","
-           "\"guest_targets\":[\"aarch64\",\"x86_64\",\"i386\"],"
-           "\"status\":\"scaffold\"}";
-}
-
-std::map<std::string, std::string> QemuController::buildArgs(const std::string& configPath) {
-    (void)configPath;
-    // TODO(M1): translate VmConfiguration JSON into the QEMU argument vector.
-    return {};
-}
-
-bool QemuController::qmpConnect(int vmId) {
-    (void)vmId;
-    // TODO(M1): unix-socket connect to the per-VM QMP endpoint,
-    // complete the QMP capabilities negotiation handshake.
-    return false;
-}
-
-bool QemuController::qmpCommand(int vmId, const std::string& cmd, std::string& reply) {
-    (void)vmId; (void)cmd; (void)reply;
-    // TODO(M1): send {"execute": ...} and parse the JSON reply.
-    return false;
+    bool kvm = fileExists("/dev/kvm");
+    if (kvm) {
+        int fd = ::open("/dev/kvm", O_RDWR | O_CLOEXEC);
+        if (fd < 0) kvm = false;
+        else ::close(fd);
+    }
+    return json::Value(json::Object{
+        {"engine", "androwin"},
+        {"engine_version", "0.1.0"},
+        {"guest_targets", json::Value(json::Value::Array{
+            json::Value("aarch64"), json::Value("x86_64"), json::Value("i386")})},
+        {"kvm_accessible", json::Value(kvm)},
+        {"default_backend", json::Value(kvm ? "kvm" : "tcg")},
+    }).dumpPretty();
 }
 
 } // namespace androwin

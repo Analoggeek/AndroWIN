@@ -40,4 +40,11 @@ object NativeEngine {
 
     /** JSON: probe results (KVM node access, supported guest targets, engine version). */
     external fun getEngineCapabilities(): String
+
+    /**
+     * Inspect a Windows installation ISO (app-private copy): ISO 9660 validity,
+     * El Torito bootability, guest architecture and PE machine type.
+     * Returns a JSON document — see IsoInspector.
+     */
+    external fun inspectIso(path: String): String
 }

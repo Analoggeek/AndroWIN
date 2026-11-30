@@ -1,0 +1,148 @@
+#include "vm_config.h"
+
+#include <stdexcept>
+
+#include "json.h"
+
+namespace androwin {
+
+namespace {
+
+GuestArch parseArch(const std::string& raw) {
+    if (raw == "arm64" || raw == "aarch64") return GuestArch::ARM64;
+    if (raw == "x64" || raw == "x86_64" || raw == "amd64") return GuestArch::X64;
+    if (raw == "x86" || raw == "i386") return GuestArch::X86;
+    throw std::runtime_error("VmConfig: unknown architecture '" + raw + "'");
+}
+
+} // namespace
+
+VmConfig VmConfig::fromJson(const std::string& jsonText) {
+    auto root = json::Value::parse(jsonText);
+    if (!root.isObject()) throw std::runtime_error("VmConfig: root must be an object");
+
+    VmConfig cfg;
+    cfg.vmId = root["vm_id"].asString();
+    cfg.name = root["name"].asString();
+    cfg.arch = parseArch(root["architecture"].asString());
+    cfg.cpuCores = static_cast<int>(root["cpu_cores"].asLong(2));
+    cfg.ramMB = root["ram_bytes"].asLong(0) / (1024 * 1024);
+    if (root["ram_mb"].isNumber()) cfg.ramMB = root["ram_mb"].asLong();
+    cfg.diskPath = root["disk_path"].asString();
+    cfg.isoPath = root["iso_path"].isNull() ? "" : root["iso_path"].asString();
+    cfg.firmwarePath = root["firmware_path"].asString();
+    cfg.qmpSocketPath = root["qmp_socket_path"].asString();
+    cfg.snapshotPath = root["snapshot_path"].asString();
+    cfg.useKvmIfAvailable = root["backend"].asString() != "tcg";
+    cfg.kvmAvailable = root["kvm_available"].asBool(false);
+    if (root["display_width"].isNumber())
+        cfg.displayWidth = static_cast<int>(root["display_width"].asLong());
+    if (root["display_height"].isNumber())
+        cfg.displayHeight = static_cast<int>(root["display_height"].asLong());
+
+    // Validation — fail early and loudly, never start a mis-configured VM.
+    if (cfg.vmId.empty()) throw std::runtime_error("VmConfig: vm_id required");
+    if (cfg.diskPath.empty()) throw std::runtime_error("VmConfig: disk_path required");
+    if (cfg.firmwarePath.empty()) throw std::runtime_error("VmConfig: firmware_path required");
+    if (cfg.qmpSocketPath.empty()) throw std::runtime_error("VmConfig: qmp_socket_path required");
+    if (cfg.cpuCores < 1 || cfg.cpuCores > 8)
+        throw std::runtime_error("VmConfig: cpu_cores out of safe range [1..8]");
+    if (cfg.ramMB < 512)
+        throw std::runtime_error("VmConfig: ram below minimum (512 MB)");
+    return cfg;
+}
+
+std::string VmConfig::emulatorName() const {
+    switch (arch) {
+        case GuestArch::ARM64: return "qemu-system-aarch64";
+        case GuestArch::X64:   return "qemu-system-x86_64";
+        case GuestArch::X86:   return "qemu-system-i386";
+    }
+    return "qemu-system-aarch64";
+}
+
+std::string VmConfig::effectiveBackend() const {
+    return (useKvmIfAvailable && kvmAvailable) ? "kvm" : "tcg";
+}
+
+std::vector<std::string> VmConfig::buildArgs() const {
+    std::vector<std::string> args;
+    args.push_back(emulatorName());
+
+    // --- Machine + CPU -------------------------------------------------
+    switch (arch) {
+        case GuestArch::ARM64:
+            args.push_back("-machine"); args.push_back("virt,gic-version=3");
+            args.push_back("-cpu"); args.push_back(useKvmIfAvailable && kvmAvailable ? "host" : "max");
+            break;
+        case GuestArch::X64:
+            args.push_back("-machine"); args.push_back("q35");
+            args.push_back("-cpu"); args.push_back(useKvmIfAvailable && kvmAvailable ? "host" : "max");
+            break;
+        case GuestArch::X86:
+            args.push_back("-machine"); args.push_back("q35");
+            args.push_back("-cpu"); args.push_back("qemu64");
+            break;
+    }
+
+    // --- Acceleration (honest) ----------------------------------------
+    if (useKvmIfAvailable && kvmAvailable) {
+        args.push_back("-accel"); args.push_back("kvm");
+    } else {
+        args.push_back("-accel"); args.push_back("tcg,thread=multi");
+    }
+
+    // --- Memory + CPU topology ----------------------------------------
+    args.push_back("-smp"); args.push_back(std::to_string(cpuCores));
+    args.push_back("-m"); args.push_back(std::to_string(ramMB));
+
+    // --- Firmware (UEFI) ----------------------------------------------
+    args.push_back("-bios"); args.push_back(firmwarePath);
+
+    // --- Storage: virtio disk + optional install media -----------------
+    args.push_back("-drive");
+    args.push_back("file=" + diskPath + ",format=qcow2,if=none,id=disk0");
+    args.push_back("-device");
+    args.push_back(arch == GuestArch::ARM64 ? "virtio-blk-pci,drive=disk0"
+                                            : "virtio-blk-pci,drive=disk0");
+    if (!isoPath.empty()) {
+        args.push_back("-cdrom");
+        args.push_back(isoPath);
+    }
+
+    // --- Graphics / input ---------------------------------------------
+    if (arch == GuestArch::ARM64) {
+        args.push_back("-device"); args.push_back("virtio-gpu-pci");
+        args.push_back("-device"); args.push_back("virtio-keyboard-pci");
+        args.push_back("-device"); args.push_back("virtio-mouse-pci");
+    } else {
+        args.push_back("-device"); args.push_back("virtio-vga");
+        args.push_back("-device"); args.push_back("qemu-xhci");
+        args.push_back("-device"); args.push_back("usb-tablet");
+    }
+
+    // --- Network: user-mode NAT ---------------------------------------
+    args.push_back("-nic");
+    args.push_back(arch == GuestArch::ARM64 ? "user,model=virtio-net-pci"
+                                            : "user,model=e1000e");
+
+    // --- Display: none (rendered by the native display bridge) --------
+    args.push_back("-display"); args.push_back("none");
+
+    // --- Control: per-VM QMP socket in app-private storage ------------
+    args.push_back("-qmp");
+    args.push_back("unix:" + qmpSocketPath + ",server=on,wait=off");
+
+    // --- Audio ---------------------------------------------------------
+    args.push_back("-audio"); args.push_back("driver=none,model=virtio");
+
+    // --- Saved-state restore (optional) -------------------------------
+    if (!snapshotPath.empty()) {
+        args.push_back("-incoming");
+        args.push_back("exec:cat " + snapshotPath);
+    }
+
+    return args;
+}
+
+} // namespace androwin

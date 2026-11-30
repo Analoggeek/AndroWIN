@@ -1,43 +1,48 @@
 #pragma once
 
-#include <string>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
+
+#include "qmp_client.h"
+#include "vm_config.h"
 
 namespace androwin {
 
 enum class VmState { OFF, BOOTING, RUNNING, PAUSED, SAVED, CRASHED };
 
 struct VmHandle {
-    int id;
-    VmState state;
-    std::string configPath;
-    std::string qmpSocketPath;
-    long pid;            // QEMU process id once spawned
+    int id = -1;
+    VmState state = VmState::OFF;
+    VmConfig config;
+    long pid = -1;
     std::string backend; // "kvm" or "tcg" — reported honestly
+    long startedAtMs = 0;
 };
 
 /**
  * QEMU lifecycle controller.
  *
- * Owns one QEMU process per VM plus its private QMP (QEMU Machine Protocol)
- * unix socket in app-private storage. Communicates with the Kotlin layer via
- * the JNI bridge in jni_bridge.cpp.
- *
- * Implementation status: process/QMP plumbing is scaffolded; the actual QEMU
- * embedding (exec of the cross-compiled qemu-system-* with the validated
- * argument set) lands in Milestone 1 — see docs/ROADMAP.md. No function here
- * pretends a VM started when it did not.
+ * Owns one QEMU process per VM plus its private QMP unix socket in app-private
+ * storage. Real implementation: parses the validated VmConfiguration JSON,
+ * spawns the architecture-matched QEMU system emulator, negotiates QMP, and
+ * translates lifecycle commands (powerdown/stop/cont) over the protocol.
+ * Nothing here fakes a running VM: if spawn or QMP negotiation fails, startVm
+ * returns a negative code and the VM stays in CRASHED/OFF state.
  */
 class QemuController {
 public:
     static QemuController& instance();
 
+    // Returns the VM id (>= 0) on success, negative error code on failure:
+    //   -1 generic, -2 bad config, -3 spawn failed, -4 QMP negotiation failed
     int startVm(const std::string& configPath);
-    int stopVm(int vmId);
-    int pauseVm(int vmId);
-    int resumeVm(int vmId);
-    int forceKillVm(int vmId);
+    int stopVm(int vmId);       // graceful ACPI powerdown with timeout -> SIGTERM -> SIGKILL
+    int pauseVm(int vmId);      // QMP stop
+    int resumeVm(int vmId);     // QMP cont
+    int forceKillVm(int vmId);  // SIGKILL, last resort
 
     std::string statusJson(int vmId);
     std::string performanceJson(int vmId);
@@ -46,21 +51,13 @@ public:
 private:
     QemuController() = default;
 
-    // Build the QEMU argv for a validated configuration (per-architecture).
-    // TODO(M1): parse config JSON and emit the real command line, e.g.
-    //   ARM64: qemu-system-aarch64 -machine virt,gic-version=3 -cpu max
-    //          -accel tcg,thread=multi|-accel kvm -smp N -m M
-    //          -bios QEMU_EFI.fd -drive file=*.qcow2,format=qcow2,if=none,id=disk0
-    //          -device virtio-blk-pci,drive=disk0 -nic user,model=virtio-net-pci
-    //          -display none -qmp unix:<private>/vm-N.qmp,server=on,wait=off
-    std::map<std::string, std::string> buildArgs(const std::string& configPath);
-
-    // QMP helpers
-    bool qmpConnect(int vmId);
-    bool qmpCommand(int vmId, const std::string& cmd, std::string& reply);
+    bool spawn(const VmHandle& handle, long& pidOut);
+    static long nowMs();
+    static bool fileExists(const std::string& path);
 
     std::mutex mutex_;
     std::map<int, VmHandle> vms_;
+    std::map<int, std::unique_ptr<QmpClient>> qmp_;
     int nextId_ = 0;
 };
 

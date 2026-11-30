@@ -28,6 +28,7 @@ data class VmConfiguration(
     val diskPath: String,
     val isoPath: String?,
     val firmwarePath: String,
+    val qmpSocketPath: String,
     val profile: PerformanceProfile,
     val requestedBackend: ExecutionBackend? // null = auto-select best available
 ) {
@@ -47,6 +48,7 @@ data class VmConfiguration(
         put("disk_path", diskPath)
         put("iso_path", isoPath ?: JSONObject.NULL)
         put("firmware_path", firmwarePath)
+        put("qmp_socket_path", qmpSocketPath)
         put("profile", profile.name.lowercase())
         put("backend", requestedBackend?.name?.lowercase() ?: "auto")
     }

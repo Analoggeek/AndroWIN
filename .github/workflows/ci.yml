@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  native-engine-tests:
+    name: Native engine unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & run native tests (JSON, QEMU args, QMP client, ISO inspector)
+        run: ./tests/native/run_tests.sh
+
+  shellcheck:
+    name: Build script lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Lint scripts
+        run: shellcheck scripts/*.sh tests/native/run_tests.sh
+
+  # Full APK build requires the Android SDK/NDK toolchain; enabled once the
+  # engine package pipeline is ready (Milestone 6).
+  # android-apk:
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: actions/setup-java@v4
+  #       with: { distribution: temurin, java-version: 17 }
+  #     - run: ./scripts/build-android.sh

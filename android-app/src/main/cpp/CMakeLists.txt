@@ -11,6 +11,9 @@ add_library(androwin SHARED
     jni_bridge.cpp
     qemu_controller.cpp
     hardware_probe.cpp
+    vm_config.cpp
+    qmp_client.cpp
+    iso_inspector.cpp
 )
 
 target_compile_options(androwin PRIVATE -Wall -Wextra -fvisibility=hidden)

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "qemu_controller.h"
+#include "iso_inspector.h"
 
 namespace {
 
@@ -63,6 +64,12 @@ Java_com_androwin_core_engine_NativeEngine_getPerformanceData(JNIEnv* env, jobje
 JNIEXPORT jstring JNICALL
 Java_com_androwin_core_engine_NativeEngine_getEngineCapabilities(JNIEnv* env, jobject) {
     return env->NewStringUTF(androwin::QemuController::instance().capabilitiesJson().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_androwin_core_engine_NativeEngine_inspectIso(JNIEnv* env, jobject, jstring path) {
+    auto inspection = androwin::IsoInspector::inspect(jstringToStd(env, path));
+    return env->NewStringUTF(inspection.toJson().c_str());
 }
 
 } // extern "C"
