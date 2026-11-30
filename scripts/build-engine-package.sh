@@ -197,6 +197,9 @@ build_qemu() {
   SYSROOT="${TOOLCHAIN}/sysroot"
   ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -D__ANDROID_API__=${API} -I${DEPS}/include"
   ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC -L${DEPS}/lib -llog"
+  # QEMU's configure writes its own cross file; it takes pkg-config from the
+  # PKG_CONFIG env (falling back to <cross-prefix>pkg-config otherwise).
+  export PKG_CONFIG="${PKGCONF_STATIC}"
 
   mkdir -p "${QEMU_SRC}/build-android"
   cd "${QEMU_SRC}/build-android"
