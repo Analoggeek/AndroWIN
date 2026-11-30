@@ -200,6 +200,10 @@ build_qemu() {
   # QEMU's configure writes its own cross file; it takes pkg-config from the
   # PKG_CONFIG env (falling back to <cross-prefix>pkg-config otherwise).
   export PKG_CONFIG="${PKGCONF_STATIC}"
+  # That generated cross file declares system='linux', so QEMU's meson
+  # requires librt — Bionic folds it into libc and the NDK ships none.
+  # An empty stub archive satisfies find_library('rt').
+  [ -f "${DEPS}/lib/librt.a" ] || "${AR}" rcs "${DEPS}/lib/librt.a"
 
   mkdir -p "${QEMU_SRC}/build-android"
   cd "${QEMU_SRC}/build-android"
