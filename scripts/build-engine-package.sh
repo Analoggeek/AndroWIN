@@ -188,7 +188,7 @@ build_pixman() {
 }
 
 build_libslirp() {
-  [ -f "${DEPS}/.stamp-libslirp-v2" ] && { echo "==> libslirp (cached)"; return; }
+  [ -f "${DEPS}/.stamp-libslirp-v3" ] && { echo "==> libslirp (cached)"; return; }
   echo "==> libslirp"
   fetch "https://codeload.github.com/qemu/libslirp/tar.gz/refs/tags/v4.9.0" \
     "${SRC}/libslirp.tar.gz" 1 "${SRC}/libslirp"
@@ -200,10 +200,11 @@ build_libslirp() {
     -Dstatic=true
   ninja -C "${SRC}/libslirp-build" -j "${JOBS}"
   ninja -C "${SRC}/libslirp-build" install
-  # libslirp's static build installs only headers + slirp.pc, not the archive.
-  # QEMU links -lslirp — stage the .a manually.
-  cp -v "${SRC}/libslirp-build/libslirp.a" "${DEPS}/lib/"
-  touch "${DEPS}/.stamp-libslirp-v2"
+  # libslirp's static build installs only headers + slirp.pc, and its archive
+  # is a THIN archive referencing libslirp.a.p/*.o. Repack those objects into
+  # a real archive in deps/lib so QEMU's link resolves them after staging.
+  "${AR}" rcs "${DEPS}/lib/libslirp.a" "${SRC}/libslirp-build/libslirp.a.p/"*.o
+  touch "${DEPS}/.stamp-libslirp-v3"
 }
 
 # ---------------------------------------------------------------- qemu ----
