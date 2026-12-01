@@ -214,6 +214,14 @@ int QemuController::startVm(const std::string& configPath) {
         int st = 0;
         pid_t w = ::waitpid(static_cast<pid_t>(handle.pid), &st, WNOHANG);
         bool childGone = (w == static_cast<pid_t>(handle.pid)) || (w < 0);
+        // The engine can die mid-negotiation (e.g. a ROM load failure lands
+        // after the socket is already listening): give it a beat to exit before
+        // blaming the QMP channel (-4) instead of the engine itself (-6).
+        if (!childGone) {
+            ::usleep(400000);
+            w = ::waitpid(static_cast<pid_t>(handle.pid), &st, WNOHANG);
+            childGone = (w == static_cast<pid_t>(handle.pid));
+        }
         LOGE("startVm: QMP negotiation failed (socket %s, childGone=%d, log=%s)",
              handle.config.qmpSocketPath.c_str(), childGone ? 1 : 0,
              lastEngineLogPath_.c_str());

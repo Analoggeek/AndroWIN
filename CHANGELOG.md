@@ -4,6 +4,18 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.9] — 2026-12-01 (Fix: engine missing QEMU option ROMs)
+
+- **Fixed: engine package now ships QEMU's option ROMs** (`components/pc-bios`:
+  `kvmvapic.bin`, `efi-*.rom`, `vgabios-*.bin`, `pxe-*.rom`, …). Without them
+  the engine aborted at init ("failed to find romfile `efi-e1000e.rom`") and
+  its control socket never came up — the repeated "QMP channel failed" error.
+  The launcher passes `-L <components>/pc-bios` so the ROMs are found on every
+  device path, and every ROM file is covered by the install manifest.
+- **Fixed: engine death during QMP negotiation is no longer misreported** — a
+  process that exits after its socket is listening is caught by a grace-period
+  re-check and reports error -6 instead of a misleading -4.
+
 ## [0.3.8] — 2026-12-01 (Fix: QMP channel + diagnosable engine startup)
 
 - **Fixed: stale QMP socket poisoned every retry** — after an unclean stop the
