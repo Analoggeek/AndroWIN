@@ -82,13 +82,22 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
 
         // Connect the RFB bridge to the VM's loopback VNC endpoint. The native
         // client does a blocking TCP + handshake — keep it off the UI thread.
-        status = "Connecting to VM display…"
-        val connected = withContext(Dispatchers.IO) {
-            session.connect(host = "127.0.0.1", port = 5900)
+        // The VM may still be starting (or start after this screen opened), so
+        // keep retrying until the display endpoint answers — a one-shot attempt
+        // used to latch a stale "start the VM first" error forever.
+        var connected = false
+        while (isActive && !connected) {
+            status = "Waiting for the VM display on 127.0.0.1:5900…"
+            connected = withContext(Dispatchers.IO) {
+                session.connect(host = "127.0.0.1", port = 5900)
+            }
+            if (!connected) {
+                status = "VM display not up yet (127.0.0.1:5900) — retrying… " +
+                    "Start the VM if it is not running."
+                delay(1500)
+            }
         }
-        if (!connected) {
-            status = "Could not reach the VM display on 127.0.0.1:5900 — start the VM first."
-        }
+        if (!connected) return@LaunchedEffect
 
         while (isActive) {
             session.requestUpdate(incremental)
