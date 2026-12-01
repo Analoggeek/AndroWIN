@@ -10,7 +10,7 @@ compatible ARM64 Android smartphones — a portable Windows PC inside your phone
 > [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for what Android physically can and cannot do.
 
 **Quick links:** 🌐 [Website](https://analoggeek.github.io/AndroWIN/) ·
-📦 [Download v0.3.5 APK](https://github.com/Analoggeek/AndroWIN/releases/latest) ·
+📦 [Download v0.3.6 APK](https://github.com/Analoggeek/AndroWIN/releases/latest) ·
 📖 [Build guide](docs/BUILD.md) · 🧪 [Release gates](docs/RELEASE.md)
 
 ---
@@ -54,7 +54,7 @@ Full guide: [docs/BUILD.md](docs/BUILD.md).
 4. `scripts/build-android.sh` — assemble the APK with the native engine wired via JNI.
 5. `scripts/package-apk.sh` — signed release APK / AAB + engine package with SHA-256 manifest.
 
-## Current status (v0.3.5 — engineering preview)
+## Current status (v0.3.6 — engineering preview)
 
 | Area | State |
 | --- | --- |
@@ -68,8 +68,8 @@ Full guide: [docs/BUILD.md](docs/BUILD.md).
 | Resource governor (85% CPU/memory budget — QEMU balloon + throttle) | ✅ implemented |
 | Android UI — full redesign (dashboard grid, design system) | ✅ implemented, CI-built APK |
 | Crash hardening (SDK-safe probes, Error-safe handlers, auto-restart guard) | ✅ shipped in v0.3.1 |
-| Start-error guidance (pre-flight missing-component list + error-code mapping) | ✅ shipped in v0.3.5 |
-| Engine setup: verified download + install flow (extract, SHA-256 manifest, firmware install) | ✅ shipped in v0.3.5 |
+| Start-error guidance (pre-flight missing-component list + error-code mapping) | ✅ shipped in v0.3.6 |
+| Engine setup: verified download + install flow (extract, SHA-256 manifest, firmware install) | ✅ shipped in v0.3.6 |
 | Host test suites (`tests/native/run_tests.sh`) | ✅ 257 checks, 0 failures (CI) |
 | Website ([analoggeek.github.io/AndroWIN](https://analoggeek.github.io/AndroWIN/)) | ✅ live |
 | **Physical-device validation (engine build + Windows boot)** | ⏳ requires build host + phone — see [docs/RELEASE.md](docs/RELEASE.md) |

@@ -61,8 +61,11 @@ std::vector<DiagnosticCheck> Diagnostics::run(const std::string& engineDir,
 
     checks.push_back(kvmCheck());
 
-    // Engine components (stage-2 package)
-    if (fileExists(engineDir + "/qemu-system-aarch64")) {
+    // Engine components (stage-2 package). The release package keeps the
+    // binaries under components/; the host test suite uses a flat dir —
+    // accept either layout.
+    if (fileExists(engineDir + "/components/qemu-system-aarch64") ||
+        fileExists(engineDir + "/qemu-system-aarch64")) {
         checks.push_back({"engine.qemu", "ok",
                           "QEMU engine installed (qemu-system-aarch64 present)."});
     } else {

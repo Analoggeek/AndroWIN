@@ -4,6 +4,21 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.6] — 2026-12-01 (Fix: engine diagnostics + versioned naming)
+
+- **Fixed: Troubleshooting's `manifest.verify` false failure** — the check
+  resolved manifest names (`components/…`, `firmware/…`) against
+  `engine/components/` instead of the package root, so every component looked
+  missing ("hash mismatch or missing component") even though the installed
+  engine was fine. It now verifies against the same package root the installer
+  uses, and the QEMU presence check accepts the package (`components/`) layout.
+- **Naming: "debug" is gone** — the release APK is now named after the
+  version (`AndroWIN-v0.3.6.apk` instead of `AndroWIN-debug.apk`), and the
+  website no longer calls it a "Debug build".
+- **The app now shows its version**: the header title (AndroWIN v0.3.6), the
+  header subtitle (every screen) and Settings → About use the real
+  `versionName` from the installed package (the old hardcoded "0.1.0" is gone).
+
 ## [0.3.5] — 2026-12-01 (Fix: VM start path end-to-end)
 
 - **Fixed: engine binaries were not executable** — the tar extractor produced
