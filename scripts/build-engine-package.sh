@@ -322,7 +322,13 @@ ACHEOF
 # ------------------------------------------------------------- firmware ---
 build_firmware() {
   echo "==> UEFI firmware (EDK II)"
-  "${ROOT}/scripts/build-firmware.sh"
+  # Host tools (BaseTools) must build with the HOST compiler — the NDK cross
+  # env exported above would leak in via $CC. ArmVirtQemu (AARCH64 guest)
+  # additionally needs an aarch64 cross gcc (GCC5_AARCH64_PREFIX).
+  env -u CC -u CXX -u AR -u RANLIB -u STRIP -u NM -u OBJCOPY \
+    -u PKG_CONFIG -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_PATH \
+    GCC5_AARCH64_PREFIX=aarch64-linux-gnu- \
+    "${ROOT}/scripts/build-firmware.sh"
 }
 
 # --------------------------------------------------------------- stage ----
