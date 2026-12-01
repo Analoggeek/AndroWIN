@@ -77,6 +77,19 @@ std::vector<std::string> VmConfig::buildArgs() const {
     std::vector<std::string> args;
     args.push_back(emulatorName());
 
+    // QEMU's option ROMs (kvmvapic.bin, efi-*.rom, vgabios-*.bin, …) ship in the
+    // engine package beside the binaries (components/pc-bios). Point the BIOS /
+    // option-ROM search path there — without them QEMU aborts before its control
+    // socket ever comes up ("failed to find romfile").
+    if (!emulatorPath.empty()) {
+        const std::string::size_type slash = emulatorPath.find_last_of('/');
+        const std::string biosDir =
+            (slash == std::string::npos ? std::string(".") : emulatorPath.substr(0, slash))
+            + "/pc-bios";
+        args.push_back("-L");
+        args.push_back(biosDir);
+    }
+
     // --- Machine + CPU -------------------------------------------------
     switch (arch) {
         case GuestArch::ARM64:

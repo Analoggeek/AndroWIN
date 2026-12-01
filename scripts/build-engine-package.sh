@@ -367,6 +367,28 @@ stage_and_package() {
     cp -v "${src}" "${STAGE}/firmware/"
   done
 
+  # QEMU option ROMs — without kvmvapic.bin / efi-*.rom / vgabios-*.bin the
+  # engine aborts at init ("failed to find romfile") before its QMP control
+  # socket ever comes up. Ship the ROM set the bundled machine/NIC defaults
+  # reach for, next to the binaries (components/pc-bios — the launcher passes
+  # -L <components>/pc-bios).
+  mkdir -p "${STAGE}/components/pc-bios"
+  roms=("${SRC}/qemu/pc-bios/kvmvapic.bin" "${SRC}/qemu/pc-bios/vapic.bin"
+        "${SRC}/qemu/pc-bios/seq64.bin")
+  shopt -s nullglob
+  roms+=("${SRC}"/qemu/pc-bios/multiboot*.bin "${SRC}"/qemu/pc-bios/linuxboot*.bin
+         "${SRC}"/qemu/pc-bios/vgabios*.bin "${SRC}"/qemu/pc-bios/efi-*.rom
+         "${SRC}"/qemu/pc-bios/pxe-*.rom)
+  shopt -u nullglob
+  for rom in "${roms[@]}"; do
+    [ -f "${rom}" ] || continue
+    cp -v "${rom}" "${STAGE}/components/pc-bios/"
+  done
+  # Hard requirements — these exact ROMs failed on-device and must ship.
+  for req in kvmvapic.bin efi-e1000e.rom efi-e1000.rom efi-virtio.rom vgabios-stdvga.bin; do
+    [ -f "${STAGE}/components/pc-bios/${req}" ] || { echo "missing ROM ${req}" >&2; exit 1; }
+  done
+
   # ustar archive with clean short paths (matches manifest names exactly).
   tar --format=ustar -czf "${OUT}/engine.tar.gz" -C "${STAGE}" components firmware
 
@@ -380,6 +402,10 @@ names = [
     "firmware/QEMU_EFI.fd",
     "firmware/OVMF.fd",
 ]
+# QEMU option ROMs (components/pc-bios/*) — every shipped file is verified.
+bios_dir = os.path.join(stage, "components", "pc-bios")
+for fn in sorted(os.listdir(bios_dir)):
+    names.append("components/pc-bios/" + fn)
 components = []
 for name in names:
     path = os.path.join(stage, name)

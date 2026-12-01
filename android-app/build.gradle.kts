@@ -17,8 +17,8 @@ android {
         minSdk = 28
         targetSdk = 28
 
-        versionCode = 10
-        versionName = "0.3.8"
+        versionCode = 11
+        versionName = "0.3.9"
 
         ndk {
             // Single host ABI: one package carries all guest targets.
