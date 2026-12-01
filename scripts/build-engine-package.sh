@@ -322,11 +322,24 @@ ACHEOF
 # ------------------------------------------------------------- firmware ---
 build_firmware() {
   echo "==> UEFI firmware (EDK II)"
+  # edk2's X64 ExceptionHandlerAsm trips nasm 2.16 ("instruction not valid
+  # with 32-bit operand size"); build the known-good nasm 2.15.05 and use it.
+  local nasm_prefix="${SRC}/nasm-2.15.05-install"
+  if [ ! -x "${nasm_prefix}/bin/nasm" ]; then
+    fetch "https://www.nasm.us/pub/nasm/releasebuilds/2.15.05/nasm-2.15.05.tar.xz" \
+      "${SRC}/nasm.tar.xz" 1 "${SRC}/nasm"
+    cd "${SRC}/nasm"
+    ./configure --prefix="${nasm_prefix}"
+    make -j "${JOBS}"
+    make install
+    cd "${ROOT}"
+  fi
   # Host tools (BaseTools) must build with the HOST compiler — the NDK cross
   # env exported above would leak in via $CC. ArmVirtQemu (AARCH64 guest)
   # additionally needs an aarch64 cross gcc (GCC5_AARCH64_PREFIX).
   env -u CC -u CXX -u AR -u RANLIB -u STRIP -u NM -u OBJCOPY \
     -u PKG_CONFIG -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_PATH \
+    PATH="${nasm_prefix}/bin:${PATH}" \
     GCC5_AARCH64_PREFIX=aarch64-linux-gnu- \
     "${ROOT}/scripts/build-firmware.sh"
 }
