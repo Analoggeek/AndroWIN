@@ -20,6 +20,11 @@ git fetch --tags
 git checkout "${EDK2_TAG}"
 git submodule update --init --recursive
 
+# Modern gcc (13/14) trips -Werror pedantry in BaseTools (e.g. EfiRom.c
+# const-discard with gcc 14). Keep the warnings visible, but don't let them
+# break the firmware build.
+sed -i 's/-Werror/-Wno-error/g' BaseTools/Source/C/Makefiles/header.makefile
+
 # Build host-side firmware images with the standard EDK II flow.
 # These are guest firmware blobs (not Android binaries), so the host compiler
 # is correct here. See docs/BUILD.md for the pinned toolchain requirements.
