@@ -41,6 +41,14 @@ import java.io.File
  * live engine state, start/stop/delete per VM, snapshots and the desktop
  * viewer entry. Every button acts on real state — no placeholder rows.
  */
+/** Tail of the engine log, formatted for error messages ("" when empty). */
+private fun engineLogTail(): String = try {
+    val tail = NativeEngine.engineLogTail().trim()
+    if (tail.isEmpty()) "" else "\n\nEngine log:\n$tail"
+} catch (t: Throwable) {
+    ""
+}
+
 @Composable
 fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) {
     val context = LocalContext.current
@@ -255,14 +263,6 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
 }
 
 @Composable
-/** Tail of the engine log, formatted for error messages ("" when empty). */
-private fun engineLogTail(): String = try {
-    val tail = NativeEngine.engineLogTail().trim()
-    if (tail.isEmpty()) "" else "\n\nEngine log:\n$tail"
-} catch (t: Throwable) {
-    ""
-}
-
 private fun VmRow(
     vm: VmEntry,
     engineVmId: Int?,
