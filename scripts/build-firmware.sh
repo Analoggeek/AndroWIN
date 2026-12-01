@@ -37,7 +37,7 @@ export PYTHON_COMMAND="${PYTHON_COMMAND:-python3}"
 set +u
 # shellcheck source=/dev/null
 source edksetup.sh
-build -a AARCH64 -t GCC5 -p ArmVirtQemu.dsc -b RELEASE
+build -a AARCH64 -t GCC5 -p ArmVirtPkg/ArmVirtQemu.dsc -b RELEASE
 cp Build/ArmVirtQemu/RELEASE_GCC5/FV/QEMU_EFI.fd "${OUT}/"
 
 # x86_64 guest firmware (OVMF.fd)
