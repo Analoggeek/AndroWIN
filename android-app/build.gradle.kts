@@ -10,11 +10,15 @@ android {
 
     defaultConfig {
         applicationId = "com.androwin"
-        minSdk = 29
-        targetSdk = 36
+        // targetSdk 28 is DELIBERATE (like Termux): Android 10+ (targetSdk 29+)
+        // blocks execve() of downloaded binaries from the app's data directory
+        // (SELinux W^X). AndroWIN's engine is a downloaded QEMU binary — it can
+        // only be executed when the app targets API 28. minSdk follows targetSdk.
+        minSdk = 28
+        targetSdk = 28
 
-        versionCode = 8
-        versionName = "0.3.6"
+        versionCode = 9
+        versionName = "0.3.7"
 
         ndk {
             // Single host ABI: one package carries all guest targets.

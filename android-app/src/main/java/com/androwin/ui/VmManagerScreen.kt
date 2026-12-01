@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.androwin.core.engine.NativeEngine
 import com.androwin.core.storage.StorageManager
+import com.androwin.core.vm.VmConfigStore
 import com.androwin.core.vm.VmController
 import com.androwin.core.vm.VmEntry
 import com.androwin.core.vm.VmRegistry
@@ -81,6 +82,12 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                         vm = vm,
                         engineVmId = running[vm.configPath],
                         onStart = {
+                            // Bring older configs up to the current schema
+                            // (emulator_path / vnc_display / disk_bytes).
+                            VmConfigStore.migrate(
+                                File(vm.configPath),
+                                File(storage.engineRoot, "components")
+                            )
                             // Pre-flight: tell the user exactly what is missing before spawning.
                             val arch = vm.architecture.uppercase()
                             val qemuName = when {

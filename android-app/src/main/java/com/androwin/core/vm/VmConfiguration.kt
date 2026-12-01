@@ -95,4 +95,36 @@ object VmConfigStore {
         file.writeText(config.toJson().toString(2))
         return file
     }
+
+    /**
+     * Inject fields introduced after a config was written (emulator_path,
+     * vnc_display, disk_bytes) so VMs created by older versions stay startable.
+     * Rewrites the file only when something was missing.
+     */
+    fun migrate(file: File, engineComponentsDir: File): Boolean = try {
+        val json = org.json.JSONObject(file.readText())
+        var changed = false
+        if (json.optString("emulator_path").isEmpty()) {
+            val arch = json.optString("architecture", "arm64")
+            val qemuName = when {
+                arch.contains("arm") -> "qemu-system-aarch64"
+                arch == "x86" || arch.contains("i386") -> "qemu-system-i386"
+                else -> "qemu-system-x86_64"
+            }
+            json.put("emulator_path", File(engineComponentsDir, qemuName).absolutePath)
+            changed = true
+        }
+        if (!json.has("vnc_display")) {
+            json.put("vnc_display", 0)
+            changed = true
+        }
+        if (!json.has("disk_bytes")) {
+            json.put("disk_bytes", 0L) // 0 = engine default (64 GiB virtual)
+            changed = true
+        }
+        if (changed) file.writeText(json.toString(2))
+        true
+    } catch (t: Throwable) {
+        false
+    }
 }

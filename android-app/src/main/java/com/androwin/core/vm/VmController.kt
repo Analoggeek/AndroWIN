@@ -16,16 +16,23 @@ class VmController {
 
     /**
      * Start a VM from a persisted configuration file.
-     * @return VM id or -1 on failure (never fakes success).
+     * @return the VM id (>= 0) on success, or the engine's negative error code
+     * unchanged (-2 config, -3 spawn, -4 QMP, -5 disk) so callers can show an
+     * actionable message. -1 only when the engine itself is unavailable.
      */
     fun start(configPath: String): Int {
-        val vmId = NativeEngine.startVm(configPath)
+        val vmId = try {
+            NativeEngine.startVm(configPath)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startVm threw", t)
+            return -1
+        }
         return if (vmId >= 0) {
             running[vmId] = VmState.BOOTING
             vmId
         } else {
             Log.e(TAG, "startVm failed with code $vmId for $configPath")
-            -1
+            vmId
         }
     }
 

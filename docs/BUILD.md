@@ -78,7 +78,7 @@ export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin
 
 ## 4. Gradle configuration
 
-- `compileSdk = 36`, `minSdk = 29`, `targetSdk = 36`, single ABI `arm64-v8a`.
+- `compileSdk = 36`, `minSdk = 28`, `targetSdk = 28` (deliberate — see CHANGELOG 0.3.7: Android 10+ blocks execve() of downloaded binaries for apps targeting 29+; the downloaded QEMU engine must be executable), single ABI `arm64-v8a`.
 - NDK build via CMake → `libandrowin.so` (see `android-app/src/main/cpp/CMakeLists.txt`).
 - Dependencies pinned in `android-app/build.gradle.kts`; verify against your AGP/Kotlin.
 
