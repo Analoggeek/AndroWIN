@@ -31,6 +31,10 @@ sed -i 's/-Werror/-Wno-error/g' BaseTools/Source/C/Makefiles/header.makefile
 make -C BaseTools -j"$(nproc)"
 
 # ARM64 guest firmware (QEMU_EFI.fd)
+# edksetup.sh references optional vars (PYTHON_COMMAND) without defaults,
+# which trips `set -u`; relax nounset for the EDK II build flow.
+export PYTHON_COMMAND="${PYTHON_COMMAND:-python3}"
+set +u
 # shellcheck source=/dev/null
 source edksetup.sh
 build -a AARCH64 -t GCC5 -p ArmVirtQemu.dsc -b RELEASE
