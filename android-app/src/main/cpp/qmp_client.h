@@ -21,8 +21,11 @@ public:
     QmpClient& operator=(const QmpClient&) = delete;
 
     // Connect to a QMP unix socket, read the greeting and negotiate
-    // capabilities. Returns true on a fully negotiated session.
-    bool connect(const std::string& socketPath, int timeoutMs = 5000);
+    // capabilities. Returns true on a fully negotiated session. When
+    // [watchPid] > 0 the wait aborts as soon as that process exits (the
+    // emulator died before opening its control socket).
+    bool connect(const std::string& socketPath, int timeoutMs = 5000,
+                 long watchPid = -1);
 
     void disconnect();
     bool isConnected() const { return fd_ >= 0; }

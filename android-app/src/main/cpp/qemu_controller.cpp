@@ -83,6 +83,10 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
 
     argv[0] = const_cast<char*>(emulator.c_str());
 
+    // Engine stderr goes to a per-VM log file — "why did QEMU exit?" must be
+    // answerable from the device without adb.
+    std::string logPath = handle.config.qmpSocketPath + ".log";
+
     // exec-failure reporting: the write end carries FD_CLOEXEC, so a successful
     // execvp closes it silently. A failure writes errno to the parent — this
     // distinguishes "binary would not start" from "started but no QMP".
@@ -97,14 +101,19 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
         return false;
     }
     if (pid == 0) {
-        // Child: detach from the app's stdio, exec QEMU.
+        // Child: detach from the app's stdio, exec QEMU. stderr goes to the
+        // engine log so startup failures are diagnosable.
         ::setsid();
         int devnull = ::open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             ::dup2(devnull, STDIN_FILENO);
             ::dup2(devnull, STDOUT_FILENO);
-            ::dup2(devnull, STDERR_FILENO);
             ::close(devnull);
+        }
+        int logfd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (logfd >= 0) {
+            ::dup2(logfd, STDERR_FILENO);
+            ::close(logfd);
         }
         ::close(execErr[0]);
         ::execvp(emulator.c_str(), argv.data());
@@ -123,6 +132,7 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
         return false;
     }
 
+    lastEngineLogPath_ = logPath;
     pidOut = pid;
     return true;
 }
@@ -185,6 +195,10 @@ int QemuController::startVm(const std::string& configPath) {
     handle.state = VmState::BOOTING;
     handle.startedAtMs = nowMs();
 
+    // A stale QMP socket file from an unclean exit makes QEMU's bind fail and
+    // every new connection gets ECONNREFUSED — always start from a clean slate.
+    ::unlink(handle.config.qmpSocketPath.c_str());
+
     if (!spawn(handle, handle.pid)) {
         LOGE("startVm: spawn failed for %s", handle.config.emulatorName().c_str());
         handle.state = VmState::CRASHED;
@@ -194,12 +208,19 @@ int QemuController::startVm(const std::string& configPath) {
 
     // Negotiate QMP. If the emulator dies or never speaks QMP, fail honestly.
     auto client = std::make_unique<QmpClient>();
-    if (!client->connect(handle.config.qmpSocketPath, 5000)) {
-        LOGE("startVm: QMP negotiation failed (socket %s)", handle.config.qmpSocketPath.c_str());
-        ::kill(static_cast<pid_t>(handle.pid), SIGKILL);
+    if (!client->connect(handle.config.qmpSocketPath, 5000, handle.pid)) {
+        // Did the engine die before opening its socket? (reaped either by the
+        // connect watch or by this check)
+        int st = 0;
+        pid_t w = ::waitpid(static_cast<pid_t>(handle.pid), &st, WNOHANG);
+        bool childGone = (w == static_cast<pid_t>(handle.pid)) || (w < 0);
+        LOGE("startVm: QMP negotiation failed (socket %s, childGone=%d, log=%s)",
+             handle.config.qmpSocketPath.c_str(), childGone ? 1 : 0,
+             lastEngineLogPath_.c_str());
+        if (!childGone) ::kill(static_cast<pid_t>(handle.pid), SIGKILL);
         handle.state = VmState::CRASHED;
         vms_[handle.id] = handle;
-        return -4;
+        return childGone ? -6 : -4;
     }
 
     std::string state, err;
@@ -213,6 +234,21 @@ int QemuController::startVm(const std::string& configPath) {
     vms_[handle.id] = handle;
     LOGI("startVm: vm %d started (backend=%s, pid=%ld)", handle.id, handle.backend.c_str(), handle.pid);
     return handle.id;
+}
+
+std::string QemuController::engineLogTail() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (lastEngineLogPath_.empty()) return "";
+    FILE* f = ::fopen(lastEngineLogPath_.c_str(), "rb");
+    if (!f) return "";
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = ::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+    ::fclose(f);
+    const size_t maxLen = 2000;
+    if (text.size() > maxLen) text = text.substr(text.size() - maxLen);
+    return text;
 }
 
 int QemuController::stopVm(int vmId) {

@@ -37,7 +37,9 @@ public:
     static QemuController& instance();
 
     // Returns the VM id (>= 0) on success, negative error code on failure:
-    //   -1 generic, -2 bad config, -3 spawn failed, -4 QMP negotiation failed
+    //   -1 generic, -2 bad config, -3 spawn failed (exec refused/missing),
+    //   -4 QMP negotiation failed, -5 disk creation failed,
+    //   -6 engine exited before it opened its control socket
     int startVm(const std::string& configPath);
     int stopVm(int vmId);       // graceful ACPI powerdown with timeout -> SIGTERM -> SIGKILL
     int pauseVm(int vmId);      // QMP stop
@@ -52,6 +54,8 @@ public:
     int forceKillVm(int vmId);  // SIGKILL, last resort
 
     std::string statusJson(int vmId);
+    // Tail of the most recent engine (QEMU) log — for actionable error paths.
+    std::string engineLogTail();
     std::string performanceJson(int vmId);
     std::string capabilitiesJson();
 
@@ -78,6 +82,7 @@ private:
 
     std::mutex mutex_;
     std::map<int, VmHandle> vms_;
+    std::string lastEngineLogPath_;
     std::map<int, std::unique_ptr<QmpClient>> qmp_;
     int nextId_ = 0;
     std::map<int, int> throttlePct_;

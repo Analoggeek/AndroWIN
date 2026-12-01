@@ -2,6 +2,7 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -24,23 +25,39 @@ void QmpClient::disconnect() {
     pendingEvents_.clear();
 }
 
-bool QmpClient::connect(const std::string& socketPath, int timeoutMs) {
+bool QmpClient::connect(const std::string& socketPath, int timeoutMs, long watchPid) {
     disconnect();
-
-    fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd_ < 0) return false;
 
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     if (socketPath.size() >= sizeof(addr.sun_path)) {
-        disconnect();
         return false;
     }
     std::strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) - 1);
 
     // Wait for the server socket to appear (QEMU starts asynchronously).
+    // Each attempt uses a FRESH socket: after a failed connect(2) a socket can
+    // stay in an error state and refuse further connects (ECONNABORTED), which
+    // would silently break every retry.
     int waited = 0;
-    while (::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    while (true) {
+        fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd_ < 0) return false;
+        if (::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            break; // connected
+        }
+        ::close(fd_);
+        fd_ = -1;
+
+        // Abort early when the emulator process has already died — no point
+        // waiting the full timeout for a socket that will never appear.
+        if (watchPid > 0) {
+            int status = 0;
+            if (::waitpid(static_cast<pid_t>(watchPid), &status, WNOHANG) ==
+                static_cast<pid_t>(watchPid)) {
+                return false;
+            }
+        }
         if (waited >= timeoutMs) {
             disconnect();
             return false;
