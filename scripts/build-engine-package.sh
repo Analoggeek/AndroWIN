@@ -328,11 +328,14 @@ build_firmware() {
   if [ ! -x "${nasm_prefix}/bin/nasm" ]; then
     fetch "https://www.nasm.us/pub/nasm/releasebuilds/2.15.05/nasm-2.15.05.tar.xz" \
       "${SRC}/nasm.tar.xz" 1 "${SRC}/nasm"
-    cd "${SRC}/nasm"
-    ./configure --prefix="${nasm_prefix}"
-    make -j "${JOBS}"
-    make install
-    cd "${ROOT}"
+    # Host tool — build with the host compiler, not the NDK cross env.
+    (
+      cd "${SRC}/nasm"
+      env -u CC -u CXX -u AR -u RANLIB -u STRIP -u NM -u OBJCOPY \
+        ./configure --prefix="${nasm_prefix}"
+      env -u CC -u CXX -u AR -u RANLIB -u STRIP -u NM -u OBJCOPY \
+        make -j "${JOBS}" install
+    )
   fi
   # Host tools (BaseTools) must build with the HOST compiler — the NDK cross
   # env exported above would leak in via $CC. ArmVirtQemu (AARCH64 guest)
