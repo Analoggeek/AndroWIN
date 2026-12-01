@@ -232,6 +232,17 @@ build_qemu() {
 #include <fcntl.h>
 int shm_open(const char* name, int flag, mode_t mode);
 int shm_unlink(const char* name);
+/* Bionic's <sys/stat.h> defines st_*time*_nsec as macros for old BSD code;
+ * they collide with QEMU struct fields of the same name (fsdev/9p-marshal.h). */
+#undef st_atime
+#undef st_mtime
+#undef st_ctime
+#undef st_atime_sec
+#undef st_mtime_sec
+#undef st_ctime_sec
+#undef st_atime_nsec
+#undef st_mtime_nsec
+#undef st_ctime_nsec
 #endif
 ACHEOF
   ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -I${DEPS}/include -include ${SRC}/android-compat.h"
@@ -268,6 +279,7 @@ ACHEOF
     --disable-vhost-user-blk-server \
     --disable-libvduse \
     --disable-vduse-blk-export \
+    --disable-virtfs \
     --disable-werror \
     --disable-docs \
     --disable-gtk \
