@@ -163,7 +163,8 @@ class DownloadManager {
                         out.setReadable(true, true)
                         out.setWritable(true, true)
                         val executable =
-                            mode?.let { (it and 0o111L) != 0L } ?: safe.startsWith("components/")
+                            mode?.let { (it and 0x49L) != 0L } // 0o111: any exec bit
+                                ?: safe.startsWith("components/")
                         if (executable) out.setExecutable(true, false)
                         // The entry data was consumed above — skip only the
                         // padding to the next 512-byte boundary (skipping the

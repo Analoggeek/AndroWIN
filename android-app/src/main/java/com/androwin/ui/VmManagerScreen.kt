@@ -114,19 +114,20 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                 scope.launch(Dispatchers.IO) {
                                     val result = try {
                                         val vmId = vmController.start(vm.configPath)
-                                        if (vmId >= 0) {
-                                            running[vm.configPath] = vmId
-                                            "'${vm.name}' started (VM #$vmId)."
-                                        } else when (vmId) {
-                                            -2 -> "Config invalid — ${vm.configPath} is missing " +
+                                        when {
+                                            vmId >= 0 -> {
+                                                running[vm.configPath] = vmId
+                                                "'${vm.name}' started (VM #$vmId)."
+                                            }
+                                            vmId == -2 -> "Config invalid — ${vm.configPath} is missing " +
                                                 "required fields (vm_id, qmp_socket_path, firmware_path, " +
                                                 "disk_path). Recreate the VM in the wizard."
-                                            -3 -> "Engine failed to launch ($qemuName) — the " +
+                                            vmId == -3 -> "Engine failed to launch ($qemuName) — the " +
                                                 "binary exists but would not start. Reinstall the " +
                                                 "engine package for this device."
-                                            -4 -> "QMP channel failed — the engine started but " +
+                                            vmId == -4 -> "QMP channel failed — the engine started but " +
                                                 "its control socket did not respond. Press Stop, then Start again."
-                                            -5 -> "Could not create the virtual disk — the device " +
+                                            vmId == -5 -> "Could not create the virtual disk — the device " +
                                                 "may be out of storage. Free some space and retry."
                                             else -> "Start of '${vm.name}' failed (code $vmId)."
                                         }
