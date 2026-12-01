@@ -225,6 +225,34 @@ build_qemu() {
     -e 's/^#ifdef CONFIG_FALLOCATE_ZERO_RANGE$/#if defined(CONFIG_FALLOCATE_ZERO_RANGE) \&\& defined(CONFIG_FALLOCATE)/' \
     -e 's/^#ifdef CONFIG_FALLOCATE_PUNCH_HOLE$/#if defined(CONFIG_FALLOCATE_PUNCH_HOLE) \&\& defined(CONFIG_FALLOCATE)/' \
     "${QEMU_SRC}/block/file-posix.c"
+  # The NDK stubs do not export POSIX shm_open/shm_unlink at any API level
+  # (the meson probe was right), but util/oslib-posix.c uses them in
+  # qemu_shm_alloc. Route that function through ASharedMemory_create (public
+  # NDK API 26+, libandroid) and compile the POSIX calls out on Android.
+  python3 - "${QEMU_SRC}/util/oslib-posix.c" <<'PYEOF'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+old_a = "    fd = shm_open(shm_name->str, oflag, mode);"
+new_a = """#ifdef __ANDROID__
+    fd = ASharedMemory_create(shm_name->str, size);
+    if (fd >= 0) {
+        return fd;
+    }
+    error_setg_errno(errp, errno, "failed to create Android shared memory");
+    return -1;
+#else
+    fd = shm_open(shm_name->str, oflag, mode);
+#endif"""
+old_b = "    shm_unlink(shm_name->str);"
+new_b = """#ifndef __ANDROID__
+    shm_unlink(shm_name->str);
+#endif"""
+assert old_a in src and old_b in src
+src = src.replace(old_a, new_a).replace(old_b, new_b)
+open(path, "w").write(src)
+print("patched", path)
+PYEOF
   # Bionic ships no prototypes for POSIX shm_open/shm_unlink anywhere in its
   # headers (the symbols exist in libc since API 26). qemu/oslib-posix.c uses
   # them unconditionally. Force-include a compat header that declares them.
@@ -234,6 +262,7 @@ build_qemu() {
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <android/sharedmem.h>
 int shm_open(const char* name, int flag, mode_t mode);
 int shm_unlink(const char* name);
 /* Bionic's <sys/stat.h> defines st_*time_nsec as macros (st_*tim.tv_nsec)
@@ -245,7 +274,7 @@ int shm_unlink(const char* name);
 #endif
 ACHEOF
   ANDROID_CFLAGS="--sysroot=${SYSROOT} -fPIC -I${DEPS}/include -include ${SRC}/android-compat.h"
-  ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC -L${DEPS}/lib -llog"
+  ANDROID_LDFLAGS="--sysroot=${SYSROOT} -fPIC -L${DEPS}/lib -llog -landroid"
   # QEMU's configure writes its own cross file; it takes pkg-config from the
   # PKG_CONFIG env (falling back to <cross-prefix>pkg-config otherwise).
   export PKG_CONFIG="${PKGCONF_STATIC}"
