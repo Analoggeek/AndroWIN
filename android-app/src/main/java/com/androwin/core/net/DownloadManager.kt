@@ -152,7 +152,10 @@ class DownloadManager {
                                 remaining -= n
                             }
                         }
-                        skipBlocks(gz, dataBlocks)
+                        // The entry data was consumed above — skip only the
+                        // padding to the next 512-byte boundary (skipping the
+                        // full data blocks again would desync the stream).
+                        skipBytes(gz, dataBlocks * 512L - size)
                     }
                     '5' -> {
                         val safe = sanitiseEntry(name)
@@ -173,7 +176,12 @@ class DownloadManager {
     }
 
     private fun skipBlocks(gz: GZIPInputStream, blocks: Int) {
-        var remaining = blocks * 512L
+        skipBytes(gz, blocks * 512L)
+    }
+
+    /** Skips `bytes` of decompressed stream (longer than [GZIPInputStream.skip] alone handles). */
+    private fun skipBytes(gz: GZIPInputStream, bytes: Long) {
+        var remaining = bytes
         while (remaining > 0) {
             val n = gz.skip(remaining)
             if (n <= 0) {

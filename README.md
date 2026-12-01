@@ -68,7 +68,7 @@ Full guide: [docs/BUILD.md](docs/BUILD.md).
 | Resource governor (85% CPU/memory budget — QEMU balloon + throttle) | ✅ implemented |
 | Android UI — full redesign (dashboard grid, design system) | ✅ implemented, CI-built APK |
 | Crash hardening (SDK-safe probes, Error-safe handlers, auto-restart guard) | ✅ shipped in v0.3.1 |
-| Start-error guidance (pre-flight missing-component list + error-code mapping) | ✅ shipped in v0.3.2 |
+| Start-error guidance (pre-flight missing-component list + error-code mapping) | ✅ shipped in v0.3.4 |
 | Engine setup: verified download + install flow (extract, SHA-256 manifest, firmware install) | ✅ shipped in v0.3.3 |
 | Host test suites (`tests/native/run_tests.sh`) | ✅ 257 checks, 0 failures (CI) |
 | Website ([analoggeek.github.io/AndroWIN](https://analoggeek.github.io/AndroWIN/)) | ✅ live |

@@ -4,6 +4,20 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.4] — 2026-11-30 (Fix: engine package extraction)
+
+- **Fixed: engine package extraction** — the in-app `extractTarGz` reader skipped
+  the data blocks *twice* (once while copying the entry, once as "padding"),
+  desynchronising the tar stream so only the first entry extracted. Every
+  component then verified as `present: false` and the download was rejected.
+  The skip now covers only the 512-byte padding. The proven-good
+  `engine.tar.gz` + `engine-manifest.json` pair (qemu-10.2.0-androwin-1) is
+  re-attached to v0.3.4 so the pre-filled `releases/latest/download/…` URLs
+  keep working.
+- Troubleshooting's `manifest.verify` check reads the same manifest path as
+  Engine setup (`engine/manifest.json`); its warning appears only before the
+  manifest has been downloaded.
+
 ## [0.3.3] — 2026-11-30 (Engine setup: real download + install flow)
 
 ### Added
