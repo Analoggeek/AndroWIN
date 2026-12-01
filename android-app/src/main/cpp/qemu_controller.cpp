@@ -55,16 +55,27 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
     }
     argv.push_back(nullptr);
 
-    // The emulator must exist on the engine path. Real deployments stage the
-    // cross-built binaries in the app's native lib dir / engine package; the
-    // lookup order is: explicit ANDROWIN_QEMU_DIR, then PATH.
+    // Resolve the emulator binary. Preferred source is the config's explicit
+    // emulator_path (written by the app from the verified engine package), with
+    // fallbacks to ANDROWIN_QEMU_DIR and finally PATH (host-side tests).
     std::string emulator = args[0];
-    const char* engineDir = ::getenv("ANDROWIN_QEMU_DIR");
-    if (engineDir && *engineDir) {
-        emulator = std::string(engineDir) + "/" + args[0];
+    if (!handle.config.emulatorPath.empty()) {
+        emulator = handle.config.emulatorPath;
         if (!fileExists(emulator)) {
-            LOGE("spawn: emulator not found at %s", emulator.c_str());
+            LOGE("spawn: emulator_path not found: %s", emulator.c_str());
             return false;
+        }
+        // Tar extraction can drop the exec bit — restore it for our own binary.
+        ::chmod(emulator.c_str(), 0755);
+    } else {
+        const char* engineDir = ::getenv("ANDROWIN_QEMU_DIR");
+        if (engineDir && *engineDir) {
+            emulator = std::string(engineDir) + "/" + args[0];
+            if (!fileExists(emulator)) {
+                LOGE("spawn: emulator not found at %s", emulator.c_str());
+                return false;
+            }
+            ::chmod(emulator.c_str(), 0755);
         }
     }
 
@@ -112,6 +123,28 @@ int QemuController::startVm(const std::string& configPath) {
     } catch (const std::exception& e) {
         LOGE("startVm: invalid configuration: %s", e.what());
         return -2;
+    }
+
+    // Materialise the virtual disk if missing (raw sparse image — thin
+    // provisioning, no qemu-img needed). Old configs without disk_bytes fall
+    // back to a 64 GiB virtual size.
+    {
+        if (!fileExists(handle.config.diskPath)) {
+            long long bytes = handle.config.diskBytes > 0
+                ? static_cast<long long>(handle.config.diskBytes)
+                : (64LL << 30);
+            int dfd = ::open(handle.config.diskPath.c_str(),
+                             O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (dfd < 0 || ::ftruncate(dfd, static_cast<off_t>(bytes)) != 0) {
+                if (dfd >= 0) ::close(dfd);
+                LOGE("startVm: cannot create disk %s (%lld bytes)",
+                     handle.config.diskPath.c_str(), bytes);
+                return -5;
+            }
+            ::close(dfd);
+            LOGI("startVm: created sparse disk %s (%lld bytes virtual)",
+                 handle.config.diskPath.c_str(), bytes);
+        }
     }
 
     // Honest backend selection: probe /dev/kvm ourselves — never trust a claim.

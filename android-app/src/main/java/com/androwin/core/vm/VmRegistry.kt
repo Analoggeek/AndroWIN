@@ -63,10 +63,9 @@ class VmRegistry(private val configDir: File) {
         return try {
             File(entry.configPath).delete()
             if (entry.diskPath.isNotEmpty()) File(entry.diskPath).delete()
-            val state = File(entry.diskPath.removeSuffix(".qcow2") + ".state")
-            state.delete()
-            val qmp = File(entry.diskPath.removeSuffix(".qcow2") + ".qmp")
-            qmp.delete()
+            val stem = entry.diskPath.removeSuffix(".qcow2").removeSuffix(".img")
+            File(stem + ".state").delete()
+            File(stem + ".qmp").delete()
             true
         } catch (e: Throwable) {
             false

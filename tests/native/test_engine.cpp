@@ -106,6 +106,23 @@ static void testVmConfig() {
     CHECK_EQ(cfg.emulatorName(), std::string("qemu-system-aarch64"));
     CHECK_EQ(cfg.effectiveBackend(), std::string("tcg")); // no KVM claimed
 
+    // New schema fields: explicit engine binary path + virtual disk size.
+    CHECK(cfg.emulatorPath.empty());
+    CHECK_EQ(cfg.diskBytes, 0L); // absent => engine falls back to 64 GiB
+    {
+        auto engCfg = VmConfig::fromJson(R"({
+            "vm_id":"vm-e","architecture":"arm64","cpu_cores":2,"ram_mb":1024,
+            "disk_path":"/d.img","disk_bytes":10737418240,
+            "firmware_path":"/QEMU_EFI.fd","qmp_socket_path":"/e.qmp",
+            "emulator_path":"/data/u/files/engine/components/qemu-system-aarch64"
+        })");
+        CHECK_EQ(engCfg.emulatorPath,
+                 std::string("/data/u/files/engine/components/qemu-system-aarch64"));
+        CHECK_EQ(engCfg.diskBytes, 10737418240L);
+        // argv[0] stays the plain emulator name even with emulator_path set.
+        CHECK_EQ(engCfg.buildArgs()[0], std::string("qemu-system-aarch64"));
+    }
+
     auto args = cfg.buildArgs();
     auto has = [&](const std::string& needle) {
         for (const auto& a : args) if (a.find(needle) != std::string::npos) return true;
@@ -114,7 +131,7 @@ static void testVmConfig() {
     CHECK(has("virt,gic-version=3"));
     CHECK(has("tcg,thread=multi"));
     CHECK(has("unix:/data/vms/vm-1.qmp,server=on,wait=off"));
-    CHECK(has("file=/data/vms/vm-1.qcow2,format=qcow2,if=none,id=disk0"));
+    CHECK(has("file=/data/vms/vm-1.qcow2,format=raw,if=none,id=disk0"));
     CHECK(has("QEMU_EFI.fd"));
     CHECK(has("/data/iso/win11arm.iso"));   // -cdrom install media
     CHECK(has("virtio-gpu-pci"));

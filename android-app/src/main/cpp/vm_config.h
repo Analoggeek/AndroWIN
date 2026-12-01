@@ -17,7 +17,9 @@ struct VmConfig {
     GuestArch arch = GuestArch::ARM64;
     int cpuCores = 2;
     long ramMB = 2048;
-    std::string diskPath;      // qcow2 image
+    std::string diskPath;      // virtual disk image (raw, sparse)
+    long diskBytes = 0;        // virtual disk size (0 => 64 GiB default)
+    std::string emulatorPath;  // full path to the qemu-system-* binary (engine package)
     std::string isoPath;       // optional install media
     std::string firmwarePath;  // QEMU_EFI.fd / OVMF.fd
     std::string qmpSocketPath; // per-VM QMP unix socket (app-private)

@@ -97,6 +97,11 @@ class DownloadManager {
         } else {
             // Verified — install guest firmware where the VM configs expect it.
             archive.delete()
+            // Belt and braces: engine binaries must be executable even if the
+            // archive carried no usable mode bits.
+            File(targetDir, "components").listFiles()?.forEach {
+                if (it.isFile) it.setExecutable(true, false)
+            }
             val fwSource = File(targetDir, "firmware")
             firmwareDir.mkdirs()
             fwSource.listFiles()?.forEach { fw ->
@@ -152,6 +157,14 @@ class DownloadManager {
                                 remaining -= n
                             }
                         }
+                        // Honour the tar mode field so engine binaries keep
+                        // their executable bit (default umask perms are 0600).
+                        val mode = header.stringField(100, 8).trim().toLongOrNull(8)
+                        out.setReadable(true, true)
+                        out.setWritable(true, true)
+                        val executable =
+                            mode?.let { (it and 0o111L) != 0L } ?: safe.startsWith("components/")
+                        if (executable) out.setExecutable(true, false)
                         // The entry data was consumed above — skip only the
                         // padding to the next 512-byte boundary (skipping the
                         // full data blocks again would desync the stream).

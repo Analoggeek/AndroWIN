@@ -4,6 +4,30 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.5] — 2026-12-01 (Fix: VM start path end-to-end)
+
+- **Fixed: engine binaries were not executable** — the tar extractor produced
+  0600 files, so `execvp` failed with EACCES at spawn. The extractor now
+  honours the tar mode field (with a `components/` fallback + belt-and-braces
+  chmod after verification).
+- **Fixed: the emulator path was never resolved** — spawn only searched
+  `$PATH` (or the unused `ANDROWIN_QEMU_DIR` env). VM configs now carry
+  `emulator_path` pointing straight at the verified engine package.
+- **Fixed: the virtual disk was never created** — configs referenced a disk
+  image nothing ever created and QEMU exited instantly. The wizard now creates
+  a raw sparse image up-front; start recreates it if missing and fails with an
+  actionable `-5` error instead of hanging.
+- **Fixed: Start/Stop ran on the UI thread** — the multi-second QMP
+  negotiation blocked input dispatch until the system killed the app
+  ("crash on start"). Start/Stop now run on a background thread.
+- **Fixed: the desktop viewer never connected** — `displayConnect` was never
+  called. The viewer now connects to the VM's loopback RFB endpoint
+  (127.0.0.1:5900) and reports honestly when the VM display is unreachable.
+- **Fixed: QEMU got no VNC endpoint** — `vnc_display` was never written into
+  configs (native default disables RFB). Configs now set it to 0.
+- Virtual disks are raw sparse images (`format=raw`, thin-provisioned — no
+  qemu-img dependency on-device); UI wording updated to match.
+
 ## [0.3.4] — 2026-11-30 (Fix: engine package extraction)
 
 - **Fixed: engine package extraction** — the in-app `extractTarGz` reader skipped

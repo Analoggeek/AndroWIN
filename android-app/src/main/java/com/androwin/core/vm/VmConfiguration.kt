@@ -26,9 +26,12 @@ data class VmConfiguration(
     val cpuCores: Int,
     val ramBytes: Long,
     val diskPath: String,
+    val diskBytes: Long = 0L,        // virtual disk size (raw sparse image)
     val isoPath: String?,
     val firmwarePath: String,
     val qmpSocketPath: String,
+    val emulatorPath: String = "",   // full path to the engine's qemu-system-*
+    val vncDisplay: Int = 0,         // loopback RFB on 127.0.0.1:(5900+N)
     val profile: PerformanceProfile,
     val requestedBackend: ExecutionBackend?, // null = auto-select best available
     val smbSharePath: String = "",   // shared folder: guest sees \\10.0.2.4\qemu
@@ -48,9 +51,12 @@ data class VmConfiguration(
         put("cpu_cores", cpuCores)
         put("ram_bytes", ramBytes)
         put("disk_path", diskPath)
+        put("disk_bytes", diskBytes)
         put("iso_path", isoPath ?: JSONObject.NULL)
         put("firmware_path", firmwarePath)
         put("qmp_socket_path", qmpSocketPath)
+        put("emulator_path", emulatorPath)
+        put("vnc_display", vncDisplay)
         put("smb_share_path", smbSharePath)
         put("audio_backend", audioBackend)
         put("profile", profile.name.lowercase())
@@ -74,7 +80,7 @@ data class VmConfiguration(
         fun recommendedCores(totalCores: Int): Int =
             (totalCores / 2).coerceIn(2, 4)
 
-        /** Virtual disk presets (QCOW2 sparse — not immediately allocated). */
+        /** Virtual disk presets (raw sparse — thin-provisioned, not pre-allocated). */
         val DISK_PRESETS_GB = listOf(64, 128, 256, 512)
 
         private const val gb = 1024L * 1024 * 1024
