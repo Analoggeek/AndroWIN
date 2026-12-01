@@ -10,10 +10,10 @@ All notable changes to AndroWIN are documented here.
   the data blocks *twice* (once while copying the entry, once as "padding"),
   desynchronising the tar stream so only the first entry extracted. Every
   component then verified as `present: false` and the download was rejected.
-  The skip now covers only the 512-byte padding. The proven-good
-  `engine.tar.gz` + `engine-manifest.json` pair (qemu-10.2.0-androwin-1) is
-  re-attached to v0.3.4 so the pre-filled `releases/latest/download/…` URLs
-  keep working.
+  The skip now covers only the 512-byte padding. A freshly built,
+  self-consistent `engine.tar.gz` + `engine-manifest.json` pair
+  (qemu-10.2.0-androwin-1) is attached to v0.3.4 so the pre-filled
+  `releases/latest/download/…` URLs keep working.
 - Troubleshooting's `manifest.verify` check reads the same manifest path as
   Engine setup (`engine/manifest.json`); its warning appears only before the
   manifest has been downloaded.
