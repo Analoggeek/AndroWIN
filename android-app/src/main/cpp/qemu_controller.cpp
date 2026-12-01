@@ -19,8 +19,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 #include <stdexcept>
 
@@ -81,8 +83,19 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
 
     argv[0] = const_cast<char*>(emulator.c_str());
 
+    // exec-failure reporting: the write end carries FD_CLOEXEC, so a successful
+    // execvp closes it silently. A failure writes errno to the parent — this
+    // distinguishes "binary would not start" from "started but no QMP".
+    int execErr[2];
+    if (::pipe(execErr) != 0) return false;
+    ::fcntl(execErr[1], F_SETFD, FD_CLOEXEC);
+
     pid_t pid = ::fork();
-    if (pid < 0) return false;
+    if (pid < 0) {
+        ::close(execErr[0]);
+        ::close(execErr[1]);
+        return false;
+    }
     if (pid == 0) {
         // Child: detach from the app's stdio, exec QEMU.
         ::setsid();
@@ -93,8 +106,21 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
             ::dup2(devnull, STDERR_FILENO);
             ::close(devnull);
         }
+        ::close(execErr[0]);
         ::execvp(emulator.c_str(), argv.data());
+        int err = errno;
+        (void)!::write(execErr[1], &err, sizeof err);
         ::_exit(127); // exec failed
+    }
+
+    ::close(execErr[1]);
+    int execErrno = 0;
+    ssize_t n = ::read(execErr[0], &execErrno, sizeof execErrno);
+    ::close(execErr[0]);
+    if (n == static_cast<ssize_t>(sizeof execErrno)) {
+        LOGE("spawn: execvp(%s) failed: %s", emulator.c_str(), ::strerror(execErrno));
+        ::waitpid(pid, nullptr, 0);
+        return false;
     }
 
     pidOut = pid;

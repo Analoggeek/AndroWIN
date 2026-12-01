@@ -4,6 +4,23 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.7] — 2026-12-01 (Fix: VM actually starts — engine execution on Android)
+
+- **Fixed: Android refused to execute the engine** — since Android 10, apps
+  targeting API 29+ cannot `execve()` binaries from their data directory
+  (SELinux W^X). AndroWIN's engine is a *downloaded* QEMU binary, so the app
+  now targets **API 28** — the same deliberate choice Termux makes for exactly
+  this reason. `minSdk` follows to 28 ("Android 9+").
+- **Fixed: start errors were squashed to -1** — the controller now passes the
+  engine's real error codes through (-2 config, -3 spawn/exec, -4 QMP, -5
+  disk) so the UI's actionable messages actually appear.
+- **Fixed: exec failures are now detected precisely** — spawn reports the
+  child's exec errno over a CLOEXEC pipe, so "binary would not start" (-3)
+  is never mislabelled as "QMP channel failed" (-4).
+- **Old VMs migrate automatically** — configs written by earlier versions get
+  `emulator_path`, `vnc_display` and `disk_bytes` injected on start; no need
+  to recreate VMs.
+
 ## [0.3.6] — 2026-12-01 (Fix: engine diagnostics + versioned naming)
 
 - **Fixed: Troubleshooting's `manifest.verify` false failure** — the check
