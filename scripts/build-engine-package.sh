@@ -389,6 +389,18 @@ stage_and_package() {
     [ -f "${STAGE}/components/pc-bios/${req}" ] || { echo "missing ROM ${req}" >&2; exit 1; }
   done
 
+  # VNC keymaps — QEMU's -vnc option refuses to start without the keymap for
+  # its keyboard language ("could not find keymap file for language 'en-us'").
+  # Ship the full keymap set under the -L datadir (components/pc-bios/keymaps).
+  keymap_src=""
+  for cand in "${SRC}/qemu/pc-bios/keymaps" "${SRC}/qemu/build-android/pc-bios/keymaps"; do
+    if [ -d "${cand}" ] && [ -f "${cand}/en-us" ]; then keymap_src="${cand}"; break; fi
+  done
+  [ -n "${keymap_src}" ] || { echo "missing QEMU keymaps (en-us)" >&2; exit 1; }
+  mkdir -p "${STAGE}/components/pc-bios/keymaps"
+  cp -v "${keymap_src}"/* "${STAGE}/components/pc-bios/keymaps/"
+  [ -f "${STAGE}/components/pc-bios/keymaps/en-us" ] || { echo "missing keymap en-us" >&2; exit 1; }
+
   # ustar archive with clean short paths (matches manifest names exactly).
   tar --format=ustar -czf "${OUT}/engine.tar.gz" -C "${STAGE}" components firmware
 
@@ -402,10 +414,12 @@ names = [
     "firmware/QEMU_EFI.fd",
     "firmware/OVMF.fd",
 ]
-# QEMU option ROMs (components/pc-bios/*) — every shipped file is verified.
+# QEMU option ROMs + keymaps (components/pc-bios/**) — every shipped file is
+# verified; walk recursively so keymaps/* are covered too.
 bios_dir = os.path.join(stage, "components", "pc-bios")
-for fn in sorted(os.listdir(bios_dir)):
-    names.append("components/pc-bios/" + fn)
+for root, _dirs, files in os.walk(bios_dir):
+    for fn in sorted(files):
+        names.append(os.path.relpath(os.path.join(root, fn), stage))
 components = []
 for name in names:
     path = os.path.join(stage, name)

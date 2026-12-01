@@ -4,6 +4,13 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.10] — 2026-12-02 (Fix: engine missing VNC keymaps)
+
+- **Fixed: engine package now ships QEMU's VNC keymaps** (`components/pc-bios/keymaps/`,
+  full set incl. `en-us`). Without them `-vnc` refused to start ("could not find
+  keymap file for language 'en-us'") and the engine exited before its control
+  socket came up. Every keymap file is covered by the install manifest.
+
 ## [0.3.9] — 2026-12-01 (Fix: engine missing QEMU option ROMs)
 
 - **Fixed: engine package now ships QEMU's option ROMs** (`components/pc-bios`:
