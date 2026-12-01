@@ -38,10 +38,10 @@ set +u
 # shellcheck source=/dev/null
 source edksetup.sh
 build -a AARCH64 -t GCC5 -p ArmVirtPkg/ArmVirtQemu.dsc -b RELEASE
-cp Build/ArmVirtQemu/RELEASE_GCC5/FV/QEMU_EFI.fd "${OUT}/"
+cp -v Build/ArmVirtQemu*/RELEASE_GCC5/FV/QEMU_EFI.fd "${OUT}/"
 
 # x86_64 guest firmware (OVMF.fd)
 build -a X64 -t GCC5 -p OvmfPkg/OvmfPkgX64.dsc -b RELEASE
-cp Build/OvmfX64/RELEASE_GCC5/FV/OVMF.fd "${OUT}/"
+cp -v Build/OvmfX64*/RELEASE_GCC5/FV/OVMF.fd "${OUT}/"
 
 echo "==> Firmware staged in ${OUT}"
