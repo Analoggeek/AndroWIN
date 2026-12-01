@@ -19,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +29,9 @@ import com.androwin.core.storage.StorageManager
 import com.androwin.core.vm.VmController
 import com.androwin.core.vm.VmEntry
 import com.androwin.core.vm.VmRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
@@ -48,6 +52,8 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
     var snapshotTag by remember { mutableStateOf("checkpoint-1") }
     // config path -> engine VM id (>= 0 while running in this session)
     val running = remember { mutableStateMapOf<String, Int>() }
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
 
     fun refresh() { entries = registry.list() }
 
@@ -100,31 +106,63 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                             if (missing.isNotEmpty()) {
                                 lastResult = "Cannot start '${vm.name}' yet — missing components:\n" +
                                     missing.joinToString("\n") { "• $it" }
-                            } else {
-                                val vmId = vmController.start(vm.configPath)
-                                if (vmId >= 0) {
-                                    running[vm.configPath] = vmId
-                                    lastResult = "'${vm.name}' started (VM #$vmId)."
-                                } else when (vmId) {
-                                    -2 -> lastResult = "Config invalid — ${vm.configPath} is missing " +
-                                        "required fields (vm_id, qmp_socket_path, firmware_path, " +
-                                        "disk_path). Recreate the VM in the wizard."
-                                    -3 -> lastResult = "Engine failed to launch ($qemuName) — the " +
-                                        "binary exists but would not start. Reinstall the engine " +
-                                        "package for this device."
-                                    -4 -> lastResult = "QMP channel failed — the engine started but " +
-                                        "its control socket did not respond. Press Stop, then Start again."
-                                    else -> lastResult = "Start of '${vm.name}' failed (code $vmId)."
+                            } else if (!busy) {
+                                // Engine start can take seconds (spawn + QMP
+                                // negotiation) — never run it on the UI thread.
+                                busy = true
+                                lastResult = "Starting '${vm.name}'…"
+                                scope.launch(Dispatchers.IO) {
+                                    val result = try {
+                                        val vmId = vmController.start(vm.configPath)
+                                        if (vmId >= 0) {
+                                            running[vm.configPath] = vmId
+                                            "'${vm.name}' started (VM #$vmId)."
+                                        } else when (vmId) {
+                                            -2 -> "Config invalid — ${vm.configPath} is missing " +
+                                                "required fields (vm_id, qmp_socket_path, firmware_path, " +
+                                                "disk_path). Recreate the VM in the wizard."
+                                            -3 -> "Engine failed to launch ($qemuName) — the " +
+                                                "binary exists but would not start. Reinstall the " +
+                                                "engine package for this device."
+                                            -4 -> "QMP channel failed — the engine started but " +
+                                                "its control socket did not respond. Press Stop, then Start again."
+                                            -5 -> "Could not create the virtual disk — the device " +
+                                                "may be out of storage. Free some space and retry."
+                                            else -> "Start of '${vm.name}' failed (code $vmId)."
+                                        }
+                                    } catch (t: Throwable) {
+                                        "Start of '${vm.name}' failed: ${t.message}"
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        lastResult = result
+                                        busy = false
+                                    }
                                 }
                             }
                         },
                         onStop = {
                             val vmId = running[vm.configPath]
-                            if (vmId != null && vmController.shutdown(vmId)) {
-                                running.remove(vm.configPath)
-                                lastResult = "'${vm.name}' shut down."
-                            } else {
+                            if (vmId == null) {
                                 lastResult = "'${vm.name}' is not running."
+                            } else if (!busy) {
+                                // Shutdown waits for ACPI powerdown — background thread.
+                                busy = true
+                                scope.launch(Dispatchers.IO) {
+                                    val result = try {
+                                        if (vmController.shutdown(vmId)) {
+                                            running.remove(vm.configPath)
+                                            "'${vm.name}' shut down."
+                                        } else {
+                                            "'${vm.name}' did not shut down cleanly."
+                                        }
+                                    } catch (t: Throwable) {
+                                        "Shutdown of '${vm.name}' failed: ${t.message}"
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        lastResult = result
+                                        busy = false
+                                    }
+                                }
                             }
                         },
                         onDelete = {

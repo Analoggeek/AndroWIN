@@ -19,7 +19,7 @@ class StorageManager(private val context: Context) {
     val firmwareRoot: File get() = File(context.filesDir, "firmware").also { it.mkdirs() }
     val engineRoot: File get() = File(context.filesDir, "engine").also { it.mkdirs() }
 
-    fun diskFile(vmId: String): File = File(vmRoot, "$vmId.qcow2")
+    fun diskFile(vmId: String): File = File(vmRoot, "$vmId.img")
 
     fun freeBytes(): Long = StatFs(context.filesDir.absolutePath).availableBytes
 

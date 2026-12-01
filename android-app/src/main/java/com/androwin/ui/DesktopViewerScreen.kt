@@ -34,8 +34,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 
 // X11 keysyms (the RFB wire format).
 private const val KEY_ESC = 0xFF1B
@@ -77,6 +79,17 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
             as android.content.ClipboardManager
         var incremental = false
         var lastSynced = ""
+
+        // Connect the RFB bridge to the VM's loopback VNC endpoint. The native
+        // client does a blocking TCP + handshake — keep it off the UI thread.
+        status = "Connecting to VM display…"
+        val connected = withContext(Dispatchers.IO) {
+            session.connect(host = "127.0.0.1", port = 5900)
+        }
+        if (!connected) {
+            status = "Could not reach the VM display on 127.0.0.1:5900 — start the VM first."
+        }
+
         while (isActive) {
             session.requestUpdate(incremental)
             val bmp = session.frame()

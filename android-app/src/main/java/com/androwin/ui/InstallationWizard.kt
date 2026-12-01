@@ -70,6 +70,7 @@ fun InstallationWizard(
     var diskGb by remember { mutableStateOf(64) }
     var profile by remember { mutableStateOf(PerformanceProfile.BALANCED) }
     var sharePath by remember { mutableStateOf("") }
+    var createError by remember { mutableStateOf<String?>(null) }
 
     val isoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -169,7 +170,7 @@ fun InstallationWizard(
                     valueRange = (512L * 1024 * 1024).toFloat()..(maxRam / 2).toFloat()
                 )
 
-                Text("Virtual disk (QCOW2 sparse): $diskGb GB")
+                Text("Virtual disk (raw sparse — thin-provisioned): $diskGb GB")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VmConfiguration.DISK_PRESETS_GB.forEach { preset ->
                         OutlinedButton(onClick = { diskGb = preset }) { Text("$preset GB") }
@@ -220,26 +221,49 @@ fun InstallationWizard(
                     )
                 }
 
+                createError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error)
+                }
+
                 Button(
                     enabled = ready,
                     onClick = {
                         val vmId = "vm-" + System.currentTimeMillis()
-                        val config = VmConfiguration(
-                            vmId = vmId,
-                            name = vmName,
-                            architecture = selectedArch,
-                            cpuCores = cpuCores,
-                            ramBytes = ramBytes,
-                            diskPath = storage.diskFile(vmId).absolutePath,
-                            isoPath = isoInfo?.privateCopy?.absolutePath,
-                            firmwarePath = File(storage.firmwareRoot, firmwareName).absolutePath,
-                            qmpSocketPath = File(storage.vmRoot, "$vmId.qmp").absolutePath,
-                            profile = profile,
-                            requestedBackend = null, // auto: KVM when genuinely available
-                            smbSharePath = sharePath.trim()
-                        )
-                        val configFile = VmConfigStore.write(config, File(storage.vmRoot, "configs"))
-                        onFinished(configFile.absolutePath)
+                        val diskBytes = diskGb * 1024L * 1024L * 1024L
+                        val qemuName = when (selectedArch) {
+                            GuestArchitecture.ARM64 -> "qemu-system-aarch64"
+                            GuestArchitecture.X64 -> "qemu-system-x86_64"
+                            GuestArchitecture.X86 -> "qemu-system-i386"
+                        }
+                        val emulatorFile = File(storage.engineRoot, "components/$qemuName")
+                        createError = try {
+                            // Materialise the sparse virtual disk up front so
+                            // "Create" really creates everything the VM needs.
+                            java.io.RandomAccessFile(storage.diskFile(vmId), "rw").use {
+                                it.setLength(diskBytes)
+                            }
+                            val config = VmConfiguration(
+                                vmId = vmId,
+                                name = vmName,
+                                architecture = selectedArch,
+                                cpuCores = cpuCores,
+                                ramBytes = ramBytes,
+                                diskPath = storage.diskFile(vmId).absolutePath,
+                                diskBytes = diskBytes,
+                                isoPath = isoInfo?.privateCopy?.absolutePath,
+                                firmwarePath = File(storage.firmwareRoot, firmwareName).absolutePath,
+                                qmpSocketPath = File(storage.vmRoot, "$vmId.qmp").absolutePath,
+                                emulatorPath = emulatorFile.absolutePath,
+                                profile = profile,
+                                requestedBackend = null, // auto: KVM when genuinely available
+                                smbSharePath = sharePath.trim()
+                            )
+                            val configFile = VmConfigStore.write(config, File(storage.vmRoot, "configs"))
+                            onFinished(configFile.absolutePath)
+                            null
+                        } catch (t: Throwable) {
+                            "Could not create the VM: ${t.message}"
+                        }
                     }
                 ) {
                     Text("Create VM & continue")

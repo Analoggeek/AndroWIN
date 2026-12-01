@@ -29,6 +29,8 @@ VmConfig VmConfig::fromJson(const std::string& jsonText) {
     cfg.ramMB = root["ram_bytes"].asLong(0) / (1024 * 1024);
     if (root["ram_mb"].isNumber()) cfg.ramMB = root["ram_mb"].asLong();
     cfg.diskPath = root["disk_path"].asString();
+    if (root["disk_bytes"].isNumber()) cfg.diskBytes = root["disk_bytes"].asLong();
+    cfg.emulatorPath = root["emulator_path"].asString();
     cfg.isoPath = root["iso_path"].isNull() ? "" : root["iso_path"].asString();
     cfg.firmwarePath = root["firmware_path"].asString();
     cfg.qmpSocketPath = root["qmp_socket_path"].asString();
@@ -109,8 +111,10 @@ std::vector<std::string> VmConfig::buildArgs() const {
     args.push_back("-bios"); args.push_back(firmwarePath);
 
     // --- Storage: virtio disk + optional install media -----------------
+    // Raw sparse image (thin-provisioned on any modern filesystem) — created
+    // by the app before boot, so no qemu-img dependency on-device.
     args.push_back("-drive");
-    args.push_back("file=" + diskPath + ",format=qcow2,if=none,id=disk0");
+    args.push_back("file=" + diskPath + ",format=raw,if=none,id=disk0");
     args.push_back("-device");
     args.push_back("virtio-blk-pci,drive=disk0,id=virtiodisk0");
     if (!isoPath.empty()) {
