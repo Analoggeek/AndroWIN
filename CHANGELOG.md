@@ -4,6 +4,21 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.8] — 2026-12-01 (Fix: QMP channel + diagnosable engine startup)
+
+- **Fixed: stale QMP socket poisoned every retry** — after an unclean stop the
+  socket file stayed behind, QEMU's next bind failed and new connects got
+  ECONNREFUSED forever. The socket is now removed before every spawn.
+- **Fixed: QMP connect retries reused one socket fd** — after a failed
+  connect(2) a socket can stay in an error state and refuse further connects.
+  Each retry now opens a fresh socket.
+- **Fixed: engine deaths were invisible** — start now watches the engine
+  process while waiting for QMP and reports `-6` ("engine exited before its
+  control socket came up") instead of a misleading QMP timeout.
+- **Engine stderr is captured** to a per-VM log file, and start failures
+  (-3/-4/-6) now show the **engine log tail** in the app — the exact QEMU
+  error is visible without adb.
+
 ## [0.3.7] — 2026-12-01 (Fix: VM actually starts — engine execution on Android)
 
 - **Fixed: Android refused to execute the engine** — since Android 10, apps

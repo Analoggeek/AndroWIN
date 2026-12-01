@@ -130,12 +130,14 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                                 "required fields (vm_id, qmp_socket_path, firmware_path, " +
                                                 "disk_path). Recreate the VM in the wizard."
                                             vmId == -3 -> "Engine failed to launch ($qemuName) — the " +
-                                                "binary exists but would not start. Reinstall the " +
-                                                "engine package for this device."
+                                                "binary exists but would not start." + engineLogTail()
                                             vmId == -4 -> "QMP channel failed — the engine started but " +
-                                                "its control socket did not respond. Press Stop, then Start again."
+                                                "its control socket did not respond. Press Stop, then Start again." +
+                                                engineLogTail()
                                             vmId == -5 -> "Could not create the virtual disk — the device " +
                                                 "may be out of storage. Free some space and retry."
+                                            vmId == -6 -> "The engine exited before its control socket " +
+                                                "came up." + engineLogTail()
                                             else -> "Start of '${vm.name}' failed (code $vmId)."
                                         }
                                     } catch (t: Throwable) {
@@ -253,6 +255,14 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
 }
 
 @Composable
+/** Tail of the engine log, formatted for error messages ("" when empty). */
+private fun engineLogTail(): String = try {
+    val tail = NativeEngine.engineLogTail().trim()
+    if (tail.isEmpty()) "" else "\n\nEngine log:\n$tail"
+} catch (t: Throwable) {
+    ""
+}
+
 private fun VmRow(
     vm: VmEntry,
     engineVmId: Int?,

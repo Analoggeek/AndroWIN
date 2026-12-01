@@ -62,6 +62,11 @@ Java_com_androwin_core_engine_NativeEngine_getVmStatus(JNIEnv* env, jobject, jin
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_androwin_core_engine_NativeEngine_engineLogTail(JNIEnv* env, jobject) {
+    return env->NewStringUTF(androwin::QemuController::instance().engineLogTail().c_str());
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_androwin_core_engine_NativeEngine_getPerformanceData(JNIEnv* env, jobject, jint vmId) {
     return env->NewStringUTF(androwin::QemuController::instance().performanceJson(vmId).c_str());
 }

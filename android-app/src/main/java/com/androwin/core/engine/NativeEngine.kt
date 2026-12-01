@@ -47,6 +47,9 @@ object NativeEngine {
     /** JSON: state (off/booting/running/paused/saved/crashed), uptime, backend (kvm/tcg). */
     external fun getVmStatus(vmId: Int): String
 
+    /** Tail of the most recent engine (QEMU) log — for actionable start errors. */
+    external fun engineLogTail(): String
+
     /** JSON: vCPU %, RAM, disk I/O, network, FPS, guest uptime. */
     external fun getPerformanceData(vmId: Int): String
 
