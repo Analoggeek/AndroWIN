@@ -1,6 +1,8 @@
 package com.androwin
 
 import android.content.Intent
+import androidx.compose.ui.platform.LocalContext
+import com.androwin.ui.appVersion
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -144,7 +146,9 @@ fun AndroWinApp(scanner: HardwareScanner, lastCrash: String? = null) {
         Column(Modifier.padding(padding).fillMaxSize()) {
 
             AppHeader(
-                title = if (screen == Screen.DASHBOARD) "AndroWIN" else screen.title,
+                title = if (screen == Screen.DASHBOARD) {
+                    "AndroWIN v${appVersion(LocalContext.current)}"
+                } else screen.title,
                 showBack = screen != Screen.DASHBOARD,
                 onBack = { screen = Screen.DASHBOARD }
             )
@@ -265,7 +269,7 @@ private fun AppHeader(title: String, showBack: Boolean, onBack: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "local Windows virtualization · engineering preview",
+                    "v${appVersion(LocalContext.current)} · local Windows virtualization · engineering preview",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -32,6 +32,14 @@ import kotlinx.coroutines.isActive
 import org.json.JSONObject
 import java.io.File
 
+/** Version name of the installed APK — always in sync with the release. */
+internal fun appVersion(context: android.content.Context): String = try {
+    @Suppress("DEPRECATION")
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
+} catch (t: Throwable) {
+    "?"
+}
+
 // ---------------------------------------------------------------------------
 // Performance dashboard — live host/VM telemetry, honest backend labels.
 // ---------------------------------------------------------------------------
@@ -152,7 +160,7 @@ fun SettingsScreen() {
         Card {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("About", style = MaterialTheme.typography.titleMedium)
-                Text("AndroWIN 0.1.0 — local Windows virtualization for Android.")
+                Text("AndroWIN v${appVersion(context)} — local Windows virtualization for Android.")
                 Text(
                     "QEMU is GPL-2.0: corresponding source is published with releases. " +
                         "Windows ISOs are never bundled — you supply your own licensed media.",
@@ -191,7 +199,9 @@ fun TroubleshootingScreen() {
     fun runChecks() {
         reportJson = try {
             NativeEngine.runDiagnostics(
-                File(storage.engineRoot, "components").absolutePath,
+                // Package root — the manifest's component names (components/…,
+                // firmware/…) resolve relative to this directory.
+                storage.engineRoot.absolutePath,
                 storage.firmwareRoot.absolutePath,
                 context.filesDir.absolutePath,
                 File(storage.engineRoot, "manifest.json").absolutePath

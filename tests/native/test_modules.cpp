@@ -411,6 +411,30 @@ static void testDiagnostics(const std::string& workdir) {
     auto* tamperedCheck = findCheck(tampered, "manifest.verify");
     CHECK(tamperedCheck && tamperedCheck->status == "fail");
 
+    // --- real package layout: components/ + firmware/ with prefixed names ---
+    // (matches scripts/build-engine-package.sh's manifest: names resolve
+    // relative to the package root, exactly like the on-device engine tree)
+    std::string pkgRoot = workdir + "/diag-pkg";
+    mkdir(pkgRoot.c_str(), 0755);
+    mkdir((pkgRoot + "/components").c_str(), 0755);
+    mkdir((pkgRoot + "/firmware").c_str(), 0755);
+    writeFile(pkgRoot + "/components/qemu-system-aarch64", "fake engine pkg");
+    writeFile(pkgRoot + "/firmware/QEMU_EFI.fd", "fake uefi");
+    writeFile(pkgRoot + "/firmware/OVMF.fd", "fake ovmf");
+    std::string manifestJson = std::string("{\"engine_version\":\"test-1\",\"components\":[") +
+        "{\"name\":\"components/qemu-system-aarch64\",\"sha256\":\"" +
+            Sha256::hexOfFile(pkgRoot + "/components/qemu-system-aarch64") + "\",\"required\":true}," +
+        "{\"name\":\"firmware/QEMU_EFI.fd\",\"sha256\":\"" +
+            Sha256::hexOfFile(pkgRoot + "/firmware/QEMU_EFI.fd") + "\",\"required\":true}," +
+        "{\"name\":\"firmware/OVMF.fd\",\"sha256\":\"" +
+            Sha256::hexOfFile(pkgRoot + "/firmware/OVMF.fd") + "\",\"required\":true}]}";
+    writeFile(workdir + "/diag-pkg-manifest.json", manifestJson);
+    auto pkgChecks = Diagnostics::run(pkgRoot, fwDir, workdir, workdir + "/diag-pkg-manifest.json");
+    auto* pkgEngine = findCheck(pkgChecks, "engine.qemu");
+    CHECK(pkgEngine && pkgEngine->status == "ok");
+    auto* pkgManifest = findCheck(pkgChecks, "manifest.verify");
+    CHECK(pkgManifest && pkgManifest->status == "ok");
+
     // --- JSON schema ---------------------------------------------------
     auto parsed = json::Value::parse(
         Diagnostics::runToJson(engineDir, fwDir, workdir, ""));
