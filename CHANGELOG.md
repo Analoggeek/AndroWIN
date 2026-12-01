@@ -4,6 +4,15 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.11] — 2026-12-02 (Fix: desktop viewer connects to the live VM display)
+
+- **Fixed: the desktop viewer kept a stale "could not reach the VM display"
+  error.** It tried the VNC endpoint exactly once, the moment the screen
+  opened — if the VM was still starting (or started afterwards) the error
+  latched forever. The viewer now retries every 1.5 s until the display
+  answers, then renders live frames. With the engine running, the guest
+  screen (UEFI / Windows setup) appears on the phone.
+
 ## [0.3.10] — 2026-12-02 (Fix: engine missing VNC keymaps)
 
 - **Fixed: engine package now ships QEMU's VNC keymaps** (`components/pc-bios/keymaps/`,
