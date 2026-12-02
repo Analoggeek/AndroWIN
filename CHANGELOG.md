@@ -2,6 +2,18 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.21] - 2026-11-30
+### Fixed
+- The viewer now reads the **persisted per-VM engine logs** (`<qmp>.log`
+  files that survive app restarts and carry QEMU's own startup errors) —
+  the previous in-process tail went empty whenever the engine had been
+  started in an earlier session, hiding the real reason.
+### Added
+- The waiting screen now shows the complete picture: engine installed
+  yes/no, UEFI firmware present yes/no, whether anything is LISTENING on
+  port 5900 (VM running vs not), the sticky Start result, and the real
+  engine log — a screenshot of the viewer now diagnoses everything.
+
 ## [0.3.20] - 2026-11-30
 ### Fixed
 - The desktop viewer no longer clobbers the VM start result: the exact
