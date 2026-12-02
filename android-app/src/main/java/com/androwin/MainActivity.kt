@@ -2,6 +2,10 @@ package com.androwin
 
 import android.content.Intent
 import androidx.compose.ui.platform.LocalContext
+import com.androwin.core.storage.StorageManager
+import com.androwin.core.vm.VmRegistry
+import com.androwin.core.vm.startVmFlow
+import com.androwin.service.VmForegroundService
 import com.androwin.ui.appVersion
 import android.os.Bundle
 import android.os.Handler
@@ -141,6 +145,9 @@ fun AndroWinApp(scanner: HardwareScanner, lastCrash: String? = null) {
     val scope = rememberCoroutineScope()
     val vmController = remember { VmController() }
     val displaySession = remember { DisplaySession() }
+    val appContext = LocalContext.current
+    val storage = remember { StorageManager(appContext) }
+    val vmRegistry = remember { com.androwin.core.vm.VmRegistry(java.io.File(storage.vmRoot, "configs")) }
 
     Scaffold { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
@@ -158,7 +165,16 @@ fun AndroWinApp(scanner: HardwareScanner, lastCrash: String? = null) {
             if (screen == Screen.DESKTOP) {
                 DesktopViewerScreen(
                     session = displaySession,
-                    onExit = { screen = Screen.VMS }
+                    onExit = { screen = Screen.VMS },
+                    vms = remember(vmRegistry) { vmRegistry.list() },
+                    onStartVm = { vm ->
+                        startVmFlow(appContext, vmController, storage, vm) { vmId ->
+                            appContext.startForegroundService(
+                                Intent(appContext, VmForegroundService::class.java)
+                                    .putExtra(VmForegroundService.EXTRA_VM_ID, vmId)
+                            )
+                        }
+                    }
                 )
             } else {
                 Column(

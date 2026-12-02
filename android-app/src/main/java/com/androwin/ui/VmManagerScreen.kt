@@ -29,12 +29,13 @@ import androidx.compose.ui.unit.dp
 import android.content.Intent
 import com.androwin.core.engine.NativeEngine
 import com.androwin.core.installer.IsoDetector
-import com.androwin.core.installer.classifyBootMode
 import com.androwin.core.storage.StorageManager
 import com.androwin.core.vm.VmConfigStore
 import com.androwin.core.vm.VmController
 import com.androwin.core.vm.VmEntry
 import com.androwin.core.vm.VmRegistry
+import com.androwin.core.vm.bootModeLabel
+import com.androwin.core.vm.startVmFlow
 import com.androwin.service.VmForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -48,12 +49,6 @@ import java.io.File
  * viewer entry. Every button acts on real state — no placeholder rows.
  */
 /** Tail of the engine log, formatted for error messages ("" when empty). */
-private fun engineLogTail(): String = try {
-    val tail = NativeEngine.engineLogTail().trim()
-    if (tail.isEmpty()) "" else "\n\nEngine log:\n$tail"
-} catch (t: Throwable) {
-    ""
-}
 
 @Composable
 fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) {
@@ -176,125 +171,24 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                             isoPicker.launch(arrayOf("*/*"))
                         },
                         onStart = {
-                            // Bring older configs up to the current schema
-                            // (emulator_path / vnc_display / disk_bytes).
-                            VmConfigStore.migrate(
-                                File(vm.configPath),
-                                File(storage.engineRoot, "components")
-                            )
-                            // Older configs carry media but no boot-mode hint:
-                            // inspect once and stamp it so the right firmware
-                            // (SeaBIOS / OVMF32 / OVMF) is chosen at spawn.
-                            // Media that can never boot this VM is refused
-                            // LOUDLY here instead of "No bootable device".
-                            val cfgFile = File(vm.configPath)
-                            val isoNow = VmConfigStore.isoPath(cfgFile)
-                            var mediaError: String? = null
-                            // Manual boot-mode pins are never auto-restamped.
-                            if (isoNow.isNotEmpty() && !VmConfigStore.isoBootManual(cfgFile)) {
-                                try {
-                                    val j = org.json.JSONObject(NativeEngine.inspectIso(isoNow))
-                                    val vmArch2 = when {
-                                        vm.architecture.contains("arm", true) -> "ARM64"
-                                        vm.architecture.equals("x86", true) -> "X86"
-                                        else -> "X64"
-                                    }
-                                    val mode = classifyBootMode(
-                                        vmArch2,
-                                        j.optBoolean("bios_bootable", false),
-                                        j.optBoolean("efi_bootable", false),
-                                        j.optString("boot_loader", "")
-                                    )
-                                    if (mode == "unsupported") {
-                                        val isoArch = j.optString("architecture", "unknown").uppercase()
-                                        mediaError = "This ISO ($isoArch media) cannot boot on the " +
-                                            "$vmArch2 VM '${vm.name}'. Delete this VM, then create a " +
-                                            "${isoArch} VM in the wizard with the same ISO."
-                                    } else if (VmConfigStore.isoBoot(cfgFile) != mode) {
-                                        VmConfigStore.stampIsoBoot(cfgFile, mode)
-                                    }
-                                } catch (t: Throwable) {
-                                }
-                            }
-                            // Pre-flight: tell the user exactly what is missing before spawning.
-                            val arch = vm.architecture.uppercase()
-                            val qemuName = when {
-                                arch.contains("ARM") -> "qemu-system-aarch64"
-                                arch == "X86" -> "qemu-system-i386"
-                                else -> "qemu-system-x86_64"
-                            }
-                            val firmwareName = if (arch.contains("ARM")) "QEMU_EFI.fd" else "OVMF.fd"
-                            val missing = mutableListOf<String>()
-                            val engineBin = File(storage.engineRoot, "components/$qemuName")
-                            if (!engineBin.exists()) {
-                                missing += "QEMU engine binary ($qemuName) — install the engine " +
-                                    "package via \"Engine setup\" (see docs/BUILD.md)"
-                            }
-                            val firmwareFile = File(storage.firmwareRoot, firmwareName)
-                            if (!firmwareFile.exists()) {
-                                missing += "UEFI firmware ($firmwareName) — install it via " +
-                                    "\"Engine setup\" (built by scripts/build-firmware.sh)"
-                            }
-                            if (!File(vm.configPath).exists()) {
-                                missing += "VM config (${vm.configPath}) — recreate the VM in the wizard"
-                            }
-                            if (mediaError != null) {
-                                lastResult = mediaError!!
-                            } else if (missing.isNotEmpty()) {
-                                lastResult = "Cannot start '${vm.name}' yet — missing components:\n" +
-                                    missing.joinToString("\n") { "• $it" }
-                            } else if (!busy) {
-                                // Engine start can take seconds (spawn + QMP
-                                // negotiation) — never run it on the UI thread.
+                            if (!busy) {
                                 busy = true
                                 lastResult = "Starting '${vm.name}'…"
-                                scope.launch(Dispatchers.IO) {
-                                    val result = try {
-                                        val vmId = vmController.start(vm.configPath)
-                                        when {
-                                            vmId >= 0 -> {
-                                                running[vm.configPath] = vmId
-                                                // Keep the engine alive under
-                                                // Android background-execution
-                                                // rules until the user stops it.
-                                                context.startForegroundService(
-                                                    Intent(context, VmForegroundService::class.java)
-                                                        .putExtra(VmForegroundService.EXTRA_VM_ID, vmId)
-                                                )
-                                                val media = VmConfigStore.isoPath(File(vm.configPath))
-                                                "'${vm.name}' started (VM #$vmId)." +
-                                                    if (media.isEmpty()) {
-                                                        " No install media attached — tap 'Attach ISO' to boot Windows setup."
-                                                    } else {
-                                                        val cfg = File(vm.configPath)
-                                                        val mode = VmConfigStore.isoBoot(cfg)
-                                                        val pinned = VmConfigStore.isoBootManual(cfg)
-                                                        " Booting '${media.substringAfterLast('/')}' with " +
-                                                            bootModeLabel(mode) +
-                                                            (if (pinned) " (pinned)" else " (auto)") + "."
-                                                    }
-                                            }
-                                            vmId == -2 -> "Config invalid — ${vm.configPath} is missing " +
-                                                "required fields (vm_id, qmp_socket_path, firmware_path, " +
-                                                "disk_path). Recreate the VM in the wizard."
-                                            vmId == -3 -> "Engine failed to launch ($qemuName) — the " +
-                                                "binary exists but would not start." + engineLogTail()
-                                            vmId == -4 -> "QMP channel failed — the engine started but " +
-                                                "its control socket did not respond. Press Stop, then Start again." +
-                                                engineLogTail()
-                                            vmId == -5 -> "Could not create the virtual disk — the device " +
-                                                "may be out of storage. Free some space and retry."
-                                            vmId == -6 -> "The engine exited before its control socket " +
-                                                "came up." + engineLogTail()
-                                            else -> "Start of '${vm.name}' failed (code $vmId)."
-                                        }
-                                    } catch (t: Throwable) {
-                                        "Start of '${vm.name}' failed: ${t.message}"
+                                scope.launch {
+                                    val result = startVmFlow(
+                                        context, vmController, storage, vm
+                                    ) { vmId ->
+                                        running[vm.configPath] = vmId
+                                        // Keep the engine alive under Android's
+                                        // background-execution rules until the
+                                        // user stops it.
+                                        context.startForegroundService(
+                                            Intent(context, VmForegroundService::class.java)
+                                                .putExtra(VmForegroundService.EXTRA_VM_ID, vmId)
+                                        )
                                     }
-                                    withContext(Dispatchers.Main) {
-                                        lastResult = result
-                                        busy = false
-                                    }
+                                    lastResult = result
+                                    busy = false
                                 }
                             }
                         },
@@ -411,14 +305,6 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
             Text(lastResult, style = MaterialTheme.typography.bodySmall)
         }
     }
-}
-
-/** Human label for a boot mode value ("bios"/"uefi64"/"uefi32"/other). */
-private fun bootModeLabel(mode: String): String = when (mode) {
-    "bios" -> "BIOS (SeaBIOS)"
-    "uefi32" -> "UEFI x86 (OVMF32)"
-    "uefi64" -> "UEFI x64 (OVMF)"
-    else -> "Auto"
 }
 
 @Composable

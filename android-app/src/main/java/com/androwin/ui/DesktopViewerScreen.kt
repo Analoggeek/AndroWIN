@@ -28,6 +28,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import android.view.KeyEvent as AndroidKeyEvent
+import com.androwin.core.engine.NativeEngine
+import com.androwin.core.vm.VmEntry
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -61,7 +63,12 @@ private const val KEY_ENTER = 0xFF0D
  * keyboard cannot send. Real render loop over the RFB display session.
  */
 @Composable
-fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
+fun DesktopViewerScreen(
+    session: DisplaySession,
+    onExit: () -> Unit,
+    vms: List<VmEntry> = emptyList(),
+    onStartVm: suspend (VmEntry) -> String = { "VM start unavailable — use the VM manager." }
+) {
     val context = LocalContext.current
     var frame by remember { mutableStateOf<ImageBitmap?>(null) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
@@ -111,15 +118,41 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
         // keep retrying until the display endpoint answers — a one-shot attempt
         // used to latch a stale "start the VM first" error forever.
         var connected = false
+        var autoStarted = false
         while (isActive && !connected) {
-            status = "Waiting for the VM display on 127.0.0.1:5900…"
-            connected = withContext(Dispatchers.IO) {
-                session.connect(host = "127.0.0.1", port = 5900)
+            // The RFB endpoint lives on 5900 + vnc_display — probe the small
+            // display-number range instead of assuming display 0 forever.
+            for (p in 5900..5903) {
+                if (!isActive) break
+                status = "Waiting for the VM display on 127.0.0.1:$p…"
+                connected = withContext(Dispatchers.IO) {
+                    session.connect(host = "127.0.0.1", port = p)
+                }
+                if (connected) break
             }
             if (!connected) {
-                status = "VM display not up yet (127.0.0.1:5900) — retrying… " +
-                    "Start the VM if it is not running."
-                delay(1500)
+                // One-tap recovery: with a single VM, just start it. The
+                // engine's RFB listener answers within a second of spawn, so
+                // the probe above picks it up on the next cycle.
+                if (vms.size == 1 && !autoStarted) {
+                    autoStarted = true
+                    status = "VM not running — starting '${vms[0].name}'…"
+                    status = onStartVm(vms[0])
+                    delay(1500)
+                    continue
+                }
+                // Surface the engine's own words (QEMU stderr) — without them
+                // a screenshot of this screen cannot diagnose a dead engine.
+                val log = try {
+                    NativeEngine.engineLogTail().trim()
+                } catch (t: Throwable) {
+                    "(engine log unavailable)"
+                }
+                status = "VM display not up yet (tried 127.0.0.1:5900-5903) — retrying…\n" +
+                    "The VM is not running or its engine exited. Tap Exit to open " +
+                    "the VM manager, press Start on the VM, then come back here.\n\n" +
+                    "Engine log:\n" + log.takeLast(700).ifEmpty { "(empty)" }
+                delay(2500)
             }
         }
         if (!connected) return@LaunchedEffect

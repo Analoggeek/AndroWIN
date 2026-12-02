@@ -2,6 +2,19 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.19] - 2026-11-30
+### Added
+- **Self-diagnosing desktop viewer**: when the display endpoint is down the
+  viewer shows the engine's own log (QEMU stderr) so a screenshot reveals
+  the exact reason, and probes the RFB display range (5900-5903) instead of
+  assuming display 0.
+- **One-tap recovery**: with a single VM the viewer starts it automatically
+  when the display is not up — open the viewer and the VM boots.
+### Changed
+- The VM start flow (migration, boot-mode stamp/refusal, pre-flight, engine
+  spawn, keep-alive service) is now one shared function used by both the VM
+  manager and the viewer.
+
 ## [0.3.18] - 2026-11-30
 ### Changed
 - **Boot chain rebuilt on the proven Android QEMU formula** (from a study of
