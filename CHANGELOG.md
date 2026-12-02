@@ -2,6 +2,19 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.22] - 2026-11-30
+### Fixed
+- **The RFB display endpoint is now ALWAYS served.** A config whose
+  vnc_display was missing or non-numeric used to make the engine skip
+  -vnc entirely: the VM ran (QMP answered, "started") while the viewer
+  saw a permanently black "display not up" screen. vnc_display now
+  normalizes to display 0 everywhere (config migration, engine default,
+  argument builder).
+### Added
+- The viewer's diagnostics now include engine liveness via the QMP unix
+  socket ("ALIVE" = the engine runs but serves no display vs "DEAD" = it
+  exited after start), completing the one-screenshot diagnosis.
+
 ## [0.3.21] - 2026-11-30
 ### Fixed
 - The viewer now reads the **persisted per-VM engine logs** (`<qmp>.log`

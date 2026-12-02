@@ -244,10 +244,12 @@ std::vector<std::string> VmConfig::buildArgs() const {
 
     // --- RFB endpoint for the in-app display bridge -------------------
     // Loopback only: the Android app connects to its own QEMU on-device.
-    if (vncDisplay >= 0) {
-        args.push_back("-vnc");
-        args.push_back("127.0.0.1:" + std::to_string(vncDisplay));
-    }
+    // ALWAYS served — the app's only display path is this endpoint
+    // (-display none). A config without a usable vnc_display must still
+    // get one (display 0): a silently skipped -vnc means a black viewer
+    // while the VM actually runs.
+    args.push_back("-vnc");
+    args.push_back("127.0.0.1:" + std::to_string(vncDisplay < 0 ? 0 : vncDisplay));
 
     // --- Control: per-VM QMP socket in app-private storage ------------
     args.push_back("-qmp");

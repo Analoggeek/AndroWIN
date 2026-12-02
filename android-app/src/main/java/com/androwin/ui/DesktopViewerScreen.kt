@@ -162,6 +162,36 @@ fun DesktopViewerScreen(
                         "closed — QEMU is not serving a display (VM not running)"
                     }
                 }
+                // Engine liveness: a live QEMU always answers on its QMP unix
+                // socket. ALIVE + port closed = the engine runs WITHOUT -vnc;
+                // DEAD = it exited after start (see its log below).
+                val qmpState = withContext(Dispatchers.IO) {
+                    val qmp = vms.firstOrNull()?.let { vm ->
+                        try {
+                            org.json.JSONObject(java.io.File(vm.configPath).readText())
+                                .optString("qmp_socket_path", "")
+                        } catch (t: Throwable) {
+                            ""
+                        }
+                    }
+                    if (qmp.isNullOrEmpty()) {
+                        "(no VM config)"
+                    } else {
+                        try {
+                            android.net.LocalSocket().use { s ->
+                                s.connect(
+                                    android.net.LocalSocketAddress(
+                                        qmp,
+                                        android.net.LocalSocketAddress.Namespace.FILESYSTEM
+                                    )
+                                )
+                                "ALIVE — the engine process IS running"
+                            }
+                        } catch (e: Exception) {
+                            "DEAD — the engine exited after start (check the log below)"
+                        }
+                    }
+                }
                 val vmLogs = buildString {
                     vms.take(2).forEach { vm ->
                         try {
@@ -197,6 +227,7 @@ fun DesktopViewerScreen(
                     append("\nUEFI firmware: " +
                         if (fwOk) "yes" else "NO — re-run Install engine package")
                     append("\nPort 5900: $portState")
+                    append("\nEngine process (QMP): $qmpState")
                     append("\n\n" + (vmLogs.ifEmpty {
                         procTail.takeLast(700).ifEmpty { "(no engine log yet)" }
                     }))
