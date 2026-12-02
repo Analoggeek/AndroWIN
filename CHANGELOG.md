@@ -4,6 +4,18 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.14] — 2026-12-02 (Fix: ISO booting — install media attachable, CD boots first)
+
+- **Fixed: the install ISO now actually boots.** The CD drive is first in the
+  boot order (`-boot order=d`), so "Press any key to boot from CD" and the
+  Windows setup appear instead of "No bootable device".
+- **New: "Attach ISO"** — a VM without install media shows its state ("Install
+  media: none — VM has nothing to boot") and an Attach ISO button that
+  imports, inspects and attaches a Windows ISO without re-creating the VM.
+  ISOs whose architecture does not match the VM are refused with guidance
+  (e.g. x64 media needs an X64 VM).
+- Starting a VM without install media now says so in the result message.
+
 ## [0.3.13] — 2026-12-02 (Fix: VM stays running, display shows the guest, no startup errors)
 
 - **Fixed: VMs no longer "auto-stop" in the background.** The foreground

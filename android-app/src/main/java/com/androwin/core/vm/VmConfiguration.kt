@@ -127,4 +127,22 @@ object VmConfigStore {
     } catch (t: Throwable) {
         false
     }
+
+    /** Attach install media to an existing VM config (true on success). */
+    fun attachIso(configFile: File, isoPath: String): Boolean = try {
+        val json = org.json.JSONObject(configFile.readText())
+        json.put("iso_path", isoPath)
+        configFile.writeText(json.toString(2))
+        true
+    } catch (t: Throwable) {
+        false
+    }
+
+    /** Current install media path ("" when none is attached). */
+    fun isoPath(configFile: File): String = try {
+        val v = org.json.JSONObject(configFile.readText()).opt("iso_path")
+        if (v == null || v == org.json.JSONObject.NULL) "" else v.toString()
+    } catch (t: Throwable) {
+        ""
+    }
 }

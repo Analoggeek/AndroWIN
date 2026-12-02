@@ -144,6 +144,10 @@ std::vector<std::string> VmConfig::buildArgs() const {
     if (!isoPath.empty()) {
         args.push_back("-cdrom");
         args.push_back(isoPath);
+        // Boot install media first — a fresh disk has no loader, and the
+        // default order tries the hard disk before the CD.
+        args.push_back("-boot");
+        args.push_back("order=d");
     }
 
     // --- Graphics / input ---------------------------------------------
