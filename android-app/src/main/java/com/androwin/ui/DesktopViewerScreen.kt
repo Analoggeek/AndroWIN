@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 // X11 keysyms (the RFB wire format).
@@ -119,6 +120,7 @@ fun DesktopViewerScreen(
         // used to latch a stale "start the VM first" error forever.
         var connected = false
         var autoStarted = false
+        var startNote = "" // sticky: the last start-flow result, never clobbered
         while (isActive && !connected) {
             // The RFB endpoint lives on 5900 + vnc_display — probe the small
             // display-number range instead of assuming display 0 forever.
@@ -137,9 +139,7 @@ fun DesktopViewerScreen(
                 if (vms.size == 1 && !autoStarted) {
                     autoStarted = true
                     status = "VM not running — starting '${vms[0].name}'…"
-                    status = onStartVm(vms[0])
-                    delay(1500)
-                    continue
+                    startNote = onStartVm(vms[0])
                 }
                 // Surface the engine's own words (QEMU stderr) — without them
                 // a screenshot of this screen cannot diagnose a dead engine.
@@ -148,10 +148,20 @@ fun DesktopViewerScreen(
                 } catch (t: Throwable) {
                     "(engine log unavailable)"
                 }
-                status = "VM display not up yet (tried 127.0.0.1:5900-5903) — retrying…\n" +
-                    "The VM is not running or its engine exited. Tap Exit to open " +
-                    "the VM manager, press Start on the VM, then come back here.\n\n" +
-                    "Engine log:\n" + log.takeLast(700).ifEmpty { "(empty)" }
+                status = buildString {
+                    append("VM display not up yet (tried 127.0.0.1:5900-5903) — retrying…\n")
+                    if (startNote.isNotEmpty()) {
+                        append("Start result: $startNote\n")
+                    } else if (vms.isEmpty()) {
+                        append("No VMs found in the registry — tap Exit and create one in the wizard.\n")
+                    } else {
+                        append("Tap a Start button below (or Exit → VM manager → Start).\n")
+                    }
+                    append("\nVMs: " + (vms.joinToString(", ") { it.name }.ifEmpty { "(none)" }) + "\n")
+                    append("Engine log: " + log.takeLast(700).ifEmpty {
+                        "(empty — the engine was never launched this session)"
+                    })
+                }
                 delay(2500)
             }
         }
@@ -232,6 +242,24 @@ fun DesktopViewerScreen(
             Button(onClick = onExit) { Text("Exit") }
         }
         Text(status, style = MaterialTheme.typography.bodySmall)
+        // Recovery buttons: with the display down, start any VM directly
+        // from here — no screen-hopping needed.
+        if (frame == null && vms.isNotEmpty()) {
+            val scope = androidx.compose.runtime.rememberCoroutineScope()
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                vms.take(4).forEach { vm ->
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            status = "Starting '${vm.name}'…"
+                            status = onStartVm(vm)
+                        }
+                    }) { Text("Start ${vm.name}") }
+                }
+            }
+        }
 
         KeyboardToolbar(session)
 

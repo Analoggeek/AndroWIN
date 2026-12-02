@@ -2,6 +2,18 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.20] - 2026-11-30
+### Fixed
+- The desktop viewer no longer clobbers the VM start result: the exact
+  start message (missing engine/firmware, media refusal, spawn errors)
+  stays visible on every retry cycle instead of being overwritten after a
+  second.
+### Added
+- Start buttons for every VM right inside the viewer (works with multiple
+  VMs), plus explicit status for the no-VMs case ("create one in the
+  wizard") and a clear explanation when the engine log is empty (the
+  engine was never launched this session).
+
 ## [0.3.19] - 2026-11-30
 ### Added
 - **Self-diagnosing desktop viewer**: when the display endpoint is down the
