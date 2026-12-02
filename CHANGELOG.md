@@ -2,6 +2,19 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.18] - 2026-11-30
+### Changed
+- **Boot chain rebuilt on the proven Android QEMU formula** (from a study of
+  Limbo, the reference Android QEMU app, and SeaBIOS/QEMU boot behavior):
+  - x86/x64 machines are now i440FX (`pc`) instead of Q35 — Q35 has no IDE
+    controller (SATA/AHCI only), and the AHCI CD path is exactly where
+    SeaBIOS showed "No bootable device".
+  - Install media attaches as `-drive index=2,if=ide,media=cdrom` (the
+    ide1-cd0 ATAPI path SeaBIOS has booted for 30 years).
+  - The guest disk attaches as an IDE disk — Windows setup sees it with
+    zero extra drivers (virtio-blk needed a driver disk before).
+  - ARM64 keeps the virt machine + virtio devices (no IDE on `virt`).
+
 ## [0.3.17] - 2026-11-30
 ### Fixed
 - El Torito catalogs whose initial entry is non-bootable (0x00) but carry
