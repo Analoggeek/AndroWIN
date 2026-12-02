@@ -48,6 +48,26 @@ cp -v Build/OvmfX64*/RELEASE_GCC5/FV/OVMF.fd "${OUT}/"
 # cannot boot under 64-bit OVMF (or SeaBIOS); X86 VMs pick it per media.
 # Built with the CLANGDWARF toolchain (clang + lld are preinstalled on the
 # runners) so no 32-bit host multilib packages are required.
+#
+# edk2's CLANGDWARF rules invoke bare tool names (llvm-ar, lld-link, …) but
+# Ubuntu's LLVM packages install versioned names (llvm-ar-18). Link the
+# unversioned names when missing so the toolchain finds its tools.
+link_llvm_tool() {
+  local name="$1"
+  if ! command -v "${name}" >/dev/null 2>&1; then
+    local v
+    for v in 20 19 18 17 16; do
+      if command -v "${name}-${v}" >/dev/null 2>&1; then
+        sudo ln -sf "$(command -v "${name}-${v}")" "/usr/local/bin/${name}"
+        break
+      fi
+    done
+  fi
+}
+for tool in clang clang++ ld.lld lld-link llvm-ar llvm-ranlib llvm-objcopy llvm-objdump llvm-nm; do
+  link_llvm_tool "${tool}"
+done
+
 build -a IA32 -t CLANGDWARF -p OvmfPkg/OvmfPkgIa32.dsc -b RELEASE
 cp -v Build/OvmfIa32*/RELEASE_CLANGDWARF/FV/OVMF.fd "${OUT}/OVMF32.fd"
 
