@@ -114,7 +114,10 @@ object VmConfigStore {
             json.put("emulator_path", File(engineComponentsDir, qemuName).absolutePath)
             changed = true
         }
-        if (!json.has("vnc_display")) {
+        if (json.opt("vnc_display") !is Number) {
+            // Missing OR a non-number (null/string) — the engine skips -vnc
+            // for non-numeric values, which blacks out the viewer while the
+            // VM runs. Normalize to display 0 (loopback port 5900).
             json.put("vnc_display", 0)
             changed = true
         }

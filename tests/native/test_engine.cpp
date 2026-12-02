@@ -138,10 +138,11 @@ static void testVmConfig() {
     CHECK(has("user,model=virtio-net-pci"));
     CHECK_EQ(args[0], std::string("qemu-system-aarch64"));
 
-    // No VNC endpoint unless configured (display is -display none)
+    // The RFB endpoint is ALWAYS served (the app's only display path);
+    // a config without vnc_display defaults to display 0 (port 5900).
     bool hasVnc = false;
     for (const auto& a : args) if (a.rfind("127.0.0.1:", 0) == 0) hasVnc = true;
-    CHECK(!hasVnc);
+    CHECK(hasVnc);
 
     // With vnc_display set, the loopback RFB endpoint appears
     auto vncCfg = VmConfig::fromJson(R"({
