@@ -4,6 +4,14 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.12] — 2026-12-02 (Fix: guest screen shows instead of "Display output is not active")
+
+- **Fixed: x86 VMs now use standard VGA (Bochs VBE) instead of virtio-vga.**
+  OVMF can leave the virtio-gpu scanout unconnected, in which case QEMU draws
+  its own "Display output is not active." placeholder instead of the guest.
+  Standard VGA is the display path OVMF lights up at firmware init — the UEFI
+  boot screen and Windows setup now appear in the desktop viewer.
+
 ## [0.3.11] — 2026-12-02 (Fix: desktop viewer connects to the live VM display)
 
 - **Fixed: the desktop viewer kept a stale "could not reach the VM display"

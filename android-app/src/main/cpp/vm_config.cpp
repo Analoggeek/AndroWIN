@@ -141,7 +141,11 @@ std::vector<std::string> VmConfig::buildArgs() const {
         args.push_back("-device"); args.push_back("virtio-keyboard-pci");
         args.push_back("-device"); args.push_back("virtio-mouse-pci");
     } else {
-        args.push_back("-device"); args.push_back("virtio-vga");
+        // Standard VGA (Bochs VBE) — the display path OVMF lights up at
+        // firmware init. With virtio-vga the firmware can leave the scanout
+        // unconnected, and QEMU then shows its own "Display output is not
+        // active" placeholder instead of the guest screen.
+        args.push_back("-device"); args.push_back("VGA");
         args.push_back("-device"); args.push_back("qemu-xhci");
         args.push_back("-device"); args.push_back("usb-tablet");
     }
