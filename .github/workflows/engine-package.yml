@@ -34,7 +34,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config python3 python3-pip \
             nasm acpica-tools uuid-dev curl ca-certificates \
-            autoconf automake libtool m4 gcc-aarch64-linux-gnu
+            autoconf automake libtool m4 gcc-aarch64-linux-gnu gcc-multilib
           pip3 install --break-system-packages meson
 
       - name: Set up Android NDK

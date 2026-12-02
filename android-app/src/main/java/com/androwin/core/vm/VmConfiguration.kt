@@ -129,9 +129,10 @@ object VmConfigStore {
     }
 
     /** Attach install media to an existing VM config (true on success). */
-    fun attachIso(configFile: File, isoPath: String): Boolean = try {
+    fun attachIso(configFile: File, isoPath: String, isoBoot: String): Boolean = try {
         val json = org.json.JSONObject(configFile.readText())
         json.put("iso_path", isoPath)
+        json.put("iso_boot", isoBoot)
         configFile.writeText(json.toString(2))
         true
     } catch (t: Throwable) {
@@ -144,5 +145,23 @@ object VmConfigStore {
         if (v == null || v == org.json.JSONObject.NULL) "" else v.toString()
     } catch (t: Throwable) {
         ""
+    }
+
+    /** How the attached media boots: "bios", "uefi32", "uefi64" ("" unknown). */
+    fun isoBoot(configFile: File): String = try {
+        val v = org.json.JSONObject(configFile.readText()).opt("iso_boot")
+        if (v == null || v == org.json.JSONObject.NULL) "" else v.toString()
+    } catch (t: Throwable) {
+        ""
+    }
+
+    /** Record how the media boots (used to pick SeaBIOS vs OVMF firmware). */
+    fun stampIsoBoot(configFile: File, isoBoot: String): Boolean = try {
+        val json = org.json.JSONObject(configFile.readText())
+        json.put("iso_boot", isoBoot)
+        configFile.writeText(json.toString(2))
+        true
+    } catch (t: Throwable) {
+        false
     }
 }

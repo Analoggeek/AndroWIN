@@ -361,7 +361,7 @@ stage_and_package() {
     "${STRIP}" --strip-unneeded "${src}"
     cp -v "${src}" "${STAGE}/components/"
   done
-  for fw in QEMU_EFI.fd OVMF.fd; do
+  for fw in QEMU_EFI.fd OVMF.fd OVMF32.fd; do
     src="${OUT}/firmware/${fw}"
     [ -f "${src}" ] || { echo "missing ${src}" >&2; exit 1; }
     cp -v "${src}" "${STAGE}/firmware/"
@@ -415,6 +415,7 @@ names = [
     "components/qemu-system-i386",
     "firmware/QEMU_EFI.fd",
     "firmware/OVMF.fd",
+    "firmware/OVMF32.fd",
 ]
 # QEMU option ROMs + keymaps (components/pc-bios/**) — every shipped file is
 # verified; walk recursively so keymaps/* are covered too.

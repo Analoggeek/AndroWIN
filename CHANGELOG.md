@@ -4,6 +4,17 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.15] — 2026-12-02 (Fix: firmware matched to the install media — every ISO flavor boots)
+
+- **Fixed: "No bootable device" with UEFI-only install media.** SeaBIOS cannot
+  boot UEFI-only ISOs (no BIOS boot catalog → no CD boot entry). The firmware
+  is now chosen from the media: BIOS media boots SeaBIOS, UEFI-only 32-bit
+  media boots the new **OVMF32** (32-bit UEFI, added to the engine package),
+  UEFI media boots OVMF. VMs created before this release are inspected on
+  their first Start and stamped automatically.
+- The setup wizard now refuses to create a VM whose architecture does not
+  match the imported ISO (same guard the Attach ISO flow has).
+
 ## [0.3.14] — 2026-12-02 (Fix: ISO booting — install media attachable, CD boots first)
 
 - **Fixed: the install ISO now actually boots.** The CD drive is first in the

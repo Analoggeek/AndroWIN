@@ -200,7 +200,11 @@ fun InstallationWizard(
             4 -> {
                 Text("Create virtual machine", style = MaterialTheme.typography.titleMedium)
                 val firmwareName = if (selectedArch == GuestArchitecture.ARM64) "QEMU_EFI.fd" else "OVMF.fd"
-                val ready = isoInfo?.bootable == true && storage.canAllocateDisk(diskGb.toLong() * 1024 * 1024 * 1024)
+                val isoArchName = isoInfo?.architecture?.name ?: "UNKNOWN"
+                val archMismatch =
+                    isoInfo != null && isoArchName != "UNKNOWN" && isoArchName != selectedArch.name
+                val ready = isoInfo?.bootable == true && !archMismatch &&
+                    storage.canAllocateDisk(diskGb.toLong() * 1024 * 1024 * 1024)
 
                 Card {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -216,7 +220,13 @@ fun InstallationWizard(
 
                 if (!ready) {
                     Text(
-                        "Cannot create yet: ${if (isoInfo?.bootable != true) "a bootable ISO must be imported and verified (step 3)" else "not enough free storage"}",
+                        "Cannot create yet: " + when {
+                            archMismatch ->
+                                "the ISO is $isoArchName but the VM is $selectedArch — select $isoArchName in step 2"
+                            isoInfo?.bootable != true ->
+                                "a bootable ISO must be imported and verified (step 3)"
+                            else -> "not enough free storage"
+                        },
                         color = MaterialTheme.colorScheme.error
                     )
                 }
@@ -259,6 +269,13 @@ fun InstallationWizard(
                                 smbSharePath = sharePath.trim()
                             )
                             val configFile = VmConfigStore.write(config, File(storage.vmRoot, "configs"))
+                            isoInfo?.let { iso ->
+                                if (iso.privateCopy != null) {
+                                    VmConfigStore.attachIso(
+                                        configFile, iso.privateCopy.absolutePath, iso.bootMode()
+                                    )
+                                }
+                            }
                             onFinished(configFile.absolutePath)
                             null
                         } catch (t: Throwable) {
