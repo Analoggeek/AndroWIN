@@ -55,14 +55,20 @@ fun classifyBootMode(
         "X86" -> when {
             biosBootable -> "bios"
             efiWidth == "ia32" || efiWidth == "unknown" -> "uefi32"
-            else -> "unsupported"
+            efiWidth == "x64" || efiWidth == "aa64" -> "unsupported"
+            else -> "bios" // no evidence at all: SeaBIOS is the most forgiving
         }
         "X64" -> when {
             efiWidth == "x64" || efiWidth == "unknown" -> "uefi64"
+            efiWidth == "ia32" -> "uefi32"
             biosBootable -> "bios"
-            else -> "unsupported"
+            efiWidth == "aa64" -> "unsupported"
+            else -> "uefi64" // no evidence at all: modern Windows media is UEFI
         }
-        else -> if (efiWidth == "aa64" || efiWidth == "unknown") "uefi64" else "unsupported"
+        else -> when {
+            efiWidth == "aa64" || efiWidth == "unknown" -> "uefi64"
+            else -> "unsupported" // x86 media on ARM64: physically impossible
+        }
     }
 }
 

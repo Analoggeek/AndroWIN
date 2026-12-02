@@ -143,6 +143,34 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                         vm = vm,
                         engineVmId = running[vm.configPath],
                         installMedia = VmConfigStore.isoPath(File(vm.configPath)),
+                        bootModeText = run {
+                            val cfg = File(vm.configPath)
+                            if (VmConfigStore.isoBootManual(cfg)) {
+                                bootModeLabel(VmConfigStore.isoBoot(cfg))
+                            } else "Auto"
+                        },
+                        onCycleBootMode = {
+                            // Manual boot-mode pin: Auto -> BIOS -> UEFI x64 ->
+                            // UEFI x86 -> Auto. The pin is never auto-restamped.
+                            val cfg = File(vm.configPath)
+                            val manual = VmConfigStore.isoBootManual(cfg)
+                            val cur = VmConfigStore.isoBoot(cfg)
+                            val next = when {
+                                !manual -> "bios"
+                                cur == "bios" -> "uefi64"
+                                cur == "uefi64" -> "uefi32"
+                                else -> ""
+                            }
+                            if (next.isEmpty()) {
+                                VmConfigStore.setIsoBootManual(cfg, false)
+                                lastResult = "'${vm.name}': boot mode = Auto (re-chosen at Start from the ISO)."
+                            } else {
+                                VmConfigStore.stampIsoBoot(cfg, next)
+                                VmConfigStore.setIsoBootManual(cfg, true)
+                                lastResult = "'${vm.name}': boot mode = " +
+                                    "${bootModeLabel(next)} (manual pin). Tap again to change."
+                            }
+                        },
                         onAttachIso = {
                             pendingIsoVm = vm
                             isoPicker.launch(arrayOf("*/*"))
@@ -162,7 +190,8 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                             val cfgFile = File(vm.configPath)
                             val isoNow = VmConfigStore.isoPath(cfgFile)
                             var mediaError: String? = null
-                            if (isoNow.isNotEmpty()) {
+                            // Manual boot-mode pins are never auto-restamped.
+                            if (isoNow.isNotEmpty() && !VmConfigStore.isoBootManual(cfgFile)) {
                                 try {
                                     val j = org.json.JSONObject(NativeEngine.inspectIso(isoNow))
                                     val vmArch2 = when {
@@ -236,7 +265,14 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                                 "'${vm.name}' started (VM #$vmId)." +
                                                     if (media.isEmpty()) {
                                                         " No install media attached — tap 'Attach ISO' to boot Windows setup."
-                                                    } else ""
+                                                    } else {
+                                                        val cfg = File(vm.configPath)
+                                                        val mode = VmConfigStore.isoBoot(cfg)
+                                                        val pinned = VmConfigStore.isoBootManual(cfg)
+                                                        " Booting '${media.substringAfterLast('/')}' with " +
+                                                            bootModeLabel(mode) +
+                                                            (if (pinned) " (pinned)" else " (auto)") + "."
+                                                    }
                                             }
                                             vmId == -2 -> "Config invalid — ${vm.configPath} is missing " +
                                                 "required fields (vm_id, qmp_socket_path, firmware_path, " +
@@ -378,14 +414,24 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
 }
 
 @Composable
+/** Human label for a boot mode value ("bios"/"uefi64"/"uefi32"/other). */
+private fun bootModeLabel(mode: String): String = when (mode) {
+    "bios" -> "BIOS (SeaBIOS)"
+    "uefi32" -> "UEFI x86 (OVMF32)"
+    "uefi64" -> "UEFI x64 (OVMF)"
+    else -> "Auto"
+}
+
 private fun VmRow(
     vm: VmEntry,
     engineVmId: Int?,
     installMedia: String,
+    bootModeText: String,
     onAttachIso: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onCycleBootMode: () -> Unit
 ) {
     Card {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -407,6 +453,8 @@ private fun VmRow(
                 }
                 if (installMedia.isEmpty()) {
                     OutlinedButton(onClick = onAttachIso) { Text("Attach ISO") }
+                } else {
+                    OutlinedButton(onClick = onCycleBootMode) { Text("Boot: $bootModeText") }
                 }
                 OutlinedButton(onClick = onDelete) { Text("Delete") }
             }
