@@ -137,6 +137,41 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
     return true;
 }
 
+// A previous engine can outlive the app process (Android stops the app but the
+// forked QEMU keeps running), leaving the disk write-locked so every new start
+// fails with "Failed to get write lock". Before spawning, terminate whatever
+// engine this VM's pid file still points at — the target is verified through
+// its /proc cmdline so a recycled PID can never be hit.
+static void killStaleEngine(const std::string& qmpSocketPath) {
+    const std::string pidFile = qmpSocketPath + ".pid";
+    FILE* f = ::fopen(pidFile.c_str(), "r");
+    if (!f) return;
+    long pid = 0;
+    if (::fscanf(f, "%ld", &pid) != 1) pid = 0;
+    ::fclose(f);
+    ::unlink(pidFile.c_str());
+    if (pid <= 1) return;
+
+    char procPath[64];
+    std::snprintf(procPath, sizeof procPath, "/proc/%ld/cmdline", pid);
+    int fd = ::open(procPath, O_RDONLY);
+    if (fd < 0) return; // already gone
+    char buf[8192];
+    ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    if (n <= 0) return;
+    if (std::string(buf, static_cast<size_t>(n)).find(qmpSocketPath) == std::string::npos) {
+        return; // recycled PID — never kill a stranger
+    }
+    LOGI("startVm: terminating stale engine pid %ld (holds this VM's disk)", pid);
+    ::kill(static_cast<pid_t>(pid), SIGTERM);
+    for (int i = 0; i < 20; ++i) {
+        if (::kill(static_cast<pid_t>(pid), 0) != 0) break;
+        ::usleep(100 * 1000);
+        if (i == 19) ::kill(static_cast<pid_t>(pid), SIGKILL);
+    }
+}
+
 int QemuController::startVm(const std::string& configPath) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -197,6 +232,9 @@ int QemuController::startVm(const std::string& configPath) {
 
     // A stale QMP socket file from an unclean exit makes QEMU's bind fail and
     // every new connection gets ECONNREFUSED — always start from a clean slate.
+    // Also terminate any orphaned engine still holding this VM's disk, so a
+    // restart after app death never fails with a write-lock error.
+    killStaleEngine(handle.config.qmpSocketPath);
     ::unlink(handle.config.qmpSocketPath.c_str());
 
     if (!spawn(handle, handle.pid)) {
@@ -241,6 +279,14 @@ int QemuController::startVm(const std::string& configPath) {
     qmp_[handle.id] = std::move(client);
     vms_[handle.id] = handle;
     LOGI("startVm: vm %d started (backend=%s, pid=%ld)", handle.id, handle.backend.c_str(), handle.pid);
+
+    // Record the engine PID so a later start can clean up an orphan if the app
+    // process dies before it can shut the VM down.
+    {
+        const std::string pidFile = handle.config.qmpSocketPath + ".pid";
+        FILE* pf = ::fopen(pidFile.c_str(), "w");
+        if (pf) { ::fprintf(pf, "%ld\n", handle.pid); ::fclose(pf); }
+    }
     return handle.id;
 }
 
@@ -290,6 +336,7 @@ int QemuController::stopVm(int vmId) {
     }
     qmp_.erase(vmId);
     it->second.state = VmState::OFF;
+    ::unlink((it->second.config.qmpSocketPath + ".pid").c_str());
     return 0;
 }
 
@@ -367,6 +414,7 @@ int QemuController::forceKillVm(int vmId) {
     }
     qmp_.erase(vmId);
     it->second.state = VmState::CRASHED;
+    ::unlink((it->second.config.qmpSocketPath + ".pid").c_str());
     return 0;
 }
 

@@ -374,7 +374,8 @@ stage_and_package() {
   # -L <components>/pc-bios).
   mkdir -p "${STAGE}/components/pc-bios"
   roms=("${SRC}/qemu/pc-bios/kvmvapic.bin" "${SRC}/qemu/pc-bios/vapic.bin"
-        "${SRC}/qemu/pc-bios/seq64.bin")
+        "${SRC}/qemu/pc-bios/seq64.bin" "${SRC}/qemu/pc-bios/bios.bin"
+        "${SRC}/qemu/pc-bios/bios-256k.bin")
   shopt -s nullglob
   roms+=("${SRC}"/qemu/pc-bios/multiboot*.bin "${SRC}"/qemu/pc-bios/linuxboot*.bin
          "${SRC}"/qemu/pc-bios/vgabios*.bin "${SRC}"/qemu/pc-bios/efi-*.rom
@@ -385,7 +386,8 @@ stage_and_package() {
     cp -v "${rom}" "${STAGE}/components/pc-bios/"
   done
   # Hard requirements — these exact ROMs failed on-device and must ship.
-  for req in kvmvapic.bin efi-e1000e.rom efi-e1000.rom efi-virtio.rom vgabios-stdvga.bin; do
+  # bios.bin = SeaBIOS: the firmware 32-bit (X86) VMs boot.
+  for req in kvmvapic.bin efi-e1000e.rom efi-e1000.rom efi-virtio.rom vgabios-stdvga.bin bios.bin; do
     [ -f "${STAGE}/components/pc-bios/${req}" ] || { echo "missing ROM ${req}" >&2; exit 1; }
   done
 
