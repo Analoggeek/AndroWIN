@@ -16,7 +16,9 @@ namespace androwin {
 
 struct IsoInspection {
     bool validIso = false;       // ISO 9660 PVD found
-    bool bootable = false;       // El Torito boot catalog present
+    bool bootable = false;       // El Torito catalog with a bootable entry
+    bool biosBootable = false;   // El Torito x86 BIOS boot entry present
+    bool efiBootable = false;    // El Torito UEFI boot entry present
     std::string architecture = "unknown"; // "arm64" | "x64" | "x86" | "unknown"
     std::string bootLoader;      // path of the EFI boot loader if found
     std::string peMachine;       // "AA64" | "8664" | "014C" | ""

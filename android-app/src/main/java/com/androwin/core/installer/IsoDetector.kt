@@ -19,14 +19,50 @@ data class IsoInfo(
     val validIso: Boolean = false,
     val bootLoader: String = "",
     val peMachine: String = "",
-    val privateCopy: File? = null
+    val privateCopy: File? = null,
+    val biosBootable: Boolean = false,
+    val efiBootable: Boolean = false
 ) {
-    /** How this ISO boots: "bios", "uefi32" or "uefi64" (from the EFI loader). */
-    fun bootMode(): String = when {
-        bootLoader.contains("BOOTIA32", ignoreCase = true) -> "uefi32"
-        bootLoader.contains("BOOTX64", ignoreCase = true) ||
-            bootLoader.contains("BOOTAA64", ignoreCase = true) -> "uefi64"
-        else -> "bios"
+    /** Firmware for this media on a VM of [vmArch] ("X86"/"X64"/"ARM64"). */
+    fun bootModeFor(vmArch: String): String =
+        classifyBootMode(vmArch, biosBootable, efiBootable, bootLoader)
+}
+
+/**
+ * Pick the boot firmware for a VM from the media's boot capabilities.
+ * Returns "bios" (SeaBIOS), "uefi32" (OVMF32), "uefi64" (OVMF / QEMU_EFI)
+ * or "unsupported" when this media can never boot on that VM.
+ *
+ * The El Torito catalog (biosBootable/efiBootable) is authoritative — UEFI-only
+ * media can hide its loader inside the boot image, so a missing EFI loader file
+ * does not mean BIOS-bootable. BIOS-capable media prefers SeaBIOS on X86 VMs
+ * (the most compatible path for 32-bit Windows).
+ */
+fun classifyBootMode(
+    vmArch: String,
+    biosBootable: Boolean,
+    efiBootable: Boolean,
+    bootLoader: String
+): String {
+    val efiWidth = when {
+        bootLoader.contains("BOOTIA32", ignoreCase = true) -> "ia32"
+        bootLoader.contains("BOOTX64", ignoreCase = true) -> "x64"
+        bootLoader.contains("BOOTAA64", ignoreCase = true) -> "aa64"
+        efiBootable -> "unknown" // EFI boot image without a tree-resident loader
+        else -> ""
+    }
+    return when (vmArch) {
+        "X86" -> when {
+            biosBootable -> "bios"
+            efiWidth == "ia32" || efiWidth == "unknown" -> "uefi32"
+            else -> "unsupported"
+        }
+        "X64" -> when {
+            efiWidth == "x64" || efiWidth == "unknown" -> "uefi64"
+            biosBootable -> "bios"
+            else -> "unsupported"
+        }
+        else -> if (efiWidth == "aa64" || efiWidth == "unknown") "uefi64" else "unsupported"
     }
 }
 
@@ -84,7 +120,9 @@ class IsoDetector(private val context: Context) {
             validIso = json.optBoolean("valid_iso", false),
             bootLoader = json.optString("boot_loader", ""),
             peMachine = json.optString("pe_machine", ""),
-            privateCopy = privateCopy
+            privateCopy = privateCopy,
+            biosBootable = json.optBoolean("bios_bootable", false),
+            efiBootable = json.optBoolean("efi_bootable", false)
         )
     }
 

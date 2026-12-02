@@ -141,6 +141,8 @@ std::string IsoInspection::toJson() const {
     return json::Value(json::Object{
         {"valid_iso", json::Value(validIso)},
         {"bootable", json::Value(bootable)},
+        {"bios_bootable", json::Value(biosBootable)},
+        {"efi_bootable", json::Value(efiBootable)},
         {"architecture", json::Value(architecture)},
         {"boot_loader", json::Value(bootLoader)},
         {"pe_machine", json::Value(peMachine)},
@@ -179,23 +181,34 @@ IsoInspection IsoInspector::inspect(const std::string& path) {
         if (!iso.readAt(sec * SECTOR, vd, SECTOR)) break;
         if (vd[0] == 0xFF) break; // volume descriptor set terminator
         if (vd[0] == 0 && std::memcmp(vd + 7, "EL TORITO SPECIFICATION", 23) == 0) {
-            result.bootable = true;
             uint32_t catalogLba = le32(vd + 0x47);
 
             unsigned char catalog[SECTOR];
             if (iso.readAt(static_cast<long>(catalogLba) * SECTOR, catalog, SECTOR)) {
-                // Catalog layout: validation entry at offset 0 (platform ID at
-                // byte 1), default/initial entry at offset 32.
+                // Full catalog walk (El Torito): validation entry at offset 0
+                // (platform ID at byte 1), then 32-byte records — 0x88 = a
+                // bootable entry for the current section's platform (0x00 =
+                // x86 BIOS, 0xEF = UEFI), 0x90 = section header whose byte 1
+                // switches the platform, 0x00 = end. Dual-media ISOs (BIOS +
+                // UEFI) carry one section per platform; UEFI-only media can
+                // hide its loader inside the boot image, so the CATALOG — not
+                // the file tree — is the authoritative source of what boots.
                 uint8_t platform = catalog[1];
-                const unsigned char* entry = catalog + 32;
-                if (entry[0] == 0x88) {
-                    // 0x00 = x86 BIOS, 0xEF = UEFI
-                    if (platform == 0xEF && result.architecture.empty()) {
-                        // EFI platform: architecture still needs the loader PE
-                        result.architecture = "unknown";
-                    } else if (platform == 0x00 && result.architecture.empty()) {
-                        result.architecture = "x86";
+                for (int off = 32; off < SECTOR; off += 32) {
+                    const uint8_t id = catalog[off];
+                    if (id == 0x00) break;
+                    if (id == 0x88) {
+                        if (platform == 0x00) result.biosBootable = true;
+                        else if (platform == 0xEF) result.efiBootable = true;
+                    } else if (id == 0x90) {
+                        platform = catalog[off + 1];
                     }
+                }
+                result.bootable = result.biosBootable || result.efiBootable;
+                if (result.architecture.empty() && result.biosBootable) {
+                    result.architecture = "x86";
+                } else if (result.architecture.empty() && result.efiBootable) {
+                    result.architecture = "unknown";
                 }
             }
             break;
