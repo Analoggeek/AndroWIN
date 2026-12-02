@@ -24,12 +24,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.content.Intent
 import com.androwin.core.engine.NativeEngine
 import com.androwin.core.storage.StorageManager
 import com.androwin.core.vm.VmConfigStore
 import com.androwin.core.vm.VmController
 import com.androwin.core.vm.VmEntry
 import com.androwin.core.vm.VmRegistry
+import com.androwin.service.VmForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -132,6 +134,13 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                         when {
                                             vmId >= 0 -> {
                                                 running[vm.configPath] = vmId
+                                                // Keep the engine alive under
+                                                // Android background-execution
+                                                // rules until the user stops it.
+                                                context.startForegroundService(
+                                                    Intent(context, VmForegroundService::class.java)
+                                                        .putExtra(VmForegroundService.EXTRA_VM_ID, vmId)
+                                                )
                                                 "'${vm.name}' started (VM #$vmId)."
                                             }
                                             vmId == -2 -> "Config invalid — ${vm.configPath} is missing " +
@@ -169,6 +178,11 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                     val result = try {
                                         if (vmController.shutdown(vmId)) {
                                             running.remove(vm.configPath)
+                                            if (running.isEmpty()) {
+                                                context.stopService(
+                                                    Intent(context, VmForegroundService::class.java)
+                                                )
+                                            }
                                             "'${vm.name}' shut down."
                                         } else {
                                             "'${vm.name}' did not shut down cleanly."
@@ -184,8 +198,14 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                             }
                         },
                         onDelete = {
+                            // Kill a running engine first — deleting the config
+                            // under a live engine leaves an orphan holding the
+                            // disk write-lock.
+                            running.remove(vm.configPath)?.let { vmController.forceKill(it) }
                             registry.delete(vm.vmId)
-                            running.remove(vm.configPath)
+                            if (running.isEmpty()) {
+                                context.stopService(Intent(context, VmForegroundService::class.java))
+                            }
                             refresh()
                             lastResult = "'${vm.name}' deleted."
                         }

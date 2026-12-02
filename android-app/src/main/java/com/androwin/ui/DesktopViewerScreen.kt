@@ -72,6 +72,31 @@ fun DesktopViewerScreen(session: DisplaySession, onExit: () -> Unit) {
         onDispose { session.close() }
     }
 
+    // Fullscreen: the viewer owns the display — hide the system bars and give
+    // the guest screen the whole window (landscape shows it full-bleed).
+    DisposableEffect(Unit) {
+        var ctx: android.content.Context? = context
+        var activity: android.app.Activity? = ctx as? android.app.Activity
+        while (activity == null && ctx is android.content.ContextWrapper) {
+            ctx = ctx.baseContext
+            activity = ctx as? android.app.Activity
+        }
+        val window = activity?.window
+        val controller = window?.let {
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(it, false)
+            androidx.core.view.WindowInsetsControllerCompat(it, it.decorView)
+        }
+        controller?.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        controller?.systemBarsBehavior =
+            androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        onDispose {
+            controller?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            if (window != null) {
+                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
+            }
+        }
+    }
+
     // Render loop: request updates, pull frames, and sync the clipboard in
     // both directions (Android <-> guest) while the screen is visible.
     LaunchedEffect(Unit) {

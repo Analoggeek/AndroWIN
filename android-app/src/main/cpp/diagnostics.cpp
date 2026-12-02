@@ -25,9 +25,9 @@ DiagnosticCheck kvmCheck() {
         return {"kvm.access", "ok",
                 "KVM is accessible — hardware acceleration available for ARM64 guests."};
     }
-    return {"kvm.access", "warn",
-            "KVM not accessible (normal on stock Android). VMs run on QEMU TCG "
-            "emulation — slower but fully functional; no root required."};
+    return {"kvm.access", "ok",
+            "KVM not accessible — VMs run on QEMU TCG emulation (normal on "
+            "stock Android; slower but fully functional, no root required)."};
 }
 
 DiagnosticCheck storageCheck(const std::string& dataDir) {

@@ -4,6 +4,27 @@ All notable changes to AndroWIN are documented here.
 
 ## [Unreleased]
 
+## [0.3.13] — 2026-12-02 (Fix: VM stays running, display shows the guest, no startup errors)
+
+- **Fixed: VMs no longer "auto-stop" in the background.** The foreground
+  service that keeps the engine alive was implemented but never started —
+  Android could stop the app (and its engine) while a VM ran. It now starts
+  with the first VM and stops when the last one shuts down, with a partial
+  wake lock so emulation continues with the screen off.
+- **Fixed: 32-bit (X86) VMs now boot.** They were given the 64-bit OVMF UEFI
+  firmware, which cannot execute on qemu-system-i386 (no long mode) — the
+  guest never initialized its display ("Guest has not initialized the
+  display (yet)"). X86 VMs now boot SeaBIOS (shipped in the engine package)
+  with a qemu32 CPU (also removes the TCG ".lm" warning spam).
+- **Fixed: "Failed to get write lock" on Start.** An engine orphaned by app
+  death kept the disk locked. Every start now cleans up the VM's previous
+  engine (PID-verified, never a recycled PID) and records its own PID.
+- **Fixed: deleting a running VM left an orphan engine** — it is killed first.
+- **Desktop viewer is fullscreen** — system bars hidden; in landscape the
+  guest screen uses the full window.
+- **Troubleshooting: the KVM check reports OK** ("running on TCG — normal on
+  stock Android") instead of a warning; TCG is the expected mode.
+
 ## [0.3.12] — 2026-12-02 (Fix: guest screen shows instead of "Display output is not active")
 
 - **Fixed: x86 VMs now use standard VGA (Bochs VBE) instead of virtio-vga.**

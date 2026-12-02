@@ -77,13 +77,14 @@ std::vector<std::string> VmConfig::buildArgs() const {
     std::vector<std::string> args;
     args.push_back(emulatorName());
 
-    // QEMU's option ROMs (kvmvapic.bin, efi-*.rom, vgabios-*.bin, …) ship in the
-    // engine package beside the binaries (components/pc-bios). Point the BIOS /
+    // QEMU's data files (option ROMs, VNC keymaps, SeaBIOS) ship in the engine
+    // package beside the binaries (components/pc-bios). Point the BIOS /
     // option-ROM search path there — without them QEMU aborts before its control
     // socket ever comes up ("failed to find romfile").
+    std::string biosDir;
     if (!emulatorPath.empty()) {
         const std::string::size_type slash = emulatorPath.find_last_of('/');
-        const std::string biosDir =
+        biosDir =
             (slash == std::string::npos ? std::string(".") : emulatorPath.substr(0, slash))
             + "/pc-bios";
         args.push_back("-L");
@@ -102,7 +103,9 @@ std::vector<std::string> VmConfig::buildArgs() const {
             break;
         case GuestArch::X86:
             args.push_back("-machine"); args.push_back("q35");
-            args.push_back("-cpu"); args.push_back("qemu64");
+            // 32-bit guest target: qemu32 — a 64-bit model makes TCG spam
+            // "doesn't support requested feature: .lm" warnings on i386.
+            args.push_back("-cpu"); args.push_back("qemu32");
             break;
     }
 
@@ -120,8 +123,16 @@ std::vector<std::string> VmConfig::buildArgs() const {
     // QMP "balloon" command when the host approaches its memory budget.
     args.push_back("-device"); args.push_back("virtio-balloon-pci,id=balloon0");
 
-    // --- Firmware (UEFI) ----------------------------------------------
-    args.push_back("-bios"); args.push_back(firmwarePath);
+    // --- Firmware -------------------------------------------------------
+    if (arch == GuestArch::X86) {
+        // 32-bit guests boot legacy SeaBIOS. OVMF is a 64-bit UEFI firmware
+        // and cannot execute on qemu-system-i386 (no long mode) — the guest
+        // then never initializes its display. SeaBIOS ships in pc-bios.
+        args.push_back("-bios");
+        args.push_back(biosDir.empty() ? firmwarePath : biosDir + "/bios.bin");
+    } else {
+        args.push_back("-bios"); args.push_back(firmwarePath);
+    }
 
     // --- Storage: virtio disk + optional install media -----------------
     // Raw sparse image (thin-provisioned on any modern filesystem) — created
