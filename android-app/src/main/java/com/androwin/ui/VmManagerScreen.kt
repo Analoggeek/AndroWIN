@@ -97,11 +97,12 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                             vm.architecture.equals("x86", true) -> "X86"
                             else -> "X64"
                         }
-                        val isoArch = info.architecture.name
-                        if (isoArch != "UNKNOWN" && isoArch != vmArch) {
-                            "This ISO is $isoArch but '${vm.name}' is $vmArch — create a " +
-                                "$isoArch VM for this ISO (Windows 10/11 x64 media needs X64)."
-                        } else if (VmConfigStore.attachIso(File(vm.configPath), info.privateCopy!!.absolutePath, info.bootMode())) {
+                        val mode = info.bootModeFor(vmArch)
+                        if (mode == "unsupported") {
+                            "This ISO (${info.architecture.name} media) cannot boot on the " +
+                                "$vmArch VM '${vm.name}' — create a ${info.architecture.name} VM " +
+                                "in the wizard with the same ISO."
+                        } else if (VmConfigStore.attachIso(File(vm.configPath), info.privateCopy!!.absolutePath, mode)) {
                             "Install media '${info.displayName}' attached to '${vm.name}' — " +
                                 "Stop and Start the VM to boot it."
                         } else {
@@ -155,18 +156,33 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                             // Older configs carry media but no boot-mode hint:
                             // inspect once and stamp it so the right firmware
                             // (SeaBIOS / OVMF32 / OVMF) is chosen at spawn.
+                            // Media that can never boot this VM is refused
+                            // LOUDLY here instead of "No bootable device".
                             val cfgFile = File(vm.configPath)
                             val isoNow = VmConfigStore.isoPath(cfgFile)
-                            if (isoNow.isNotEmpty() && VmConfigStore.isoBoot(cfgFile).isEmpty()) {
+                            var mediaError: String? = null
+                            if (isoNow.isNotEmpty()) {
                                 try {
                                     val j = org.json.JSONObject(NativeEngine.inspectIso(isoNow))
-                                    val loader = j.optString("boot_loader", "")
-                                    VmConfigStore.stampIsoBoot(cfgFile, when {
-                                        loader.contains("BOOTIA32", true) -> "uefi32"
-                                        loader.contains("BOOTX64", true) ||
-                                            loader.contains("BOOTAA64", true) -> "uefi64"
-                                        else -> "bios"
-                                    })
+                                    val vmArch2 = when {
+                                        vm.architecture.contains("arm", true) -> "ARM64"
+                                        vm.architecture.equals("x86", true) -> "X86"
+                                        else -> "X64"
+                                    }
+                                    val mode = classifyBootMode(
+                                        vmArch2,
+                                        j.optBoolean("bios_bootable", false),
+                                        j.optBoolean("efi_bootable", false),
+                                        j.optString("boot_loader", "")
+                                    )
+                                    if (mode == "unsupported") {
+                                        val isoArch = j.optString("architecture", "unknown").uppercase()
+                                        mediaError = "This ISO ($isoArch media) cannot boot on the " +
+                                            "$vmArch2 VM '${vm.name}'. Delete this VM, then create a " +
+                                            "${isoArch} VM in the wizard with the same ISO."
+                                    } else if (VmConfigStore.isoBoot(cfgFile) != mode) {
+                                        VmConfigStore.stampIsoBoot(cfgFile, mode)
+                                    }
                                 } catch (t: Throwable) {
                                 }
                             }
@@ -192,7 +208,9 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                             if (!File(vm.configPath).exists()) {
                                 missing += "VM config (${vm.configPath}) — recreate the VM in the wizard"
                             }
-                            if (missing.isNotEmpty()) {
+                            if (mediaError != null) {
+                                lastResult = mediaError
+                            } else if (missing.isNotEmpty()) {
                                 lastResult = "Cannot start '${vm.name}' yet — missing components:\n" +
                                     missing.joinToString("\n") { "• $it" }
                             } else if (!busy) {

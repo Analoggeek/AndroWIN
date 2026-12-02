@@ -2,6 +2,18 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.16] - 2026-11-30
+### Fixed
+- **Boot failure on UEFI-only ISOs ("No bootable device").** The boot-mode
+  classifier now reads the El Torito boot CATALOG (BIOS + UEFI entries, both
+  default and sectioned) instead of only scanning for an EFI loader file —
+  UEFI-only media whose loader lives inside the boot image, and dual-media
+  (BIOS + UEFI) ISOs, are classified correctly and boot with the right
+  firmware.
+- Media that can never boot a VM (x64-UEFI ISO on an X86 VM, x86 ISO on an
+  ARM64 VM) is refused loudly at Start and in the wizard with exact fix
+  steps, instead of a dead "No bootable device" screen.
+
 ## [Unreleased]
 
 ## [0.3.15] — 2026-12-02 (Fix: firmware matched to the install media — every ISO flavor boots)

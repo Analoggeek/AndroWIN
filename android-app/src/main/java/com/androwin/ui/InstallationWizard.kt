@@ -201,8 +201,10 @@ fun InstallationWizard(
                 Text("Create virtual machine", style = MaterialTheme.typography.titleMedium)
                 val firmwareName = if (selectedArch == GuestArchitecture.ARM64) "QEMU_EFI.fd" else "OVMF.fd"
                 val isoArchName = isoInfo?.architecture?.name ?: "UNKNOWN"
-                val archMismatch =
-                    isoInfo != null && isoArchName != "UNKNOWN" && isoArchName != selectedArch.name
+                // Media-vs-VM compatibility via the boot classifier (covers
+                // UEFI-only media, dual media and arch mismatches alike).
+                val archMismatch = isoInfo != null &&
+                    isoInfo.bootModeFor(selectedArch.name) == "unsupported"
                 val ready = isoInfo?.bootable == true && !archMismatch &&
                     storage.canAllocateDisk(diskGb.toLong() * 1024 * 1024 * 1024)
 
@@ -272,7 +274,8 @@ fun InstallationWizard(
                             isoInfo?.let { iso ->
                                 if (iso.privateCopy != null) {
                                     VmConfigStore.attachIso(
-                                        configFile, iso.privateCopy.absolutePath, iso.bootMode()
+                                        configFile, iso.privateCopy.absolutePath,
+                                        iso.bootModeFor(selectedArch.name)
                                     )
                                 }
                             }
