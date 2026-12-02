@@ -203,8 +203,8 @@ fun InstallationWizard(
                 val isoArchName = isoInfo?.architecture?.name ?: "UNKNOWN"
                 // Media-vs-VM compatibility via the boot classifier (covers
                 // UEFI-only media, dual media and arch mismatches alike).
-                val archMismatch = isoInfo != null &&
-                    isoInfo.bootModeFor(selectedArch.name) == "unsupported"
+                val archMismatch =
+                    isoInfo?.bootModeFor(selectedArch.name) == "unsupported"
                 val ready = isoInfo?.bootable == true && !archMismatch &&
                     storage.canAllocateDisk(diskGb.toLong() * 1024 * 1024 * 1024)
 

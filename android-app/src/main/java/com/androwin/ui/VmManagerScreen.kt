@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import android.content.Intent
 import com.androwin.core.engine.NativeEngine
 import com.androwin.core.installer.IsoDetector
+import com.androwin.core.installer.classifyBootMode
 import com.androwin.core.storage.StorageManager
 import com.androwin.core.vm.VmConfigStore
 import com.androwin.core.vm.VmController
@@ -209,7 +210,7 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                 missing += "VM config (${vm.configPath}) — recreate the VM in the wizard"
                             }
                             if (mediaError != null) {
-                                lastResult = mediaError
+                                lastResult = mediaError!!
                             } else if (missing.isNotEmpty()) {
                                 lastResult = "Cannot start '${vm.name}' yet — missing components:\n" +
                                     missing.joinToString("\n") { "• $it" }
