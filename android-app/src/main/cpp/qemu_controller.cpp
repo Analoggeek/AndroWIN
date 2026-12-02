@@ -101,19 +101,27 @@ bool QemuController::spawn(const VmHandle& handle, long& pidOut) {
         return false;
     }
     if (pid == 0) {
-        // Child: detach from the app's stdio, exec QEMU. stderr goes to the
-        // engine log so startup failures are diagnosable.
+        // Child: detach from the app's stdio, exec QEMU. Capture BOTH stdout
+        // and stderr: some Android/QEMU builds emit fatal loader and startup
+        // diagnostics on stdout. Truncate per attempt so an old failure cannot
+        // be mistaken for the current VM's log.
         ::setsid();
         int devnull = ::open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             ::dup2(devnull, STDIN_FILENO);
-            ::dup2(devnull, STDOUT_FILENO);
             ::close(devnull);
         }
-        int logfd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        int logfd = ::open(logPath.c_str(),
+                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (logfd >= 0) {
+            ::dup2(logfd, STDOUT_FILENO);
             ::dup2(logfd, STDERR_FILENO);
             ::close(logfd);
+        } else {
+            // Preserve a visible diagnostic if app-private log storage cannot
+            // be opened; do not silently discard QEMU's stderr.
+            LOGE("spawn: cannot open QEMU log %s: %s",
+                 logPath.c_str(), ::strerror(errno));
         }
         ::close(execErr[0]);
         ::execvp(emulator.c_str(), argv.data());
