@@ -199,6 +199,30 @@ static void testVmConfig() {
         CHECK(pcMachine);
     }
 
+    // Windows 7 x86 BIOS install: i386 QEMU must use the bundled SeaBIOS
+    // ROM and must not depend on the 64-bit OVMF firmware package.
+    {
+        auto x86Bios = VmConfig::fromJson(R"({
+            "vm_id":"vm-win7-x86","architecture":"x86","cpu_cores":2,"ram_mb":1024,
+            "disk_path":"/d.img","iso_path":"/win7-x86.iso","iso_boot":"bios",
+            "firmware_path":"/data/fw/OVMF.fd","qmp_socket_path":"/x86.qmp",
+            "emulator_path":"/data/engine/components/qemu-system-i386",
+            "backend":"tcg","kvm_available":false
+        })").buildArgs();
+        bool i386 = false, seaBios = false, ideCd = false, cdFirst = false;
+        for (size_t i = 0; i < x86Bios.size(); ++i) {
+            if (i == 0 && x86Bios[i] == "qemu-system-i386") i386 = true;
+            if (x86Bios[i] == "-bios" && i + 1 < x86Bios.size() &&
+                x86Bios[i + 1] == "/data/engine/components/pc-bios/bios.bin") seaBios = true;
+            if (x86Bios[i] == "-drive" && i + 1 < x86Bios.size() &&
+                x86Bios[i + 1].find("index=2,if=ide,media=cdrom,format=raw,file=/win7-x86.iso") != std::string::npos)
+                ideCd = true;
+            if (x86Bios[i] == "-boot" && i + 1 < x86Bios.size() &&
+                x86Bios[i + 1] == "order=d") cdFirst = true;
+        }
+        CHECK(i386); CHECK(seaBios); CHECK(ideCd); CHECK(cdFirst);
+    }
+
     // SMB share -> -netdev user,smb=... (Windows reaches \\10.0.2.4\qemu)
     {
         auto smbArgs = VmConfig::fromJson(R"({
