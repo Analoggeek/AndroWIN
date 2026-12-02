@@ -413,7 +413,6 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
     }
 }
 
-@Composable
 /** Human label for a boot mode value ("bios"/"uefi64"/"uefi32"/other). */
 private fun bootModeLabel(mode: String): String = when (mode) {
     "bios" -> "BIOS (SeaBIOS)"
@@ -422,6 +421,7 @@ private fun bootModeLabel(mode: String): String = when (mode) {
     else -> "Auto"
 }
 
+@Composable
 private fun VmRow(
     vm: VmEntry,
     engineVmId: Int?,
