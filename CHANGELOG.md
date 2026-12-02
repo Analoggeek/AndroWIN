@@ -2,6 +2,16 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.23] - 2026-12-02
+### Fixed
+- **Windows 7 x86 BIOS installs no longer require the OVMF UEFI firmware
+  package to start.** The start pre-flight demanded OVMF.fd for every x86
+  VM even though BIOS guests boot from the SeaBIOS ROM bundled with the
+  engine package. The pre-flight now matches the engine's firmware
+  matrix exactly: x86 BIOS → bundled SeaBIOS (components/pc-bios/bios.bin),
+  x86 UEFI-32 → OVMF32.fd, x64 BIOS → SeaBIOS, x64 UEFI → OVMF.fd,
+  ARM → QEMU_EFI.fd. (Contributed by @Analoggeek.)
+
 ## [0.3.22] - 2026-11-30
 ### Fixed
 - **The RFB display endpoint is now ALWAYS served.** A config whose
