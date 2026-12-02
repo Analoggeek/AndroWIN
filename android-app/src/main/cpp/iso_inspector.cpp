@@ -185,30 +185,35 @@ IsoInspection IsoInspector::inspect(const std::string& path) {
 
             unsigned char catalog[SECTOR];
             if (iso.readAt(static_cast<long>(catalogLba) * SECTOR, catalog, SECTOR)) {
-                // Full catalog walk (El Torito): validation entry at offset 0
-                // (platform ID at byte 1), then 32-byte records — 0x88 = a
-                // bootable entry for the current section's platform (0x00 =
-                // x86 BIOS, 0xEF = UEFI), 0x90 = section header whose byte 1
-                // switches the platform, 0x00 = end. Dual-media ISOs (BIOS +
-                // UEFI) carry one section per platform; UEFI-only media can
-                // hide its loader inside the boot image, so the CATALOG — not
-                // the file tree — is the authoritative source of what boots.
+                // Catalog: validation entry at offset 0 (platform ID at byte
+                // 1), initial/default entry at 32, then optional section
+                // headers (0x90/0x91, byte 1 switches the platform) with
+                // 0x88 bootable section entries. The initial entry may be
+                // 0x00 ("no default image") while bootable SECTIONS still
+                // follow — only a 0x00 record PAST the initial entry is the
+                // catalog terminator. Media caps come from the catalog: it,
+                // not the file tree, is what the firmware actually boots.
                 uint8_t platform = catalog[1];
-                for (int off = 32; off < SECTOR; off += 32) {
+                auto tagEntry = [&](int off) {
                     const uint8_t id = catalog[off];
-                    if (id == 0x00) break;
                     if (id == 0x88) {
                         if (platform == 0x00) result.biosBootable = true;
                         else if (platform == 0xEF) result.efiBootable = true;
-                    } else if (id == 0x90) {
+                    } else if (id == 0x90 || id == 0x91) {
                         platform = catalog[off + 1];
                     }
+                };
+                tagEntry(32);
+                for (int off = 64; off < SECTOR; off += 32) {
+                    if (catalog[off] == 0x00) break; // terminator
+                    tagEntry(off);
                 }
                 result.bootable = result.biosBootable || result.efiBootable;
-                if (result.architecture.empty() && result.biosBootable) {
+                if (result.biosBootable && (result.architecture.empty() ||
+                                            result.architecture == "unknown")) {
+                    // A BIOS boot entry means x86 BIOS-capable media
+                    // (overridden later if a loader file says otherwise).
                     result.architecture = "x86";
-                } else if (result.architecture.empty() && result.efiBootable) {
-                    result.architecture = "unknown";
                 }
             }
             break;

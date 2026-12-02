@@ -51,7 +51,8 @@ def make_pe(machine: int) -> bytes:
     return bytes(img)
 
 
-def build_iso(out_path: str, loader_name: str | None, machine: int | None) -> None:
+def build_iso(out_path: str, loader_name: str | None, machine: int | None,
+              catalog_kind: str = "efi") -> None:
     # Layout (LBAs):
     #   16 PVD | 17 boot record | 18 terminator | 20 boot catalog
     #   30 root dir | 31 EFI dir | 32 BOOT dir | 40 loader image | 41 empty file
@@ -113,9 +114,12 @@ def build_iso(out_path: str, loader_name: str | None, machine: int | None) -> No
     write_sector(18, bytes(term))
 
     # --- Boot catalog --------------------------------------------------
+    # catalog_kind: "efi" (default), "bios", "dual" (BIOS default + EFI
+    # section) or "efi-sectioned" (no default image, EFI section only —
+    # exercises the "initial entry 0x00 does not end the catalog" rule).
     cat = bytearray(SECTOR)
     cat[0] = 0x01                          # validation entry
-    cat[1] = 0xEF                          # platform: EFI
+    cat[1] = 0x00 if catalog_kind == "bios" or catalog_kind == "dual" else 0xEF
     # checksum: sum of all 16-bit words of the entry must be 0
     checksum = 0
     for i in range(0, 30, 2):
@@ -123,10 +127,25 @@ def build_iso(out_path: str, loader_name: str | None, machine: int | None) -> No
     struct.pack_into("<H", cat, 0x1C, (-checksum) & 0xFFFF)
     cat[0x1E] = 0x55
     cat[0x1F] = 0xAA
-    cat[32] = 0x88                         # initial entry: bootable
-    cat[33] = 0x00                         # no emulation
-    struct.pack_into("<H", cat, 38, 4)     # sector count
-    struct.pack_into("<I", cat, 40, 20)    # load RBA (unused for EFI, kept sane)
+
+    def boot_entry(off: int) -> None:
+        cat[off] = 0x88                    # bootable
+        cat[off + 1] = 0x00                # no emulation
+        struct.pack_into("<H", cat, off + 6, 4)   # sector count
+        struct.pack_into("<I", cat, off + 8, 20)  # load RBA
+
+    if catalog_kind == "dual":
+        boot_entry(32)                     # default entry: BIOS bootable
+        cat[64] = 0x90                     # section header
+        cat[65] = 0xEF                     # section platform: EFI
+        boot_entry(96)                     # section entry: EFI bootable
+    elif catalog_kind == "efi-sectioned":
+        cat[32] = 0x00                     # NO default boot image
+        cat[64] = 0x90                     # section header
+        cat[65] = 0xEF                     # section platform: EFI
+        boot_entry(96)                     # section entry: EFI bootable
+    else:
+        boot_entry(32)                     # initial entry: bootable
     write_sector(20, bytes(cat))
 
     # --- Directories + payload ----------------------------------------
@@ -143,10 +162,18 @@ def build_iso(out_path: str, loader_name: str | None, machine: int | None) -> No
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    catalog_kind = "efi"
+    if "--catalog" in args:
+        i = args.index("--catalog")
+        if i + 1 >= len(args):
+            print(__doc__)
+            sys.exit(2)
+        catalog_kind = args[i + 1]
+        del args[i:i + 2]
     if len(args) == 2 and args[1] == "--no-boot-loader":
-        build_iso(args[0], None, None)
+        build_iso(args[0], None, None, catalog_kind)
     elif len(args) == 3:
-        build_iso(args[0], args[1], int(args[2], 16))
+        build_iso(args[0], args[1], int(args[2], 16), catalog_kind)
     else:
         print(__doc__)
         sys.exit(2)

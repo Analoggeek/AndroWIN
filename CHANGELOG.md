@@ -2,6 +2,24 @@
 
 All notable changes to AndroWIN are documented here.
 
+## [0.3.17] - 2026-11-30
+### Fixed
+- El Torito catalogs whose initial entry is non-bootable (0x00) but carry
+  bootable SECTIONS are now read correctly — the catalog terminator only
+  applies past the initial entry. UEFI-only media built that way was
+  previously misread as unbootable.
+- The classifier no longer gives up on odd media: when the catalog carries
+  no evidence, X64 and ARM64 VMs default to UEFI and X86 VMs default to
+  SeaBIOS; "unsupported" is reserved for physically impossible pairs.
+- 32-bit-only UEFI media on an X64 VM now boots with OVMF32 (was: OVMF X64
+  which cannot run BOOTIA32.EFI).
+### Added
+- **Manual boot-mode pin** on every VM ("Boot:" button): Auto -> BIOS
+  (SeaBIOS) -> UEFI x64 (OVMF) -> UEFI x86 (OVMF32) -> Auto. A pin is
+  never auto-restamped — the user always has the final say on firmware.
+- Boot diagnostics: Start reports exactly which firmware boots the media
+  ("Booting 'x.iso' with UEFI x64 (OVMF) (auto)").
+
 ## [0.3.16] - 2026-11-30
 ### Fixed
 - **Boot failure on UEFI-only ISOs ("No bootable device").** The boot-mode

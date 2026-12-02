@@ -29,6 +29,9 @@ python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/x64.iso" BOOTX64.EFI
 python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/x86.iso" BOOTIA32.EFI 14C
 python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/namefallback.iso" BOOTAA64.EFI 0
 python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/noloader.iso" --no-boot-loader
+python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/bios-only.iso" --no-boot-loader --catalog bios
+python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/dual.iso" BOOTX64.EFI 8664 --catalog dual
+python3 "${ROOT}/tests/native/make_test_iso.py" "${ISO_DIR}/efi-sectioned.iso" --no-boot-loader --catalog efi-sectioned
 printf 'not an iso at all' > "${ISO_DIR}/garbage.iso"
 
 echo "==> Building module tests (sha256, manifest verifier, input bridge, perf sampler)"

@@ -141,9 +141,14 @@ std::vector<std::string> VmConfig::buildArgs() const {
         } else {
             fw = biosDir.empty() ? firmwarePath : biosDir + "/bios.bin";
         }
-    } else if (arch == GuestArch::X64 && isoBoot == "bios") {
-        // BIOS-only install media cannot boot under OVMF (no CSM) — SeaBIOS.
-        fw = biosDir.empty() ? firmwarePath : biosDir + "/bios.bin";
+    } else if (arch == GuestArch::X64) {
+        if (isoBoot == "bios") {
+            // BIOS-only install media cannot boot under OVMF (no CSM) — SeaBIOS.
+            fw = biosDir.empty() ? firmwarePath : biosDir + "/bios.bin";
+        } else if (isoBoot == "uefi32") {
+            // 32-bit-only UEFI media: OVMF X64 cannot run BOOTIA32.EFI.
+            fw = firmwareDir + "/OVMF32.fd";
+        }
     }
     args.push_back("-bios");
     args.push_back(fw);

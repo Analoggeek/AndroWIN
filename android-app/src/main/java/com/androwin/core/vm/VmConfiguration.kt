@@ -128,11 +128,29 @@ object VmConfigStore {
         false
     }
 
+    /** True when the user pinned the boot mode manually (never auto-restamp). */
+    fun isoBootManual(configFile: File): Boolean = try {
+        org.json.JSONObject(configFile.readText()).optBoolean("iso_boot_manual", false)
+    } catch (t: Throwable) {
+        false
+    }
+
+    /** Pin (manual = true) or unpin (manual = false) the boot mode. */
+    fun setIsoBootManual(configFile: File, manual: Boolean): Boolean = try {
+        val json = org.json.JSONObject(configFile.readText())
+        json.put("iso_boot_manual", manual)
+        configFile.writeText(json.toString(2))
+        true
+    } catch (t: Throwable) {
+        false
+    }
+
     /** Attach install media to an existing VM config (true on success). */
     fun attachIso(configFile: File, isoPath: String, isoBoot: String): Boolean = try {
         val json = org.json.JSONObject(configFile.readText())
         json.put("iso_path", isoPath)
         json.put("iso_boot", isoBoot)
+        json.put("iso_boot_manual", false) // classifier-chosen; user can pin later
         configFile.writeText(json.toString(2))
         true
     } catch (t: Throwable) {

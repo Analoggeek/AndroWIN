@@ -405,27 +405,37 @@ static void testSnapshots() {
 // ---------------------------------------------------------------------------
 static void testIsoInspector(const std::string& isoDir) {
     auto check = [&](const std::string& file, bool valid, bool bootable,
-                     const std::string& arch, const std::string& machine) {
+                     const std::string& arch, const std::string& machine,
+                     bool bios, bool efi) {
         auto r = IsoInspector::inspect(isoDir + "/" + file);
-        fprintf(stderr, "  iso %-22s valid=%d bootable=%d arch=%s pe=%s\n",
-                file.c_str(), r.validIso, r.bootable, r.architecture.c_str(),
-                r.peMachine.c_str());
+        fprintf(stderr, "  iso %-22s valid=%d bootable=%d bios=%d efi=%d arch=%s pe=%s\n",
+                file.c_str(), r.validIso, r.bootable, r.biosBootable,
+                r.efiBootable, r.architecture.c_str(), r.peMachine.c_str());
         CHECK_EQ(r.validIso, valid);
         CHECK_EQ(r.bootable, bootable);
+        CHECK_EQ(r.biosBootable, bios);
+        CHECK_EQ(r.efiBootable, efi);
         CHECK_EQ(r.architecture, arch);
         if (!machine.empty()) CHECK_EQ(r.peMachine, machine);
     };
 
     // PE machine type is authoritative
-    check("arm64.iso", true, true, "arm64", "AA64");
-    check("x64.iso", true, true, "x64", "8664");
-    check("x86.iso", true, true, "x86", "014C");
+    check("arm64.iso", true, true, "arm64", "AA64", false, true);
+    check("x64.iso", true, true, "x64", "8664", false, true);
+    check("x86.iso", true, true, "x86", "014C", false, true);
     // name fallback: loader named BOOTAA64.EFI with a bogus machine code
-    check("namefallback.iso", true, true, "arm64", "");
+    check("namefallback.iso", true, true, "arm64", "", false, true);
     // El Torito catalog present but no loader file
-    check("noloader.iso", true, true, "unknown", "");
+    check("noloader.iso", true, true, "unknown", "", false, true);
+    // BIOS-only catalog
+    check("bios-only.iso", true, true, "x86", "", true, false);
+    // Dual-media: BIOS default entry + EFI section
+    check("dual.iso", true, true, "x64", "8664", true, true);
+    // No default image (initial entry 0x00) but an EFI section follows —
+    // the catalog does NOT end at the initial entry
+    check("efi-sectioned.iso", true, true, "unknown", "", false, true);
     // not an ISO at all
-    check("garbage.iso", false, false, "unknown", "");
+    check("garbage.iso", false, false, "unknown", "", false, false);
 
     // JSON schema sanity
     auto r = IsoInspector::inspect(isoDir + "/arm64.iso");
@@ -433,6 +443,8 @@ static void testIsoInspector(const std::string& isoDir) {
     CHECK_EQ(v["architecture"].asString(), std::string("arm64"));
     CHECK(v["bootable"].asBool());
     CHECK(v["valid_iso"].asBool());
+    CHECK(v["efi_bootable"].asBool());
+    CHECK(!v["bios_bootable"].asBool());
 }
 
 int main(int argc, char** argv) {
