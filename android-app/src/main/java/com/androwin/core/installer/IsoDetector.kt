@@ -20,7 +20,15 @@ data class IsoInfo(
     val bootLoader: String = "",
     val peMachine: String = "",
     val privateCopy: File? = null
-)
+) {
+    /** How this ISO boots: "bios", "uefi32" or "uefi64" (from the EFI loader). */
+    fun bootMode(): String = when {
+        bootLoader.contains("BOOTIA32", ignoreCase = true) -> "uefi32"
+        bootLoader.contains("BOOTX64", ignoreCase = true) ||
+            bootLoader.contains("BOOTAA64", ignoreCase = true) -> "uefi64"
+        else -> "bios"
+    }
+}
 
 enum class DetectedArchitecture { ARM64, X64, X86, UNKNOWN }
 

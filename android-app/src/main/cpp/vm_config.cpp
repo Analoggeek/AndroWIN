@@ -32,6 +32,8 @@ VmConfig VmConfig::fromJson(const std::string& jsonText) {
     if (root["disk_bytes"].isNumber()) cfg.diskBytes = root["disk_bytes"].asLong();
     cfg.emulatorPath = root["emulator_path"].asString();
     cfg.isoPath = root["iso_path"].isNull() ? "" : root["iso_path"].asString();
+    // How the install media boots: "bios", "uefi32" or "uefi64" ("" = unknown).
+    cfg.isoBoot = root["iso_boot"].asString();
     cfg.firmwarePath = root["firmware_path"].asString();
     cfg.qmpSocketPath = root["qmp_socket_path"].asString();
     cfg.snapshotPath = root["snapshot_path"].asString();
@@ -123,16 +125,28 @@ std::vector<std::string> VmConfig::buildArgs() const {
     // QMP "balloon" command when the host approaches its memory budget.
     args.push_back("-device"); args.push_back("virtio-balloon-pci,id=balloon0");
 
-    // --- Firmware -------------------------------------------------------
+    // --- Firmware ---------------------------------------------------------
+    // Match the firmware to the install media: BIOS media needs SeaBIOS,
+    // UEFI media needs UEFI firmware of the right width. OVMF (64-bit) cannot
+    // execute on qemu-system-i386 (no long mode), and UEFI-only 32-bit media
+    // needs the 32-bit OVMF build — the guest otherwise never initializes its
+    // display ("No bootable device" / "Guest has not initialized the display").
+    const std::string::size_type fwSlash = firmwarePath.find_last_of('/');
+    const std::string firmwareDir =
+        (fwSlash == std::string::npos) ? std::string(".") : firmwarePath.substr(0, fwSlash);
+    std::string fw = firmwarePath;
     if (arch == GuestArch::X86) {
-        // 32-bit guests boot legacy SeaBIOS. OVMF is a 64-bit UEFI firmware
-        // and cannot execute on qemu-system-i386 (no long mode) — the guest
-        // then never initializes its display. SeaBIOS ships in pc-bios.
-        args.push_back("-bios");
-        args.push_back(biosDir.empty() ? firmwarePath : biosDir + "/bios.bin");
-    } else {
-        args.push_back("-bios"); args.push_back(firmwarePath);
+        if (isoBoot == "uefi32") {
+            fw = firmwareDir + "/OVMF32.fd";
+        } else {
+            fw = biosDir.empty() ? firmwarePath : biosDir + "/bios.bin";
+        }
+    } else if (arch == GuestArch::X64 && isoBoot == "bios") {
+        // BIOS-only install media cannot boot under OVMF (no CSM) — SeaBIOS.
+        fw = biosDir.empty() ? firmwarePath : biosDir + "/bios.bin";
     }
+    args.push_back("-bios");
+    args.push_back(fw);
 
     // --- Storage: virtio disk + optional install media -----------------
     // Raw sparse image (thin-provisioned on any modern filesystem) — created

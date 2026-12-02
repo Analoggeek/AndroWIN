@@ -101,7 +101,7 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                         if (isoArch != "UNKNOWN" && isoArch != vmArch) {
                             "This ISO is $isoArch but '${vm.name}' is $vmArch — create a " +
                                 "$isoArch VM for this ISO (Windows 10/11 x64 media needs X64)."
-                        } else if (VmConfigStore.attachIso(File(vm.configPath), info.privateCopy!!.absolutePath)) {
+                        } else if (VmConfigStore.attachIso(File(vm.configPath), info.privateCopy!!.absolutePath, info.bootMode())) {
                             "Install media '${info.displayName}' attached to '${vm.name}' — " +
                                 "Stop and Start the VM to boot it."
                         } else {
@@ -152,6 +152,24 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                 File(vm.configPath),
                                 File(storage.engineRoot, "components")
                             )
+                            // Older configs carry media but no boot-mode hint:
+                            // inspect once and stamp it so the right firmware
+                            // (SeaBIOS / OVMF32 / OVMF) is chosen at spawn.
+                            val cfgFile = File(vm.configPath)
+                            val isoNow = VmConfigStore.isoPath(cfgFile)
+                            if (isoNow.isNotEmpty() && VmConfigStore.isoBoot(cfgFile).isEmpty()) {
+                                try {
+                                    val j = org.json.JSONObject(NativeEngine.inspectIso(isoNow))
+                                    val loader = j.optString("boot_loader", "")
+                                    VmConfigStore.stampIsoBoot(cfgFile, when {
+                                        loader.contains("BOOTIA32", true) -> "uefi32"
+                                        loader.contains("BOOTX64", true) ||
+                                            loader.contains("BOOTAA64", true) -> "uefi64"
+                                        else -> "bios"
+                                    })
+                                } catch (t: Throwable) {
+                                }
+                            }
                             // Pre-flight: tell the user exactly what is missing before spawning.
                             val arch = vm.architecture.uppercase()
                             val qemuName = when {
