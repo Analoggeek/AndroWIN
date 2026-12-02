@@ -1,5 +1,7 @@
 package com.androwin.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +28,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import android.content.Intent
 import com.androwin.core.engine.NativeEngine
+import com.androwin.core.installer.IsoDetector
 import com.androwin.core.storage.StorageManager
 import com.androwin.core.vm.VmConfigStore
 import com.androwin.core.vm.VmController
@@ -68,6 +71,52 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
 
     fun refresh() { entries = registry.list() }
 
+    // Attach install media to an existing VM — pick, import (private copy +
+    // bootability inspection), then write the ISO path into the VM config.
+    val isoDetector = remember { IsoDetector(context) }
+    var pendingIsoVm by remember { mutableStateOf<VmEntry?>(null) }
+    val isoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val target = pendingIsoVm
+        pendingIsoVm = null
+        if (uri != null && target != null) {
+            val vm = target
+            scope.launch(Dispatchers.IO) {
+                val info = try {
+                    isoDetector.importAndInspect(uri, File(storage.vmRoot, "iso"))
+                } catch (t: Throwable) {
+                    null
+                }
+                val outcome = when {
+                    info == null || !info.bootable || info.privateCopy == null ->
+                        "Import failed — the file is not a bootable ISO."
+                    else -> {
+                        val vmArch = when {
+                            vm.architecture.contains("arm", true) -> "ARM64"
+                            vm.architecture.equals("x86", true) -> "X86"
+                            else -> "X64"
+                        }
+                        val isoArch = info.architecture.name
+                        if (isoArch != "UNKNOWN" && isoArch != vmArch) {
+                            "This ISO is $isoArch but '${vm.name}' is $vmArch — create a " +
+                                "$isoArch VM for this ISO (Windows 10/11 x64 media needs X64)."
+                        } else if (VmConfigStore.attachIso(File(vm.configPath), info.privateCopy!!.absolutePath)) {
+                            "Install media '${info.displayName}' attached to '${vm.name}' — " +
+                                "Stop and Start the VM to boot it."
+                        } else {
+                            "Could not update the VM configuration."
+                        }
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    lastResult = outcome
+                    refresh()
+                }
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -91,6 +140,11 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                     VmRow(
                         vm = vm,
                         engineVmId = running[vm.configPath],
+                        installMedia = VmConfigStore.isoPath(File(vm.configPath)),
+                        onAttachIso = {
+                            pendingIsoVm = vm
+                            isoPicker.launch(arrayOf("*/*"))
+                        },
                         onStart = {
                             // Bring older configs up to the current schema
                             // (emulator_path / vnc_display / disk_bytes).
@@ -141,7 +195,11 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
                                                     Intent(context, VmForegroundService::class.java)
                                                         .putExtra(VmForegroundService.EXTRA_VM_ID, vmId)
                                                 )
-                                                "'${vm.name}' started (VM #$vmId)."
+                                                val media = VmConfigStore.isoPath(File(vm.configPath))
+                                                "'${vm.name}' started (VM #$vmId)." +
+                                                    if (media.isEmpty()) {
+                                                        " No install media attached — tap 'Attach ISO' to boot Windows setup."
+                                                    } else ""
                                             }
                                             vmId == -2 -> "Config invalid — ${vm.configPath} is missing " +
                                                 "required fields (vm_id, qmp_socket_path, firmware_path, " +
@@ -286,6 +344,8 @@ fun VmManagerScreen(vmController: VmController, onShowDesktop: () -> Unit = {}) 
 private fun VmRow(
     vm: VmEntry,
     engineVmId: Int?,
+    installMedia: String,
+    onAttachIso: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onDelete: () -> Unit
@@ -297,11 +357,19 @@ private fun VmRow(
                 "${vm.architecture.uppercase()} · ${if (engineVmId != null) "running (VM #$engineVmId)" else "stopped"}",
                 style = MaterialTheme.typography.bodySmall
             )
+            Text(
+                if (installMedia.isEmpty()) "Install media: none — VM has nothing to boot"
+                else "Install media: ${installMedia.substringAfterLast('/')}",
+                style = MaterialTheme.typography.bodySmall
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (engineVmId == null) {
                     Button(onClick = onStart) { Text("Start") }
                 } else {
                     Button(onClick = onStop) { Text("Shut down") }
+                }
+                if (installMedia.isEmpty()) {
+                    OutlinedButton(onClick = onAttachIso) { Text("Attach ISO") }
                 }
                 OutlinedButton(onClick = onDelete) { Text("Delete") }
             }
