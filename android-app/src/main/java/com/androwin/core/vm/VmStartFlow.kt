@@ -82,17 +82,37 @@ suspend fun startVmFlow(
         arch == "X86" -> "qemu-system-i386"
         else -> "qemu-system-x86_64"
     }
-    val firmwareName = if (arch.contains("ARM")) "QEMU_EFI.fd" else "OVMF.fd"
+    val isoBootMode = VmConfigStore.isoBoot(cfgFile)
+    // BIOS guests use the SeaBIOS ROM bundled with the QEMU engine, not OVMF.
+    // Requiring OVMF.fd for an x86 BIOS install incorrectly blocks Windows 7
+    // x86 before QEMU can launch. x86 only uses OVMF for 32-bit UEFI media.
+    val needsSeaBios = (arch == "X86" && isoBootMode != "uefi32") ||
+        (arch != "X86" && !arch.contains("ARM") && isoBootMode == "bios")
+    val firmwareName = when {
+        arch.contains("ARM") -> "QEMU_EFI.fd"
+        arch == "X86" && isoBootMode == "uefi32" -> "OVMF32.fd"
+        arch != "X86" && !arch.contains("ARM") && isoBootMode == "uefi32" -> "OVMF32.fd"
+        needsSeaBios -> null
+        else -> "OVMF.fd"
+    }
     val missing = mutableListOf<String>()
     val engineBin = File(storage.engineRoot, "components/$qemuName")
     if (!engineBin.exists()) {
         missing += "QEMU engine binary ($qemuName) — install the engine " +
             "package via \"Engine setup\" (see docs/BUILD.md)"
     }
-    val firmwareFile = File(storage.firmwareRoot, firmwareName)
-    if (!firmwareFile.exists()) {
-        missing += "UEFI firmware ($firmwareName) — install it via " +
-            "\"Engine setup\" (built by scripts/build-firmware.sh)"
+    if (needsSeaBios) {
+        val biosFile = File(storage.engineRoot, "components/pc-bios/bios.bin")
+        if (!biosFile.exists()) {
+            missing += "SeaBIOS ROM (components/pc-bios/bios.bin) — reinstall the engine " +
+                "package via \"Engine setup\""
+        }
+    } else if (firmwareName != null) {
+        val firmwareFile = File(storage.firmwareRoot, firmwareName)
+        if (!firmwareFile.exists()) {
+            missing += "UEFI firmware ($firmwareName) — install it via " +
+                "\"Engine setup\" (built by scripts/build-firmware.sh)"
+        }
     }
     if (!cfgFile.exists()) {
         missing += "VM config (${vm.configPath}) — recreate the VM in the wizard"
