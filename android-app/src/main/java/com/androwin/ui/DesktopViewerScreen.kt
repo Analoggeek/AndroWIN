@@ -141,26 +141,65 @@ fun DesktopViewerScreen(
                     status = "VM not running — starting '${vms[0].name}'…"
                     startNote = onStartVm(vms[0])
                 }
-                // Surface the engine's own words (QEMU stderr) — without them
-                // a screenshot of this screen cannot diagnose a dead engine.
-                val log = try {
+                // Full diagnostics. The per-VM engine logs are FILES (they
+                // survive app restarts) and carry QEMU's own startup errors —
+                // the in-process tail only sees spawns from this session.
+                val filesDir = context.filesDir
+                val engineOk = listOf(
+                    "qemu-system-x86_64", "qemu-system-i386", "qemu-system-aarch64"
+                ).any { java.io.File(filesDir, "engine/components/$it").exists() }
+                val fwOk = java.io.File(filesDir, "firmware/OVMF.fd").exists() ||
+                    java.io.File(filesDir, "firmware/QEMU_EFI.fd").exists()
+                // Distinguish "nothing is listening" (VM not running / no VNC)
+                // from "listening but the RFB handshake failed".
+                val portState = withContext(Dispatchers.IO) {
+                    try {
+                        java.net.Socket().use { s ->
+                            s.connect(java.net.InetSocketAddress("127.0.0.1", 5900), 800)
+                            "OPEN — something is listening (if this persists it is an RFB problem)"
+                        }
+                    } catch (e: Exception) {
+                        "closed — QEMU is not serving a display (VM not running)"
+                    }
+                }
+                val vmLogs = buildString {
+                    vms.take(2).forEach { vm ->
+                        try {
+                            val json = org.json.JSONObject(java.io.File(vm.configPath).readText())
+                            val qmp = json.optString("qmp_socket_path", "")
+                            val lf = if (qmp.isEmpty()) null else java.io.File("$qmp.log")
+                            if (lf != null && lf.exists()) {
+                                append("— engine log (${vm.name}) —\n")
+                                append(lf.readText().takeLast(700).ifEmpty { "(empty file)" })
+                                append("\n\n")
+                            }
+                        } catch (t: Throwable) {
+                        }
+                    }
+                }
+                val procTail = try {
                     NativeEngine.engineLogTail().trim()
                 } catch (t: Throwable) {
-                    "(engine log unavailable)"
+                    ""
                 }
                 status = buildString {
                     append("VM display not up yet (tried 127.0.0.1:5900-5903) — retrying…\n")
                     if (startNote.isNotEmpty()) {
                         append("Start result: $startNote\n")
                     } else if (vms.isEmpty()) {
-                        append("No VMs found in the registry — tap Exit and create one in the wizard.\n")
+                        append("No VMs found — tap Exit → Wizard to create one first.\n")
                     } else {
                         append("Tap a Start button below (or Exit → VM manager → Start).\n")
                     }
                     append("\nVMs: " + (vms.joinToString(", ") { it.name }.ifEmpty { "(none)" }) + "\n")
-                    append("Engine log: " + log.takeLast(700).ifEmpty {
-                        "(empty — the engine was never launched this session)"
-                    })
+                    append("Engine installed: " +
+                        if (engineOk) "yes" else "NO — open Engine setup → Download & verify engine")
+                    append("\nUEFI firmware: " +
+                        if (fwOk) "yes" else "NO — re-run Install engine package")
+                    append("\nPort 5900: $portState")
+                    append("\n\n" + (vmLogs.ifEmpty {
+                        procTail.takeLast(700).ifEmpty { "(no engine log yet)" }
+                    }))
                 }
                 delay(2500)
             }
