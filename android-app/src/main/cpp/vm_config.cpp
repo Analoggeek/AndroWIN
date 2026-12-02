@@ -100,11 +100,15 @@ std::vector<std::string> VmConfig::buildArgs() const {
             args.push_back("-cpu"); args.push_back(useKvmIfAvailable && kvmAvailable ? "host" : "max");
             break;
         case GuestArch::X64:
-            args.push_back("-machine"); args.push_back("q35");
+            // i440FX ("pc") — the machine the reference Android QEMU app
+            // (Limbo) boots ISOs with. Q35 has no IDE controller (SATA/AHCI
+            // only) and SeaBIOS CD boot through the AHCI path is exactly
+            // where "No bootable device" showed up.
+            args.push_back("-machine"); args.push_back("pc");
             args.push_back("-cpu"); args.push_back(useKvmIfAvailable && kvmAvailable ? "host" : "max");
             break;
         case GuestArch::X86:
-            args.push_back("-machine"); args.push_back("q35");
+            args.push_back("-machine"); args.push_back("pc");
             // 32-bit guest target: qemu32 — a 64-bit model makes TCG spam
             // "doesn't support requested feature: .lm" warnings on i386.
             args.push_back("-cpu"); args.push_back("qemu32");
@@ -153,16 +157,32 @@ std::vector<std::string> VmConfig::buildArgs() const {
     args.push_back("-bios");
     args.push_back(fw);
 
-    // --- Storage: virtio disk + optional install media -----------------
+    // --- Storage: disk + optional install media ------------------------
     // Raw sparse image (thin-provisioned on any modern filesystem) — created
     // by the app before boot, so no qemu-img dependency on-device.
-    args.push_back("-drive");
-    args.push_back("file=" + diskPath + ",format=raw,if=none,id=disk0");
-    args.push_back("-device");
-    args.push_back("virtio-blk-pci,drive=disk0,id=virtiodisk0");
+    if (arch == GuestArch::ARM64) {
+        // virt machine: virtio storage only.
+        args.push_back("-drive");
+        args.push_back("file=" + diskPath + ",format=raw,if=none,id=disk0");
+        args.push_back("-device");
+        args.push_back("virtio-blk-pci,drive=disk0,id=virtiodisk0");
+        if (!isoPath.empty()) {
+            args.push_back("-cdrom");
+            args.push_back(isoPath);
+        }
+    } else {
+        // x86/x64 on i440FX: the Limbo-proven IDE formula. Windows setup
+        // sees IDE disks with zero extra drivers, and SeaBIOS boots IDE/
+        // ATAPI media through the most-tested path in existence.
+        args.push_back("-drive");
+        args.push_back("index=0,if=ide,media=disk,format=raw,file=" + diskPath);
+        if (!isoPath.empty()) {
+            // CD on the secondary IDE bus (ide1-cd0), like Limbo.
+            args.push_back("-drive");
+            args.push_back("index=2,if=ide,media=cdrom,format=raw,file=" + isoPath);
+        }
+    }
     if (!isoPath.empty()) {
-        args.push_back("-cdrom");
-        args.push_back(isoPath);
         // Boot install media first — a fresh disk has no loader, and the
         // default order tries the hard disk before the CD.
         args.push_back("-boot");

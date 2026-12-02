@@ -177,6 +177,26 @@ static void testVmConfig() {
         }
         CHECK(wav); CHECK(hda2);
     }
+    {
+        // x86/x64 boot chain: i440FX machine + the Limbo-proven IDE CD formula
+        auto xb = VmConfig::fromJson(R"({
+            "vm_id":"vm-b","architecture":"x64","cpu_cores":2,"ram_mb":1024,
+            "disk_path":"/d.img","iso_path":"/win.iso",
+            "firmware_path":"/fw/OVMF.fd","qmp_socket_path":"/q2.sock",
+            "backend":"tcg","kvm_available":false
+        })").buildArgs();
+        auto hasb = [&](const std::string& needle) {
+            for (const auto& a : xb) if (a.find(needle) != std::string::npos) return true;
+            return false;
+        };
+        CHECK(hasb("index=0,if=ide,media=disk,format=raw,file=/d.img"));
+        CHECK(hasb("index=2,if=ide,media=cdrom,format=raw,file=/win.iso"));
+        CHECK(hasb("order=d"));
+        bool pcMachine = false;
+        for (size_t i = 0; i + 1 < xb.size(); ++i)
+            if (xb[i] == "-machine" && xb[i + 1] == "pc") pcMachine = true;
+        CHECK(pcMachine);
+    }
 
     // SMB share -> -netdev user,smb=... (Windows reaches \\10.0.2.4\qemu)
     {
@@ -212,13 +232,13 @@ static void testVmConfig() {
     })");
     CHECK_EQ(x64.emulatorName(), std::string("qemu-system-x86_64"));
     auto xa = x64.buildArgs();
-    bool q35 = false, e1000e = false, ovmf = false;
+    bool pcMach = false, e1000e = false, ovmf = false;
     for (const auto& a : xa) {
-        if (a == "q35") q35 = true;
+        if (a == "pc") pcMach = true;
         if (a.find("e1000e") != std::string::npos) e1000e = true;
         if (a == "/OVMF.fd") ovmf = true;
     }
-    CHECK(q35); CHECK(e1000e); CHECK(ovmf);
+    CHECK(pcMach); CHECK(e1000e); CHECK(ovmf);
 
     // validation failures
     CHECK_THROWS(VmConfig::fromJson(R"({"vm_id":"x","architecture":"arm64",
