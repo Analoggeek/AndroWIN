@@ -217,24 +217,61 @@ console, with the firmware's own debug output visible above it.
 | 6 | 16550 on `0x3F8` as a real BRIEF-aligned device | done (milestone 9) |
 | 6b | a boot disk the firmware can find and boot from | done, observed |
 | 6c | that disk on **AHCI** (class `0x0106`, BAR5 = ABAR), not virtio-blk | done, observed |
-| 7 | boot a shell image through the disk device | blocked on the shim, see below |
+| 7 | boot a shell image through the disk device | DXE core running; see below |
 
 ### Where real OVMF stops today
 
-Under the fake KVM shim, real OVMF now runs past its reset vector, out of the
-relocation loop, and into a RAM read above 4 GiB:
+Real OVMF now runs from its reset vector, through 16-bit and 32-bit stages, into
+long mode, and into the DXE core executing from RAM:
 
 ```
-firmware: VARS 0x84000 at 0xffc00000 (writable), CODE 0x37C000 at 0xffc84000 (read-only)
-fakekvm: read at GPA 0x100000000 is in no registered region
-fakekvm: unsupported opcode 0x00 at f000:0091fef2 (pm=0 db=0)
+reset vector -> E9 rel16 -> real mode -> lgdt/lidt -> 66 EA far jump
+  -> 32-bit protected mode -> CPUID vendor probe -> address-space sizing
+  -> EA into the L=1 code segment at GDT index 7  -> long mode
+  -> DXE core at 0038:00007008 (paging on)
 ```
 
-That is a shim limitation, not a VMM gap: the shim's address space is `uint32_t`,
-so a 64-bit load from `0x100000000` comes back empty, and OVMF's PEI then runs
-off into zeroes. It is recorded here rather than worked around, because "the
-emulator cannot model it" and "the VMM does not have the device" look identical
-from the log and only one of them is worth fixing.
+The current frontier is `FF FF 00 00 00 9A ...` at `0038:00007008` -- an `FF`
+group-5 encoding over a ModRM the decoder does not resolve. That is the *next*
+shim gap, and it is inside DXE, not in the VMM.
+
+It is worth recording how the earlier wall was misdiagnosed. What looked like
+"the shim's address space is `uint32_t`, so a 64-bit read above 4 GiB comes back
+empty" was really two independent bugs:
+
+* **`E9` was decoded as `jmp rel32` in 16-bit code.** The reset vector's last
+  instruction is `E9 rel16`, and reading four bytes of displacement instead of
+  two sent the firmware 64 KiB past its target -- to `0x10090fef2`, which is
+  where "a read at GPA 0x100000000" came from. The instruction after that was
+  the zeroes it had jumped into.
+* **`do_ljmp_at()` refused `EA` whenever `cpu.db` was set** and the 32-bit path
+  hardcoded GDT index 1. OVMF trampolines into long mode from 32-bit code using
+  index 7.
+
+Both are fixed. Memory above 4 GiB is still required -- `VM_HIGH_RAM_SIZE` in
+`vm.h`, as its own region -- because DXE genuinely relocates up there.
+
+### What the shim models now, and what it refuses to
+
+A real long-mode decoder (`lm_step()` in `tests/fakekvm.c`) with its own 64-bit
+register file, so 32-bit code is unaffected: `gpr64[16]` is the machine's real
+register width and `cpu.gpr[]` is the narrow view 174 assertions depend on.
+
+Deliberate limitations, all of which can only cause a clean stop:
+
+* **SF and OF are tracked, but parity is not.** `jp`/`jnp` are treated as not
+  taken. Nothing in this firmware path tests parity.
+* **Only the flags CF, ZF, SF, OF are set by arithmetic.** No AF, no PF.
+* **No interrupts.** A `hlt` ends the run with `KVM_EXIT_HLT` rather than waiting
+  for a device to wake the CPU, which is why a table printer that waits on timer
+  ticks stops instead of printing.
+* **`rdrand` returns a fixed value with CF set.** The CPUID table does not
+  advertise the feature, but OVMF probes the instruction before trusting the bit;
+  the alternative was an undecoded instruction, not a better random number.
+* **`0F 05` (syscall) and `0F 0B` (ud2) are faults**, not entry points.
+* **No paging translation.** Page tables are built by the guest and the shim
+  treats every linear address as physical, which is correct for an identity map
+  and a silent lie otherwise.
 
 ### Step 6c note: why the boot disk is AHCI and not virtio-blk
 

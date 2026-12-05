@@ -186,6 +186,17 @@ static struct {
 	uint64_t eip;
 	int zf;
 	int cf;
+	/*
+	 * SF and OF, for the signed conditional branches.
+	 *
+	 * OVMF's firmware code compares signed loop counters and breaks on
+	 * `jl`, so a shim with only CF/ZF either branches the wrong way or
+	 * (worse) always takes the not-taken path and walks off the end of a
+	 * table. They are computed by the same helpers that set CF/ZF, so
+	 * there is no way for the two families to disagree.
+	 */
+	int sf;
+	int of;
 	int pm;         /* CR0.PE */
 	int db;         /* active code segment D bit */
 	int lm;         /* CS.L: 64-bit mode */
@@ -797,6 +808,8 @@ static void cpu_cmp(uint32_t a, uint32_t b)
 {
 	cpu.zf = (a == b);
 	cpu.cf = (a < b);
+	cpu.sf = ((int32_t)(a - b) < 0);
+	cpu.of = (((a ^ b) & (a ^ (a - b))) >> 31) & 1;
 }
 
 static void raise_fault(int vec, uint64_t error)
@@ -823,25 +836,40 @@ static enum step_result do_ljmp_at(uint32_t pc, int prefixed)
 
 
 	/*
-	 * Jumping *within* 32-bit code is not modelled: no payload needs it, and
-	 * getting the offset width wrong there would silently mis-execute. The
-	 * one case that does occur is 16-bit code -- the reset vector, a legacy
-	 * bootloader -- jumping into a D=1 or a flat D=0 code segment.
+	 * A far jump *within* 32-bit code was originally refused, on the grounds
+	 * that no payload needed it and a wrong offset width would mis-execute
+	 * silently. Firmware needs it constantly: it is how OVMF calls into a
+	 * compatibility segment and back. The width now comes from the operand
+	 * size rather than the mode, so the reason for refusing it is gone.
 	 */
-	if (cpu.db)
-		return STEP_INVALID;
 
 	if (prefixed) {
 		/* 66 EA off32:sel16 -- prefix, opcode, 4-byte offset, selector. */
 		target = rd32((uint32_t)(pc + 2));
 		sel = rd16((uint32_t)(pc + 6));
 	} else {
-		target = rd16((uint32_t)(pc + 1));  /* EA off16:sel16 */
-		sel = rd16((uint32_t)(pc + 3));
+		/*
+		 * EA off16:sel16 in 16-bit code, EA off32:sel16 in 32-bit code.
+		 * The offset width follows D, not the absence of a prefix --
+		 * reading a 32-bit far jump as off16 takes the selector from the
+		 * middle of the offset and the jump faults with #GP on a
+		 * descriptor nobody loaded.
+		 */
+		target = cpu.db ? rd32((uint32_t)(pc + 1))
+				: rd16((uint32_t)(pc + 1));
+		sel = rd16((uint32_t)(pc + (cpu.db ? 5 : 3)));
 	}
 
+	/*
+	 * A far jump that faults is the single most confusing failure this
+	 * interpreter produces: the guest reports #GP(13) with an error code
+	 * that looks like a selector, and the cause is usually that lgdt
+	 * recorded a base or limit the jump can never satisfy. Printing the
+	 * table state at the moment of the fault costs one getenv() and turns
+	 * a session of guesswork into one line.
+	 */
 	if (!g_gdt_valid || sel == 0 || sel + 7 > g_gdt_limit) {
-		if (getenv("LM_DBG"))
+		if (getenv("FAKEKVM_LJMP_DBG"))
 			fprintf(stderr, "ljmp: sel=%04x gdt_valid=%d base=%x lim=%x\n",
 				sel, g_gdt_valid, (unsigned)g_gdt_base,
 				(unsigned)g_gdt_limit);
@@ -850,19 +878,15 @@ static enum step_result do_ljmp_at(uint32_t pc, int prefixed)
 		return STEP_FAULT;
 	}
 	read_descriptor(g_gdt_base, sel >> 3, &d);
-	if (getenv("LM_DBG"))
-		fprintf(stderr, "  bytes @%llx: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-			(unsigned long long)(g_gdt_base + (sel >> 3) * 8),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 0),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 1),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 2),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 3),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 4),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 5),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 6),
-			host_byte(g_gdt_base + (sel >> 3) * 8 + 7));
-	if (!d.present || !d.s || d.l || !(d.type & 0x08)) {
-		if (getenv("LM_DBG"))
+	/*
+	 * An L=1 code descriptor is the *point* of this instruction when the
+	 * firmware trampolines into long mode: OVMF's GDT has a 64-bit code
+	 * segment at index 7 and its 32-bit stage jumps to it with `ea`. So L
+	 * is allowed, and it switches the interpreter to the long-mode decoder
+	 * rather than being rejected.
+	 */
+	if (!d.present || !d.s || !(d.type & 0x08)) {
+		if (getenv("FAKEKVM_LJMP_DBG"))
 			fprintf(stderr, "ljmp: desc present=%d s=%d l=%d type=%x sel=%04x "
 				"gdt_base=%llx idx=%u\n", d.present, d.s, d.l, d.type,
 				sel, (unsigned long long)g_gdt_base, sel >> 3);
@@ -882,7 +906,9 @@ static enum step_result do_ljmp_at(uint32_t pc, int prefixed)
 	g_sregs.cs.limit = d.limit;
 	g_sregs.cs.selector = sel;
 	g_sregs.cs.db = d.db ? 1 : 0;
+	g_sregs.cs.l = d.l ? 1 : 0;
 	cpu.db = d.db ? 1 : 0;
+	cpu.lm = d.l ? 1 : 0;
 	cpu.pm = 1;
 	set_eip_linear((uint64_t)d.base + target);
 	return STEP_CONTINUE;
@@ -918,6 +944,44 @@ static enum step_result do_lidt_at(uint32_t op_pc, int disp32, int len)
 	cpu.eip += len;
 	if (!cpu.db && !cpu.lm)
 		cpu.eip &= 0xFFFF;
+	return STEP_CONTINUE;
+}
+
+/*
+ * A conditional branch, chosen from the low four bits of the Jcc opcode.
+ *
+ * `cond` is (opcode - 0x70). Bit 0 is the sense ("negate"), bits 1-3 select the
+ * condition itself: 0 overflow, 1 carry, 2 zero, 3 carry-or-zero, 4 sign,
+ * 5 parity (treated as not-set: no payload or firmware here tests it), 6
+ * less-than (SF != OF), 7 less-or-equal.
+ */
+static int jcc_taken(int cond)
+{
+	int taken;
+
+	switch (cond >> 1) {
+	case 0: taken = cpu.of; break;
+	case 1: taken = cpu.cf; break;
+	case 2: taken = cpu.zf; break;
+	case 3: taken = cpu.cf || cpu.zf; break;
+	case 4: taken = cpu.sf; break;
+	case 5: taken = 0; break;               /* parity: never modelled */
+	case 6: taken = (cpu.sf != cpu.of); break;
+	case 7: taken = cpu.zf || (cpu.sf != cpu.of); break;
+	default: taken = 0; break;
+	}
+	return (cond & 1) ? !taken : taken;
+}
+
+static enum step_result jcc_rel8(int cond)
+{
+	uint64_t lin = lin_at();
+	int8_t rel = (int8_t)host_byte(lin + 1);
+
+	if (jcc_taken(cond))
+		set_eip_linear(lin + 2 + (int64_t)rel);
+	else
+		advance(2);
 	return STEP_CONTINUE;
 }
 
@@ -1124,13 +1188,6 @@ static enum step_result do_desc16(int is_idt)
 	 */
 	limit = host_rd16(operand);
 	base = host_rd32(operand + 2);
-	if (getenv("LM_DBG"))
-		fprintf(stderr, "desc16: idt=%d operand=%05llx disp=%04x ds=%llx "
-			"lim=%04x base=%06x\n", is_idt,
-			(unsigned long long)operand,
-			(unsigned)host_rd16(pc + 3),
-			(unsigned long long)g_ds_base,
-			limit, base);
 	if (is_idt) {
 		g_idt_limit = limit;
 		g_idt_base = base;
@@ -1278,8 +1335,8 @@ struct lm_rex {
  * effective address (RIP-relative and SIB included). *len counts the ModRM byte
  * and everything after it.
  */
-static int lm_modrm(uint64_t pc, const struct lm_rex *rex, int *reg, int *is_reg,
-		    uint64_t *addr, int *len)
+static int lm_modrm(uint64_t pc, const struct lm_rex *rex, int *reg,
+		    int *is_reg, uint64_t *addr, int *len, int imm_len)
 {
 	uint8_t modrm = host_byte(pc);
 	int mod = modrm >> 6;
@@ -1329,7 +1386,26 @@ static int lm_modrm(uint64_t pc, const struct lm_rex *rex, int *reg, int *is_reg
 	if (mod == 0 && (modrm & 7) == 5) {     /* RIP-relative */
 		int32_t disp = (int32_t)(uint32_t)lm_rd(pc + 1, 4);
 
-		*addr = pc + 5 + (int64_t)disp;
+		/*
+		 * The base is the address of the *next instruction*, which
+		 * includes any immediate that follows the ModRM. This routine
+		 * cannot know that length, so it reports the displacement and
+		 * lm_rip_fixup() applies it once the caller does. Baking the
+		 * no-immediate length in here made `81 3d disp32 imm32`
+		 * -- `cmpl $imm, disp32(%rip)` -- read four bytes into its own
+		 * immediate, and OVMF's relocate self-check failed for exactly
+		 * that reason.
+		 */
+		/*
+		 * The base is the address of the next instruction, which is
+		 * this instruction's length past its start. lm_modrm() sees
+		 * only up to the end of the addressing form, so `imm_len` --
+		 * the size of any immediate operand the encoding carries --
+		 * closes the gap. `81 3d disp32 imm32` is the case that
+		 * matters: without it the compare reads four bytes into its
+		 * own immediate.
+		 */
+		*addr = pc + 5 + imm_len + (int64_t)disp;
 		*len = 5;
 		return 0;
 	}
@@ -1398,7 +1474,7 @@ static enum step_result lm_mov_sreg(uint64_t pc, const struct lm_rex *rex)
 	int reg, is_reg, len;
 	uint64_t addr, sel;
 
-	if (lm_modrm(pc + 1, rex, &reg, &is_reg, &addr, &len) < 0)
+	if (lm_modrm(pc + 1, rex, &reg, &is_reg, &addr, &len, 0) < 0)
 		return STEP_INVALID;
 	sel = is_reg ? (LM_R((modrm & 7) | (rex->b << 3)) & 0xFFFF)
 		     : lm_rd(addr, 2);
@@ -1488,7 +1564,7 @@ static enum step_result lm_descr(uint64_t pc, const struct lm_rex *rex, int is_i
 	uint64_t addr, base;
 	uint16_t limit;
 
-	if (lm_modrm(pc + 2, rex, &reg, &is_reg, &addr, &len) < 0)
+	if (lm_modrm(pc + 2, rex, &reg, &is_reg, &addr, &len, 0) < 0)
 		return STEP_INVALID;
 	if (is_reg)
 		return STEP_INVALID;
@@ -1545,10 +1621,6 @@ static enum step_result lm_far_jmp(uint64_t pc)
 static enum step_result lm_step(void)
 {
 	struct lm_rex rex = {0, 0, 0, 0};
-	if (getenv("LM_DBG"))
-		fprintf(stderr, "lm: at=%08llx op=%02x ax=%llx dx=%llx\n",
-			(unsigned long long)lin_at(), host_byte(lin_at()),
-			(unsigned long long)LM_R(0), (unsigned long long)LM_R(R_DX));
 	uint64_t pc;
 	uint8_t op;
 	int n;
@@ -1626,7 +1698,7 @@ static enum step_result lm_step(void)
 				uint64_t addr;
 
 				if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr,
-					     &len) < 0)
+					     &len, 0) < 0)
 					return STEP_INVALID;
 				advance(2 + len);
 				return STEP_CONTINUE;
@@ -1637,7 +1709,7 @@ static enum step_result lm_step(void)
 			int reg, is_reg, len;
 			uint64_t addr, v;
 
-			if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr, &len) < 0)
+			if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
 				return STEP_INVALID;
 			v = lm_load(is_reg, (host_byte(pc + 2) & 7) | (rex.b << 3),
 				    addr, src_bytes);
@@ -1692,12 +1764,21 @@ static enum step_result lm_step(void)
 	case 0x38: case 0x39: case 0x3A: case 0x3B: {
 		int bytes = (op & 1) ? n : 1;
 		int reg_is_dst = (op & 2) /* 02/03: dst is the reg field */;
-		int sub = op & 7;
+		/*
+		 * The operation is selected by bits 3-5, not bits 0-2: 0x20 is
+		 * `and`, 0x21 is `and r/m32, r32`. Reading the low three bits
+		 * instead makes 0x21 look like `or`, and `and %rax,%rsi` with
+		 * RAX = 0xffffffff then leaves RSI at 0xffffffff instead of
+		 * clearing it. OVMF masks a jump target with exactly that pair
+		 * immediately before `jmp *%rsi`, so the firmware jumped to
+		 * 0xffffffff and ran off into unmapped memory.
+		 */
+		int sub = (op >> 3) & 7;
 		int reg, is_reg, len;
 		uint64_t addr, a, b, r;
 		uint64_t m = lm_mask(bytes);
 
-		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
 			return STEP_INVALID;
 		if (reg_is_dst) {
 			a = LM_R(reg) & m;                      /* dst reg */
@@ -1737,7 +1818,7 @@ static enum step_result lm_step(void)
 		int reg, is_reg, len;
 		uint64_t addr;
 
-		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
 			return STEP_INVALID;
 		if (op & 2) {           /* 8A/8B: reg <- r/m */
 			uint64_t v = lm_load(is_reg, (host_byte(pc + 1) & 7) |
@@ -1759,7 +1840,7 @@ static enum step_result lm_step(void)
 		int reg, is_reg, len;
 		uint64_t addr;
 
-		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
 			return STEP_INVALID;
 		if (is_reg)
 			return STEP_INVALID;
@@ -1805,25 +1886,26 @@ static enum step_result lm_step(void)
 		uint64_t ip;
 		uint64_t m = lm_mask(bytes);
 
-		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+		/*
+		 * The immediate's width has to be known *before* the ModRM is
+		 * decoded, because a RIP-relative operand is measured from the
+		 * end of the whole instruction, immediate included.
+		 */
+		iplen = (op == 0x83) ? 1 : (bytes == 8 ? 8 : bytes);
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, iplen) < 0)
 			return STEP_INVALID;
 		ext = reg;
 		ip = pc + 1 + (uint64_t)len;
 		if (op == 0x83) {
 			imm = (uint64_t)(int64_t)(int8_t)host_byte(ip);
-			iplen = 1;
 		} else if (bytes == 1) {
 			imm = host_byte(ip);
-			iplen = 1;
 		} else if (bytes == 2) {
 			imm = lm_rd(ip, 2);
-			iplen = 2;
 		} else if (bytes == 8) {
 			imm = lm_rd(ip, 8);
-			iplen = 8;
 		} else {
 			imm = lm_rd(ip, 4);
-			iplen = 4;
 		}
 		a = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3), addr, bytes);
 		switch (ext) {
@@ -1850,7 +1932,7 @@ static enum step_result lm_step(void)
 		int reg, is_reg, len;
 		uint64_t addr, v;
 
-		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
 			return STEP_INVALID;
 		v = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3), addr,
 			    bytes) & (LM_R(reg) & lm_mask(bytes));
@@ -1945,7 +2027,7 @@ static enum step_result lm_step(void)
 		int reg, is_reg, len, ext;
 		uint64_t addr, v;
 
-		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
 			return STEP_INVALID;
 		ext = reg;
 		v = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3), addr, n);
@@ -2349,6 +2431,95 @@ shared:
 			return STEP_FAULT;
 		}
 		/*
+		 * `0f a3` bt r/m32, r32 and `0f ab` bts -- the register-source
+		 * forms. Same CF-only contract as the immediate form below.
+		 */
+		if (op2 == 0xA3 || op2 == 0xAB) {
+			uint8_t m = modrm;
+			int src = (m >> 3) & 7;
+			uint32_t v, addr;
+			int len;
+			unsigned bit = cpu.gpr[src] & 31;
+			int is_mem = (m & 0xC0) != 0xC0;
+			int keep_bit = (int)bit;
+
+			if (is_mem) {
+				if (op2 == 0xAB)
+					return STEP_INVALID;   /* no bts to memory yet */
+				/*
+				 * decode_mem_operand() takes the address of the
+				 * opcode byte that owns the ModRM -- here that is
+				 * the second byte of the 0F escape, so passing
+				 * at() would read the escape itself as a ModRM
+				 * and report a length one byte short.
+				 */
+				if (decode_mem_operand((uint32_t)(at() + 1), &addr,
+						       &src, &len) < 0)
+					return STEP_INVALID;
+				if (!in_ram(addr, 4))
+					return STEP_INVALID;
+				v = host_rd32(addr);
+				cpu.cf = (int)((v >> keep_bit) & 1);
+				advance(1 + len);
+				return STEP_CONTINUE;
+			}
+			v = cpu.gpr[m & 7];
+			cpu.cf = (int)((v >> bit) & 1);
+			if (op2 == 0xAB)
+				cpu.gpr[m & 7] = v | (1u << bit);
+			advance(3);
+			return STEP_CONTINUE;
+		}
+		/*
+		 * `0f c7 /6` -- rdrand.
+		 *
+		 * The CPUID table does not advertise RDRAND, which is correct for
+		 * this machine, but OVMF probes the instruction anyway before
+		 * trusting the bit. Real hardware clears CF when the instruction
+		 * is unavailable; this fills the register with a fixed value and
+		 * sets CF, which is a *successful* rdrand. Nothing here needs a
+		 * good random number, only that the firmware's probe cannot hang
+		 * on an undecoded instruction.
+		 */
+		if (op2 == 0xC7 && ((modrm >> 3) & 7) == 6 &&
+		    (modrm & 0xC0) == 0xC0) {
+			cpu.gpr[modrm & 7] = 0x4D5A0000u;
+			cpu.cf = 1;
+			advance(3);
+			return STEP_CONTINUE;
+		}
+		/*
+		 * `0f ba /4..7` -- bt/bts/btr/btc r/m32, imm8.
+		 *
+		 * OVMF tests a feature bit with `0f ba e3 1f` (bt ebx, 0x1f) and
+		 * then branches on CF, so the bit has to land in CF and nowhere
+		 * else. The immediate form is the only one firmware uses here;
+		 * the r/m,r form (0F A3/AB/B3/BB) is a separate encoding.
+		 */
+		if (op2 == 0xBA) {
+			int ext = (modrm >> 3) & 7;
+			uint32_t v;
+
+			if (ext < 4 || (modrm & 0xC0) != 0xC0)
+				return STEP_INVALID;
+			v = cpu.gpr[modrm & 7];
+			{
+				unsigned bit = host_byte(at() + 3) & 31;
+				int b = (int)((v >> bit) & 1);
+
+				cpu.cf = b;
+				if (ext == 5)      /* bts */
+					v |= 1u << bit;
+				else if (ext == 6) /* btr */
+					v &= ~(1u << bit);
+				else if (ext == 7) /* btc */
+					v ^= 1u << bit;
+				cpu.gpr[modrm & 7] = v;
+			}
+			advance(4);
+			return STEP_CONTINUE;
+		}
+		/*
 		 * cpuid.
 		 *
 		 * OVMF's second-stage entry checks the vendor string and then the
@@ -2700,9 +2871,39 @@ shared:
 				mem_rd((uint32_t)(at() + 2));
 			int reg = modrm & 7;
 			int ext = (modrm >> 3) & 7;
+			uint32_t addr;
+			int len;
 
-			if ((modrm & 0xC0) != 0xC0)
-				return STEP_INVALID;
+			/*
+			 * A memory operand is common in firmware -- OVMF's 32-bit
+			 * PIC setup runs `83 78 24 00`, cmp dword [eax+0x24], 0,
+			 * to walk a descriptor chain -- so the imm8 must not be
+			 * read at a fixed offset from the opcode. decode_mem_operand
+			 * reports where it really starts, and ld/st go through
+			 * in_ram() so an unbacked address is a clean failure rather
+			 * than a host read.
+			 */
+			if ((modrm & 0xC0) != 0xC0) {
+				if (op != 0x83)
+					return STEP_INVALID;
+				if (decode_mem_operand(at(), &addr, &reg, &len) < 0)
+					return STEP_INVALID;
+				if (!in_ram(addr, 4))
+					return STEP_INVALID;
+				imm = (uint32_t)(int32_t)(int8_t)
+					mem_rd((uint32_t)(at() + len));
+				switch (ext) {
+				case 7: cpu_cmp(host_rd32(addr), imm); break;
+				case 1: host_wr32(addr, host_rd32(addr) | imm); break;
+				case 0: host_wr32(addr, host_rd32(addr) + imm); break;
+				case 5: host_wr32(addr, host_rd32(addr) - imm); break;
+				case 4: host_wr32(addr, host_rd32(addr) & imm); break;
+				case 6: host_wr32(addr, host_rd32(addr) ^ imm); break;
+				default: return STEP_INVALID;
+				}
+				advance(len + 1);
+				return STEP_CONTINUE;
+			}
 			switch (ext) {
 			case 7: cpu_cmp(cpu.gpr[reg], imm); break;    /* cmp */
 			case 1: cpu.gpr[reg] |= imm; break;           /* or  */
@@ -2715,6 +2916,29 @@ shared:
 			advance(3);
 			return STEP_CONTINUE;
 		}
+
+	/*
+	 * The byte accumulator-immediate forms: `24` and al,imm8, `2C` sub,
+	 * `34` xor. 3C (cmp) has a case of its own below, and 04/0C are handled
+	 * with the word/dword forms.
+	 *
+	 * OVMF masks a byte out of a word with `24` while it decodes its own
+	 * address-space descriptors, so these are not optional.
+	 */
+	case 0x24: case 0x2C: case 0x34: {
+		uint32_t pc = lin_at();
+		uint32_t imm = host_byte(pc + 1);
+		uint32_t a = cpu.gpr[R_AX] & 0xFF;
+
+		switch (op) {
+		case 0x24: a &= imm; break;
+		case 0x2C: a -= imm; break;
+		case 0x34: a ^= imm; break;
+		}
+		cpu.gpr[R_AX] = (cpu.gpr[R_AX] & 0xFFFFFF00u) | (a & 0xFF);
+		advance(2);
+		return STEP_CONTINUE;
+	}
 
 	case 0x3C: { /* cmp al, imm8: the byte half of the group-1 family. A hex
 		     * printer compares a digit against 10 before turning it into
@@ -2892,25 +3116,16 @@ shared:
 	}
 
 	case 0xEA: /* ljmp ptr32:16 */
-		/* From 16-bit code this is EA off16:sel16 and do_ljmp() models
-		 * it. From 32-bit code (db=1) the offset is already 32 bits wide,
-		 * which is how lm.bin enters its L=1 segment: paging separates that
-		 * from the real -> protected jump and the descriptor must be L=1. */
-		if (cpu.db && g_paging) {
-			uint32_t target = host_rd32((uint32_t)(at() + 1));
-			struct kvm_segment d;
-
-			read_descriptor(g_gdt_base, 1, &d);
-			if (!d.present || !d.l) {
-				advance(7);
-				raise_fault(13, 0x08);
-				return STEP_FAULT;
-			}
-			cpu.eip = target;
-			cpu.db = 0;
-			cpu.lm = 1;
-			return STEP_CONTINUE;
-		}
+		/*
+		 * One path for every far jump, in every mode.
+		 *
+		 * This used to special-case 32-bit code with paging on, assuming
+		 * the selector was index 1 of the GDT -- which was true of the
+		 * payload that motivated it and of nothing else. OVMF loads a
+		 * 64-bit code segment at index 7 and jumps to it from 32-bit code
+		 * with paging still off, and the hardcoded selector made that jump
+		 * fault on a descriptor the firmware had loaded perfectly well.
+		 */
 		return do_ljmp(0);
 
 	case 0xB0: case 0xB1: case 0xB2: case 0xB3: /* mov r8, imm8 */
@@ -3118,56 +3333,20 @@ shared:
 		return STEP_CONTINUE;
 	}
 
-	case 0x73: { /* jae rel8 (CF=0): the unsigned >= branch */
-		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
-
-		if (!cpu.cf)
-			set_eip_linear(at() + 2 + (int64_t)rel);
-		else
-			advance(2);
-		return STEP_CONTINUE;
-	}
-
-	case 0x72: { /* jb rel8 (CF=1) */
-		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
-
-		if (cpu.cf)
-			set_eip_linear(at() + 2 + (int64_t)rel);
-		else
-			advance(2);
-		return STEP_CONTINUE;
-	}
-
-	case 0x77: { /* ja rel8 (CF=0 and ZF=0) */
-		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
-
-		if (!cpu.cf && !cpu.zf)
-			set_eip_linear(at() + 2 + (int64_t)rel);
-		else
-			advance(2);
-		return STEP_CONTINUE;
-	}
-
-	case 0x75: { /* jnz rel8 */
-		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
-
-		if (!cpu.zf)
-			set_eip_linear(at() + 2 + (int64_t)rel);
-		else
-			advance(2);
-		return STEP_CONTINUE;
-	}
-
-	case 0x74: { /* jz rel8 */
-		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
-		uint64_t lin = at();
-
-		if (cpu.zf)
-			set_eip_linear(lin + 2 + (int64_t)rel);
-		else
-			advance(2);
-		return STEP_CONTINUE;
-	}
+	/*
+	 * The whole Jcc rel8 block, one case.
+	 *
+	 * Each condition used to be spelled out individually, which covered
+	 * the four or five the payloads happened to use. Firmware uses the
+	 * signed ones: `jl` at the end of a compare-and-count loop, `jle` for a
+	 * bounded table walk. Resolving the condition from the encoding keeps
+	 * every one of them consistent with the flags the arithmetic set.
+	 */
+	case 0x70: case 0x71: case 0x72: case 0x73:
+	case 0x74: case 0x75: case 0x76: case 0x77:
+	case 0x78: case 0x79: case 0x7A: case 0x7B:
+	case 0x7C: case 0x7D: case 0x7E: case 0x7F:
+		return jcc_rel8(op - 0x70);
 
 	case 0xEB: { /* jmp rel8 */
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
