@@ -78,6 +78,14 @@ struct vm {
 int  vm_init(struct vm *vm);
 void vm_destroy(struct vm *vm);
 
+/*
+ * Choose the RAM size before vm_allocate_ram(). The default is VM_RAM_SIZE,
+ * which is the small machine our own payloads assume; a Linux kernel needs
+ * more, and the size has to be decided before KVM is told about the memory.
+ * Rounded up to a page here, so callers can pass a round MiB count.
+ */
+int  vm_set_ram_size(struct vm *vm, uint64_t bytes);
+
 int  vm_add_device(struct vm *vm, const struct device_ops *ops, void *data);
 
 /* Register RAM with KVM. Must be called after vm_init, before vm_start. */
@@ -112,6 +120,19 @@ int  vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip);
 
 /* Run until HLT or a fatal exit. Returns 0 on HLT, -1 on error. */
 int  vm_run(struct vm *vm);
+
+/*
+ * 64-bit entry state for a Linux kernel (see vm_setup_long_mode in vm.c).
+ *
+ * Sets CR0.PG|PE, CR4.PAE and EFER.LME, a flat 64-bit GDT at `gdt_gpa`, the
+ * segment caches the boot protocol requires (CS 0x10, DS/ES/SS 0x18),
+ * RIP = `rip`, CR3 = `page_table_gpa` and RSI = `boot_params_gpa`.
+ *
+ * The page tables and the GDT must already be in guest RAM; this function only
+ * points the CPU at them.
+ */
+int  vm_setup_long_mode(struct vm *vm, uint64_t rip, uint64_t boot_params_gpa,
+			uint64_t page_table_gpa, uint64_t gdt_gpa);
 
 /*
  * Guest-nanosecond clock.

@@ -22,6 +22,7 @@
 #include "pci.h"
 #include "debugport.h"
 #include "image.h"
+#include "linuxboot.h"
 #include "log.h"
 #include "serial.h"
 #include "vm.h"
@@ -38,6 +39,10 @@ static void usage(FILE *out, const char *argv0)
 		"  -g, --guest PATH      flat 16-bit guest binary, loaded at 0000:7C00\n"
 		"  -d, --disk PATH       boot image (512-byte MBR + payload) attached\n"
 		"                        as a virtio-blk disk and entered at 0x7C00\n"
+		"  -K, --kernel PATH     boot this bzImage with the Linux boot protocol\n"
+		"                        (64-bit entry, no firmware; needs /dev/kvm)\n"
+		"  -a, --append STRING   kernel command line (default: %s)\n"
+		"  -m, --mem MIB         guest RAM for --kernel, 16..1024 (default 128)\n"
 		"  -k, --keys STRING     scripted keystrokes for the virtio keyboard\n"
 		"  -b, --baud RATE       COM1 line rate; 0 (default) is unthrottled and\n"
 		"                        makes LSR.THRE read as a constant, any other\n"
@@ -49,7 +54,7 @@ static void usage(FILE *out, const char *argv0)
 		"\n"
 		"guest binaries drive the emulated 16550 on COM1 (0x3f8-0x3ff); the\n"
 		"VMM prints transmitted bytes to stdout. milestone %d.\n",
-		argv0, VMMON_MILESTONE);
+		argv0, LINUX_DEFAULT_CMDLINE, VMMON_MILESTONE);
 }
 
 static void print_version(void)
@@ -74,6 +79,242 @@ static int check_boot_image(const char *path, const void *data, size_t len)
 }
 
 /* Returns 0 on success, or an exit code. */
+/*
+ * Where things go in guest RAM for a Linux boot. All of these are below
+ * 0x100000 so they are inside the first megabyte the kernel expects to find
+ * a loader's leftovers in, and none of them overlap the kernel image itself
+ * (0x100000 and up) or our own boot images (0x7C00, 0x80000, which this path
+ * does not use).
+ */
+#define LINUX_BOOT_PARAMS_GPA  0x00007000u   /* one page for the zero page  */
+#define LINUX_PAGE_TABLE_GPA   0x00090000u   /* PML4+PDPT+PD, 3 pages      */
+#define LINUX_GDT_GPA          0x00095000u   /* 2 entries + null           */
+#define LINUX_STACK_GPA        0x00098000u   /* early stack, grows down    */
+
+/*
+ * Boot a bzImage.
+ *
+ * The order here is the protocol, not a preference:
+ *   1. parse the header, so we know where the payload goes and how big it is
+ *   2. create the VM, RAM, the 64-bit CPU model and the in-kernel irqchip,
+ *      the 8254 and a vCPU
+ *   3. copy the payload to its load address, then build the zero page, the
+ *      command line, the page tables and the GDT -- all of which describe
+ *      memory, so they come after the memory exists
+ *   4. point the vCPU at the kernel entry and run
+ *
+ * The firmware is gone: no BIOS, no UEFI, no option ROMs. Everything the
+ * kernel is told about the machine, it is told through the zero page or
+ * through CPUID, and everything it touches is either RAM or a KVM-emulated
+ * device. That is the whole claim this milestone is making.
+ */
+static int run_linux(const char *kernel_path, const char *cmdline,
+		     uint64_t ram_mb, int verbose)
+{
+	struct vm vm;
+	struct serial_dev serial;
+	struct debugport_dev debugport;
+	struct pci_host pci;
+	struct linux_kernel k;
+	struct linux_boot_params *params;
+	struct linux_e820_entry e820[LINUX_E820_MAX];
+	struct linux_e820_reserve reserved[3];
+	void *image = NULL;
+	size_t image_len = 0;
+	char err[256];
+	unsigned nreserved = 0, i;
+	int ne820;
+	int rc = VMMON_ERUNTIME;
+	uint64_t ram_size = ram_mb * 1024ULL * 1024ULL;
+
+	if (vm_init(&vm) < 0)
+		return VMMON_ERUNTIME;
+	vm.io_log_level = verbose >= 2 ? LOG_DEBUG : LOG_TRACE;
+
+	/* RAM has to match what we promise the kernel: 2 MiB is too little
+	 * for a modern kernel's init, and the zero page would fall outside it. */
+	vm_set_ram_size(&vm, ram_size);
+
+	if (vm_allocate_ram(&vm) < 0)
+		goto out_vm;
+
+	if (image_load_kernel_file(kernel_path, &image, &image_len) < 0)
+		goto out_vm;
+
+	if (linux_kernel_parse(&k, image, image_len, err, sizeof(err)) < 0) {
+		log_error("%s: %s", kernel_path, err);
+		goto out_image;
+	}
+	log_info("linux: boot protocol 2.%02x, setup %u bytes, payload %u bytes "
+		 "at 0x%x (init_size 0x%x)",
+		 k.protocol & 0xff, k.setup_size, k.payload_size,
+		 k.load_addr, k.init_size);
+
+	/*
+	 * The kernel is bigger than the RAM we just mapped, or the init region
+	 * runs past the end of it: refuse now rather than let the kernel
+	 * discover RAM that is not there.
+	 */
+	if ((uint64_t)k.load_addr + k.init_size > ram_size) {
+		log_error("linux: kernel needs 0x%llx bytes of RAM from 0x%x, "
+			  "but only %llu MiB is configured",
+			  (unsigned long long)k.init_size, k.load_addr,
+			  (unsigned long long)ram_mb);
+		goto out_image;
+	}
+	if (k.load_addr + k.payload_size > ram_size) {
+		log_error("linux: payload ends at 0x%llx, outside %llu MiB of RAM",
+			  (unsigned long long)(k.load_addr + k.payload_size),
+			  (unsigned long long)ram_mb);
+		goto out_image;
+	}
+
+	/*
+	 * The payload goes in before the CPU exists, because the CPU will
+	 * start executing from it and nothing may write there afterwards.
+	 */
+	if (vm_load_image(&vm, k.payload, k.payload_size, k.load_addr) < 0)
+		goto out_image;
+
+	/*
+	 * The ranges the loader itself occupies. These are subtracted from the
+	 * memory map, not marked reserved: a kernel may reuse reserved memory
+	 * for its own purposes, and our command line is not something it may
+	 * reuse.
+	 */
+	reserved[nreserved].addr = LINUX_BOOT_PARAMS_GPA;
+	reserved[nreserved].size = LINUX_BOOT_PARAMS_SIZE;
+	nreserved++;
+	reserved[nreserved].addr = LINUX_CMDLINE_GPA;
+	reserved[nreserved].size = LINUX_CMDLINE_MAX;
+	nreserved++;
+	reserved[nreserved].addr = LINUX_PAGE_TABLE_GPA;
+	reserved[nreserved].size = 0x10000;
+	nreserved++;
+
+	ne820 = linux_build_e820(e820, LINUX_E820_MAX, ram_size, reserved,
+				 nreserved);
+	if (ne820 < 0) {
+		log_error("linux: could not build an E820 map");
+		goto out_image;
+	}
+
+	/*
+	 * The zero page. It is built in a host buffer first so the bytes that
+	 * go into guest RAM are exactly the bytes the log describes -- a struct
+	 * written field by field straight into mmap'd guest memory is very
+	 * hard to diff against the protocol.
+	 */
+	params = calloc(1, LINUX_BOOT_PARAMS_SIZE);
+	if (params == NULL)
+		goto out_image;
+	if (linux_build_boot_params(params, &k, cmdline, LINUX_CMDLINE_GPA,
+				    e820, (unsigned)ne820, reserved,
+				    nreserved) < 0) {
+		log_error("linux: could not build boot_params");
+		free(params);
+		goto out_image;
+	}
+	if (vm_load_image(&vm, params, LINUX_BOOT_PARAMS_SIZE,
+			  LINUX_BOOT_PARAMS_GPA) < 0) {
+		free(params);
+		goto out_image;
+	}
+	free(params);
+
+	{
+		char line[LINUX_CMDLINE_MAX];
+
+		if (linux_cmdline_copy(line, sizeof(line), cmdline) < 0 ||
+		    vm_load_image(&vm, line, sizeof(line),
+				  LINUX_CMDLINE_GPA) < 0) {
+			log_error("linux: could not place the command line");
+			goto out_image;
+		}
+		log_info("linux: command line: %s", cmdline);
+	}
+
+	for (i = 0; i < (unsigned)ne820; i++)
+		log_info("linux: e820[%u] 0x%08llx + 0x%08llx type %u",
+			 i, (unsigned long long)e820[i].addr,
+			 (unsigned long long)e820[i].size, e820[i].type);
+
+	if (kvm_ident_map_guest(&vm.kvmvm, vm.ram, vm.ram_size,
+				LINUX_PAGE_TABLE_GPA) < 0) {
+		log_error("%s", kvm_last_error());
+		goto out_image;
+	}
+
+	if (vm_add_device(&vm, &serial_ops, &serial) < 0)
+		goto out_image;
+	serial_set_baud(&serial, 0);
+	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
+		goto out_image;
+
+	/*
+	 * The firmware we are not running would have left a PCI bus behind.
+	 * Linux probes it and copes with an empty one, but an absent host
+	 * bridge means every config access reads 0xFF, which the kernel already
+	 * handles -- so the bridge is optional and stays out of the way unless
+	 * a device is actually attached to it.
+	 */
+	pci_host_init(&pci);
+	if (vm_add_device(&vm, &pci_host_ops, &pci) < 0)
+		goto out_image;
+	vm.pci = &pci;
+
+	/*
+	 * The interrupt controller, the timer and the CPU model. All three
+	 * come from KVM rather than from this VMM: KVM's in-kernel irqchip is
+	 * the 8259 pair plus the APIC, and KVM_CREATE_PIT2 is the 8254. Linux
+	 * programs the PIT for its timekeeping and waits for the IRQ through
+	 * the PIC inside the first second of boot; without these it prints
+	 * nothing at all after the decompressor.
+	 */
+	if (kvm_system_cap(&vm.kvm, KVM_CAP_IRQCHIP) != 1) {
+		log_error("this KVM has no in-kernel irqchip "
+			  "(KVM_CAP_IRQCHIP): Linux cannot boot without a PIC");
+		goto out_image;
+	}
+	if (kvm_vm_create_irqchip(&vm.kvmvm) < 0) {
+		log_error("%s", kvm_last_error());
+		goto out_image;
+	}
+	if (kvm_system_cap(&vm.kvm, KVM_CAP_PIT2) != 1) {
+		log_error("this KVM has no KVM_CREATE_PIT2: Linux needs the 8254");
+		goto out_image;
+	}
+	if (kvm_vm_create_pit2(&vm.kvmvm, 0) < 0) {
+		log_error("%s", kvm_last_error());
+		goto out_image;
+	}
+
+	if (kvm_vcpu_set_cpuid(&vm.kvm, &vm.vcpu, 32) < 0) {
+		log_error("%s", kvm_last_error());
+		goto out_image;
+	}
+
+	/*
+	 * The 64-bit entry point: the payload's start plus 0x200. That offset
+	 * is fixed by the protocol (the legacy BIOS entry is at +0, the 64-bit
+	 * one at +0x200) and is not something the header can change.
+	 */
+	if (vm_setup_long_mode(&vm, (uint64_t)k.load_addr + 0x200,
+			       LINUX_BOOT_PARAMS_GPA, LINUX_PAGE_TABLE_GPA,
+			       LINUX_GDT_GPA) < 0)
+		goto out_image;
+
+	if (vm_run(&vm) < 0)
+		goto out_image;
+
+	rc = VMMON_OK;
+out_image:
+	image_free(image, image_len);
+out_vm:
+	vm_destroy(&vm);
+	return rc;
+}
+
 static int run_guest(const char *path, const char *disk, int verbose,
 		     const char *keys, unsigned baud)
 {
@@ -228,6 +469,9 @@ int main(int argc, char **argv)
 	const char *guest = NULL;
 	const char *disk = NULL;
 	const char *keys = NULL;
+	const char *kernel = NULL;
+	const char *append = NULL;
+	uint64_t mem_mb = 128;
 	unsigned baud = 0;
 	int verbose = 0;
 	int quiet = 0;
@@ -261,6 +505,42 @@ int main(int argc, char **argv)
 		}
 		if (strncmp(arg, "--guest=", 8) == 0) {
 			guest = arg + 8;
+			continue;
+		}
+		if (strcmp(arg, "-K") == 0 || strcmp(arg, "--kernel") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a path", arg);
+				return VMMON_EUSAGE;
+			}
+			kernel = argv[++i];
+			continue;
+		}
+		if (strncmp(arg, "--kernel=", 9) == 0) {
+			kernel = arg + 9;
+			continue;
+		}
+		if (strcmp(arg, "-a") == 0 || strcmp(arg, "--append") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a command line", arg);
+				return VMMON_EUSAGE;
+			}
+			append = argv[++i];
+			continue;
+		}
+		if (strncmp(arg, "--append=", 9) == 0) {
+			append = arg + 9;
+			continue;
+		}
+		if (strcmp(arg, "-m") == 0 || strcmp(arg, "--mem") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a size in MiB", arg);
+				return VMMON_EUSAGE;
+			}
+			mem_mb = strtoull(argv[++i], NULL, 10);
+			continue;
+		}
+		if (strncmp(arg, "--mem=", 6) == 0) {
+			mem_mb = strtoull(arg + 6, NULL, 10);
 			continue;
 		}
 		if (strcmp(arg, "-d") == 0 || strcmp(arg, "--disk") == 0) {
@@ -325,6 +605,23 @@ int main(int argc, char **argv)
 	/* -d alone still needs an entry stub: the MBR of the very same image. */
 	if (guest == NULL && disk != NULL)
 		guest = disk;
+
+	/* A bzImage is not a boot sector: it gets its own path through the
+	 * boot protocol, not the real-mode entry. */
+	if (kernel != NULL) {
+		if (guest != NULL || disk != NULL) {
+			log_error("--kernel boots a bzImage and takes no "
+				  "-g/-d; they are different boot paths");
+			return VMMON_EUSAGE;
+		}
+		if (mem_mb < 16 || mem_mb > 1024) {
+			log_error("--mem must be between 16 and 1024 MiB "
+				  "(got %llu)", (unsigned long long)mem_mb);
+			return VMMON_EUSAGE;
+		}
+		return run_linux(kernel, append != NULL ? append :
+				 LINUX_DEFAULT_CMDLINE, mem_mb, verbose);
+	}
 
 	if (guest == NULL) {
 		log_info("%s %s (milestone %d) - no guest given, nothing to run",

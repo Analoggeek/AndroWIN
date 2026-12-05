@@ -141,21 +141,35 @@ int vm_add_device(struct vm *vm, const struct device_ops *ops, void *data)
 	return 0;
 }
 
-int vm_allocate_ram(struct vm *vm)
+static size_t page_size(void)
 {
-	long page;
+	long page = sysconf(_SC_PAGESIZE);
+
+	return page > 0 ? (size_t)page : 4096u;
+}
+
+int vm_set_ram_size(struct vm *vm, uint64_t bytes)
+{
+	size_t page;
 
 	if (vm == NULL)
 		return -1;
+	page = page_size();
+	/* Round up rather than reject: a caller asking for 128 MiB means "at
+	 * least 128 MiB", and every consumer below reads vm->ram_size. */
+	vm->ram_size = (size_t)((bytes + page - 1) & ~(uint64_t)(page - 1));
+	return vm->ram_size > 0 ? 0 : -1;
+}
 
-	page = sysconf(_SC_PAGESIZE);
-	if (page <= 0)
-		page = 4096;
+int vm_allocate_ram(struct vm *vm)
+{
+	if (vm == NULL)
+		return -1;
 
-	vm->ram_size = VM_RAM_SIZE;
-	if (vm->ram_size % (size_t)page != 0)
-		vm->ram_size = VM_RAM_SIZE + (size_t)page -
-			       (VM_RAM_SIZE % (size_t)page);
+	/* vm_set_ram_size() may have chosen a size; otherwise default. */
+	if (vm->ram_size == 0)
+		if (vm_set_ram_size(vm, VM_RAM_SIZE) < 0)
+			return -1;
 
 	vm->ram = mmap(NULL, vm->ram_size, PROT_READ | PROT_WRITE,
 		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -281,6 +295,155 @@ static void vm_set_seg(struct kvm_segment *s, uint16_t selector, uint8_t type)
 	s->g = 0;    /* byte granularity */
 	s->avl = 0;
 	s->unusable = 0;
+}
+
+/*
+ * Long-mode (64-bit) entry state, for the Linux boot protocol.
+ *
+ * Linux's 64-bit entry contract (Documentation/arch/x86/boot.rst, "64-bit Boot
+ * Protocol") is short and unforgiving:
+ *
+ *   - CPU in 64-bit mode with paging enabled and an identity map covering the
+ *     kernel, the zero page and the command line
+ *   - a GDT with __BOOT_CS = 0x10 (4 GiB flat, execute/read, L=1) and
+ *     __BOOT_DS = 0x18 (4 GiB flat, read/write)
+ *   - CS = 0x10, DS = ES = SS = 0x18, interrupts disabled
+ *   - %rsi = physical address of struct boot_params
+ *   - %rbp = %rdi = %rbx = 0
+ *
+ * The GDT is the subtle part: KVM wants every segment register to have a
+ * descriptor behind it, so the six descriptors live in guest RAM at
+ * `gdt_gpa` and GDTR points there. The segment *caches* are then set up to
+ * match, because that is what the CPU actually uses until the kernel reloads
+ * them -- and Linux reads them before it does.
+ *
+ * No IDT: the kernel installs its own before it can take a fault, and until
+ * then an interrupt would be fatal anyway (interrupts are disabled, and there
+ * is nothing that can raise a fault we could survive here).
+ */
+static void vm_set_long_seg(struct kvm_segment *s, uint16_t selector,
+			    uint64_t base, uint32_t limit, uint8_t type,
+			    int code)
+{
+	s->selector = selector;
+	s->base = base;
+	s->limit = limit;
+	s->type = type;
+	s->present = 1;
+	s->dpl = 0;
+	s->db = 0;      /* 64-bit code uses L, data segments ignore D */
+	s->s = 1;
+	s->l = code ? 1 : 0;
+	s->g = 1;       /* 4 KiB granularity: limit 0xFFFFF = 4 GiB */
+	s->avl = 0;
+	s->unusable = 0;
+}
+
+int vm_setup_long_mode(struct vm *vm, uint64_t rip, uint64_t boot_params_gpa,
+		       uint64_t page_table_gpa, uint64_t gdt_gpa)
+{
+	struct kvm_sregs sregs;
+	struct kvm_regs regs;
+	uint64_t *gdt;
+	unsigned i;
+
+	if (vm == NULL || vm->ram == NULL)
+		return -1;
+	if (gdt_gpa + 8 * 3 > vm->ram_size)
+		return -1;
+
+	/*
+	 * The GDT itself. Entry 0 is the null descriptor the CPU requires;
+	 * 0x10 is the code segment (P=1, DPL=0, S=1, type 0xA execute/read,
+	 * L=1, G=1, limit 0xFFFFF) and 0x18 the data segment (type 0x2). The
+	 * encodings are spelled out rather than built from a helper because
+	 * these two values are quoted in the boot protocol and a wrong bit here
+	 * is a triple fault with no message.
+	 */
+	gdt = (uint64_t *)((uint8_t *)vm->ram + gdt_gpa);
+	for (i = 0; i < 3; i++)
+		gdt[i] = 0;
+	gdt[1] = 0x00AF9A000000FFFFULL;  /* 0x10: code, L=1, DPL=0, 4 GiB */
+	gdt[2] = 0x00CF92000000FFFFULL;  /* 0x18: data, DPL=0, 4 GiB       */
+
+	if (kvm_vcpu_get_sregs(&vm->vcpu, &sregs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	sregs.cs = (struct kvm_segment){ 0 };
+	sregs.ds = (struct kvm_segment){ 0 };
+	sregs.es = (struct kvm_segment){ 0 };
+	sregs.fs = (struct kvm_segment){ 0 };
+	sregs.gs = (struct kvm_segment){ 0 };
+	sregs.ss = (struct kvm_segment){ 0 };
+	sregs.tr = (struct kvm_segment){ 0 };
+	sregs.ldt = (struct kvm_segment){ 0 };
+	sregs.tr.unusable = 1;
+	sregs.ldt.unusable = 1;
+	/* A long-mode segment with an empty selector must be marked unusable,
+	 * not merely limit 0: KVM rejects a "present" descriptor with selector
+	 * 0 and the guest would fault on the first FS/GS access. */
+	sregs.fs.unusable = 1;
+	sregs.gs.unusable = 1;
+
+	vm_set_long_seg(&sregs.cs, 0x10, 0, 0xFFFFF, 0xA, 1);
+	vm_set_long_seg(&sregs.ds, 0x18, 0, 0xFFFFF, 0x2, 0);
+	vm_set_long_seg(&sregs.es, 0x18, 0, 0xFFFFF, 0x2, 0);
+	vm_set_long_seg(&sregs.ss, 0x18, 0, 0xFFFFF, 0x2, 0);
+	sregs.fs = sregs.ds;
+	sregs.gs = sregs.ds;
+
+	sregs.gdt.base = gdt_gpa;
+	sregs.gdt.limit = 8 * 3 - 1;
+
+	sregs.idt.base = 0;
+	sregs.idt.limit = 0;
+
+	/*
+	 * Paging and long mode. CR0.PG must be set *with* EFER.LME and CR4.PAE
+	 * already in place: setting PG alone gives a 32-bit page walk, setting
+	 * LME alone does nothing. This is the same order our own lm.bin guest
+	 * uses, and the order the architecture requires.
+	 *
+	 * EFER.SCE (syscall enable) and EFER.NXE are left at 0: Linux enables
+	 * NX itself once it has its own page tables, and a SYSCALL before that
+	 * would land in a kernel that has not set STAR/LSTAR.
+	 */
+	sregs.cr3 = page_table_gpa;
+	sregs.cr4 = 0x20;               /* CR4.PAE */
+	sregs.cr0 = 0x80000001ULL;      /* CR0.PG | CR0.PE */
+	sregs.efer = 0x100;             /* EFER.LME */
+	if (kvm_vcpu_set_sregs(&vm->vcpu, &sregs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	memset(&regs, 0, sizeof(regs));
+	regs.rflags = 0x2;              /* interrupts disabled, reserved bit */
+	regs.rip = rip;
+	regs.rsp = (uint64_t)vm->ram_size;   /* a stack the kernel can use early */
+	/*
+	 * The handoff registers. %rsi is the only one the protocol requires;
+	 * the other two are explicitly required to be zero, and a kernel that
+	 * finds junk there takes a different boot path (they are inherited from
+	 * the real-mode stub's calling convention).
+	 */
+	regs.rsi = boot_params_gpa;
+	regs.rbp = 0;
+	regs.rdi = 0;
+	regs.rbx = 0;
+	if (kvm_vcpu_set_regs(&vm->vcpu, &regs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	log_debug("vm: vCPU entering Linux at 0x%llx in 64-bit mode, "
+		  "boot_params=0x%llx cr3=0x%llx",
+		  (unsigned long long)rip,
+		  (unsigned long long)boot_params_gpa,
+		  (unsigned long long)page_table_gpa);
+	return 0;
 }
 
 /*

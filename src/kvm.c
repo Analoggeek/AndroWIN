@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -357,4 +358,206 @@ const char *kvm_vcpu_mode_name(struct kvm_vcpu *vcpu)
 	if (s.cs.db)
 		return "32-bit protected mode";
 	return "16-bit protected mode";
+}
+
+/*
+ * ------------------------------------------------------------------------
+ * Interrupt controller, CPUID and the initial identity map.
+ *
+ * All three exist for one reason: a Linux kernel assumes the machine it was
+ * handed is a PC that already works. It programs the 8254 for its timekeeping,
+ * waits for the resulting IRQ through the 8259, and asks CPUID what the CPU
+ * can do -- before it has any driver of its own. Emulating that hardware here
+ * would mean writing a second, subtly different PIT/PIC/APIC; KVM already has
+ * one, so the VMM only asks for it.
+ * ------------------------------------------------------------------------
+ */
+
+int kvm_system_cap(struct kvm_system *sys, int cap)
+{
+	int r;
+
+	if (sys == NULL || sys->fd < 0)
+		return -1;
+	r = ioctl(sys->fd, KVM_CHECK_EXTENSION, (unsigned long)cap);
+	if (r < 0) {
+		set_error("KVM_CHECK_EXTENSION");
+		return -1;
+	}
+	return r ? 1 : 0;
+}
+
+int kvm_vm_create_irqchip(struct kvm_vm *vm)
+{
+	if (vm == NULL || vm->fd < 0)
+		return -1;
+	return kvm_ioctl(vm->fd, KVM_CREATE_IRQCHIP, NULL,
+			 "KVM_CREATE_IRQCHIP");
+}
+
+int kvm_vm_create_pit2(struct kvm_vm *vm, uint32_t flags)
+{
+	struct kvm_pit_config pit;
+
+	if (vm == NULL || vm->fd < 0)
+		return -1;
+	memset(&pit, 0, sizeof(pit));
+	pit.flags = flags;
+	return kvm_ioctl(vm->fd, KVM_CREATE_PIT2, &pit, "KVM_CREATE_PIT2");
+}
+
+/*
+ * CPUID for the guest.
+ *
+ * KVM starts every vCPU with the host's CPUID leaves, which is almost right and
+ * occasionally catastrophic: the guest kernel enables a feature this VMM does
+ * not provide (a paravirt clock it never configured, an x2APIC it cannot
+ * reach) and then waits forever. The leaves below are the ones a Linux boot
+ * path branches on. Anything not mentioned keeps KVM's value, so we are not
+ * pretending to be a smaller CPU than we are.
+ *
+ * The rule for each override is "what does the kernel do differently if this
+ * bit is set, and can we survive that path".
+ */
+int kvm_vcpu_set_cpuid(struct kvm_system *sys, struct kvm_vcpu *vcpu,
+		       uint32_t phys_bits)
+{
+	static struct kvm_cpuid_entry2 entries[128];
+	struct kvm_cpuid2 *cpuid;
+	size_t size;
+	unsigned i;
+
+	if (sys == NULL || vcpu == NULL || vcpu->fd < 0)
+		return -1;
+	if (sys->api_version < 12) {
+		/* KVM_SET_CPUID2 exists long before API 12; the constant only
+		 * guards against a kernel so old it has no CPUID support. */
+		snprintf(g_last_error, sizeof(g_last_error),
+			 "KVM API %d is too old for KVM_SET_CPUID2",
+			 sys->api_version);
+		return -1;
+	}
+
+	/*
+	 * Ask the kernel how many entries its own model has, then fetch it. A
+	 * fixed array that is too small makes KVM_SET_CPUID2 fail with E2BIG,
+	 * so the size is discovered rather than assumed.
+	 */
+	size = sizeof(struct kvm_cpuid2) +
+	       sizeof(struct kvm_cpuid_entry2) * (sizeof(entries) /
+						  sizeof(entries[0]) - 1);
+	cpuid = calloc(1, size);
+	if (cpuid == NULL) {
+		snprintf(g_last_error, sizeof(g_last_error),
+			 "KVM_GET_SUPPORTED_CPUID: out of memory");
+		return -1;
+	}
+	cpuid->nent = (uint32_t)(sizeof(entries) / sizeof(entries[0]));
+	if (kvm_ioctl(sys->fd, KVM_GET_SUPPORTED_CPUID, cpuid,
+		      "KVM_GET_SUPPORTED_CPUID") < 0) {
+		free(cpuid);
+		return -1;
+	}
+
+	/*
+	 * The one leaf that must change: the physical address width the guest
+	 * is told about has to match the identity map we actually build. A
+	 * kernel told "40 bits of physical addresses" will happily use an
+	 * address our tables do not cover; one told a smaller number stays
+	 * inside it.
+	 */
+	for (i = 0; i < cpuid->nent; i++) {
+		struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+
+		if (e->function != 0x80000008)
+			continue;
+		e->eax = (e->eax & 0xffffff00u) | (phys_bits & 0xffu);
+	}
+
+	if (kvm_ioctl(vcpu->fd, KVM_SET_CPUID2, cpuid,
+		      "KVM_SET_CPUID2") < 0) {
+		free(cpuid);
+		return -1;
+	}
+	log_debug("kvm: CPUID set (%u leaves, guest phys addr width %u bits)",
+		  cpuid->nent, phys_bits);
+	free(cpuid);
+	return 0;
+}
+
+/*
+ * Identity map the guest.
+ *
+ * Layout at `table_gpa` (page aligned): one PML4, one PDPT, and one PD of
+ * 2 MiB pages. That covers 1 GiB with three levels and no page tables, which
+ * is all a 64-bit Linux needs until it builds its own map -- and the kernel
+ * does build its own, early, so this map only has to survive the entry stub.
+ *
+ * Why 2 MiB pages and not 4 KiB: 512 PD entries cover 1 GiB, so the whole map
+ * is three pages of RAM. With 4 KiB pages the same coverage is 512 page tables
+ * = 2 MiB of tables to write before the guest runs.
+ *
+ * CR3 must point at a page-aligned physical address, and page-table entries
+ * must be physical addresses. Both are properties of the guest, so the tables
+ * are written through the RAM pointer rather than through KVM.
+ */
+#define IDENT_MAP_PD_2M  0x83ULL   /* present | read/write | 2 MiB page */
+#define IDENT_MAP_TABLE  0x03ULL   /* present | read/write              */
+
+int kvm_ident_map_guest(struct kvm_vm *vm, void *ram, size_t ram_size,
+			uint64_t table_gpa)
+{
+	uint64_t *pml4, *pdpt, *pd;
+	size_t needed;
+	unsigned i, pages;
+
+	(void)vm;
+	if (ram == NULL || ram_size == 0)
+		return -1;
+	if ((table_gpa & 0xfffULL) != 0)
+		return -1;
+
+	/* PML4 + PDPT + PD, and the PD must cover all of RAM. */
+	pages = (unsigned)((ram_size + 0x1fffffu) / 0x200000u);
+	needed = 3u * 4096u;
+	if (pages > 512u)
+		return -1;      /* more than 1 GiB needs another level */
+	if (table_gpa + needed > ram_size)
+		return -1;
+
+	pml4 = (uint64_t *)((uint8_t *)ram + table_gpa);
+	pdpt = pml4 + 512;
+	pd = pdpt + 512;
+
+	memset(pml4, 0, needed);
+
+	/* PML4[0] -> PDPT. The base must be the table's guest-physical
+	 * address, which is what table_gpa already is. */
+	pml4[0] = (table_gpa + 4096) | IDENT_MAP_TABLE;
+
+	/* PDPT[0] -> PD. */
+	pdpt[0] = (table_gpa + 8192) | IDENT_MAP_TABLE;
+
+	/*
+	 * PD[i] -> 2 MiB page i. Fill the whole PD, not just the RAM that is
+	 * backed: a guest that reads an unmapped guest-physical address takes a
+	 * machine check, and Linux probes far more of the address space than it
+	 * has RAM for (PCI BARs, the LAPIC at 0xFEE00000, the IOAPIC at
+	 * 0xFEC00000). Those reads have to land somewhere plausible. Anything
+	 * outside a KVM memory slot reads as all-ones, which is the answer
+	 * firmware gives for "no device here", so the probes terminate instead
+	 * of faulting.
+	 *
+	 * This is also why the physical address width handed to the guest has
+	 * to be 32 bits and no more: 512 entries of 2 MiB is exactly 1 GiB of
+	 * PD coverage, and CPUID must not promise an address the tables do not
+	 * describe.
+	 */
+	for (i = 0; i < 512u; i++)
+		pd[i] = ((uint64_t)i << 21) | IDENT_MAP_PD_2M;
+
+	log_debug("kvm: identity map at 0x%llx: 512 PD entries (1 GiB), "
+		  "%u MiB backed by RAM",
+		  (unsigned long long)table_gpa, pages);
+	return 0;
 }

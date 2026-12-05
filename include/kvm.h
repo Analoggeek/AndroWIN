@@ -108,6 +108,63 @@ int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,
 /* Name of the mode the vCPU is currently in, for logs. Never NULL. */
 const char *kvm_vcpu_mode_name(struct kvm_vcpu *vcpu);
 
+/*
+ * Interrupt controller: ask KVM to provide it.
+ *
+ * A PC has an 8259 pair, an 8254 PIT and a local APIC. Writing our own would
+ * be a second, subtly different implementation of hardware KVM already
+ * emulates correctly (including the in-kernel irqchip splitting incoming
+ * interrupts between the local APIC and the legacy PIC). So the VMM creates
+ * them and stays out of the way:
+ *
+ *   KVM_CREATE_IRQCHIP  - the in-kernel PIC/IOAPIC/local APIC. Without this
+ *                         the guest PIC never sees an IRQ and Linux hangs
+ *                         waiting for the timer.
+ *   KVM_CREATE_PIT2     - the in-kernel 8254. The vCPU must exist first, so
+ *                         vm.c calls this after the vCPU is created.
+ *
+ * Both are checked against KVM_CHECK_EXTENSION first so a host without them
+ * produces "this host cannot boot Linux" rather than a raw ENOTTY.
+ */
+int kvm_vm_create_irqchip(struct kvm_vm *vm);
+
+/* 8254 PIT in the kernel. `flags` may be 0; KVM_PIT_SPEAKER_DUMMY is the only
+ * defined bit and we do not want it. */
+int kvm_vm_create_pit2(struct kvm_vm *vm, uint32_t flags);
+
+/* Does this KVM have `cap` (a KVM_CAP_* number)? 1 yes, 0 no, -1 error. */
+int kvm_system_cap(struct kvm_system *sys, int cap);
+
+/*
+ * The CPUID the guest will see.
+ *
+ * Why not leave it to KVM: KVM's default CPUID model is "whatever the host
+ * CPU has", and a Linux kernel asks for features it finds there. On a host
+ * with an unusual-but-enabled extension, or with x2APIC, or with a
+ * hypervisor leaf that says something confusing, the kernel takes a path the
+ * VMM does not provide and hangs or faults. Pinning the leaves we care about
+ * is how every real VMM boots kernels reliably.
+ *
+ * This sets only what the boot path needs and leaves the rest at KVM's
+ * defaults, so features we do not understand stay as the host reports them.
+ */
+int kvm_vcpu_set_cpuid(struct kvm_system *sys, struct kvm_vcpu *vcpu,
+		       uint32_t phys_bits);
+
+/*
+ * Identity-map every page of guest RAM, plus the first megabyte of MMIO above
+ * it, into CR3. Linux's early boot runs with paging exactly as the loader left
+ * it until it builds its own tables, and it touches the zero page, the command
+ * line and the initrd during that window -- so all of guest RAM has to be
+ * mapped, not just the kernel image.
+ *
+ * The tables are written into guest RAM at `table_gpa` and use 2 MiB pages
+ * (no page-table level), which is the smallest correct identity map for
+ * anything up to 1 GiB. Returns 0 on success.
+ */
+int kvm_ident_map_guest(struct kvm_vm *vm, void *ram, size_t ram_size,
+			uint64_t table_gpa);
+
 /* Human-readable reason the last kvm.c call failed (never NULL). */
 const char *kvm_last_error(void);
 

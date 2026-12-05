@@ -73,6 +73,8 @@ static uint64_t g_region_gpa;
 
 static struct kvm_run *g_run;
 static struct kvm_regs g_regs;
+/* Physical address width the VMM installed via KVM_SET_CPUID2. */
+static unsigned g_cpuid_phys_bits;
 static struct kvm_sregs g_sregs;
 static int g_have_regs;
 
@@ -2361,6 +2363,123 @@ void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 
 /* ==================================================================== ioctl */
 
+/*
+ * CPUID. The VMM's model is: ask the kernel for its leaves, rewrite the
+ * physical-address-width field of 0x80000008, then install the result. The shim
+ * has to supply a plausible model or that path is never exercised; the values
+ * below are the ones a 64-bit KVM guest needs to get past early boot (long mode,
+ * TSC, APIC, no XSAVE-dependent state).
+ */
+#define FAKE_CPUID_MAX 32
+
+static int fake_supported_cpuid(struct kvm_cpuid2 *cpuid)
+{
+	struct kvm_cpuid_entry2 *e;
+	unsigned n;
+
+	if (cpuid == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (cpuid->nent < FAKE_CPUID_MAX) {
+		cpuid->nent = FAKE_CPUID_MAX;
+		errno = E2BIG;
+		return -1;
+	}
+
+	n = 0;
+	e = &cpuid->entries[n++];
+	e->function = 0x00000000;
+	e->eax = 0x0000000d;          /* max basic leaf            */
+	e->ebx = 0x756e6547;          /* "Genu"                    */
+	e->ecx = 0x6c65746e;          /* "ntel"                    */
+	e->edx = 0x49656e69;          /* "ineI"                    */
+
+	e = &cpuid->entries[n++];
+	e->function = 0x00000001;
+	e->eax = 0x000306f2;          /* family 6, model 6f        */
+	e->ebx = 0x00000800;          /* 8 logical CPUs per package */
+	e->ecx = 0x00000201;          /* SSE3, SSE4.1 fields only  */
+	e->edx = 0x078bfbff;          /* FPU TSC MSR PAE CX8 APIC  */
+
+	e = &cpuid->entries[n++];
+	e->function = 0x00000007;
+	e->index = 0;
+	e->eax = 0x00000000;
+	e->ebx = 0x00000000;
+	e->ecx = 0x00000000;
+	e->edx = 0x00000000;
+
+	e = &cpuid->entries[n++];
+	e->function = 0x0000000a;
+	e->eax = 0x07300403;          /* architectural PMU         */
+
+	e = &cpuid->entries[n++];
+	e->function = 0x0000000b;
+	e->index = 0;
+	e->eax = 0x00000001;
+	e->ebx = 0x00000002;
+	e->ecx = 0x00000100;
+	e->edx = 0x00000000;
+
+	e = &cpuid->entries[n++];
+	e->function = 0x0000000d;
+	e->index = 0;
+	e->eax = 0x00000007;
+	e->ebx = 0x00000000;
+	e->ecx = 0x00000000;
+	e->edx = 0x00000000;
+
+	e = &cpuid->entries[n++];
+	e->function = 0x80000000;
+	e->eax = 0x80000008;          /* max extended leaf         */
+
+	e = &cpuid->entries[n++];
+	e->function = 0x80000001;
+	e->eax = 0x00000000;
+	e->ebx = 0x00000000;
+	e->ecx = 0x00000021;          /* LAHF/SAHF, LZCNT          */
+	e->edx = 0x2c100800;          /* SYSCALL NX LM RDTSCP      */
+
+	e = &cpuid->entries[n++];
+	e->function = 0x80000008;
+	e->eax = 0x00003028;          /* 40-bit phys, 48-bit virt  */
+	e->ebx = 0x00000000;
+	e->ecx = 0x00000000;
+	e->edx = 0x00000000;
+
+	cpuid->nent = n;
+	return 0;
+}
+
+static int fake_set_cpuid2(struct kvm_cpuid2 *cpuid)
+{
+	unsigned i;
+
+	if (cpuid == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	/*
+	 * Refuse what KVM would refuse: an empty or oversized model. The VMM must
+	 * also have patched 0x80000008 to a width it actually maps, so record it
+	 * for the trace -- a wrong value here is a guest that walks off the map.
+	 */
+	if (cpuid->nent == 0 || cpuid->nent > 128) {
+		errno = EINVAL;
+		return -1;
+	}
+	for (i = 0; i < cpuid->nent; i++) {
+		if (cpuid->entries[i].function == 0x80000008) {
+			g_cpuid_phys_bits = cpuid->entries[i].eax & 0xff;
+			fprintf(stderr, "fakekvm: KVM_SET_CPUID2: phys addr width %u bits"
+				" (%u leaves)\n", g_cpuid_phys_bits, cpuid->nent);
+			break;
+		}
+	}
+	return 0;
+}
+
 static int fake_ioctl(int fd, unsigned long req, void *arg)
 {
 	if (fd == FAKE_SYS_FD) {
@@ -2369,6 +2488,24 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			return KVM_API_VERSION;
 		case KVM_CREATE_VM:
 			return FAKE_VM_FD;
+		case KVM_GET_SUPPORTED_CPUID:
+			return fake_supported_cpuid(arg);
+		case KVM_CHECK_EXTENSION:
+			/*
+			 * Answer "yes" for the pieces the Linux boot path requires, so the
+			 * VMM's own sequencing (capability probe, then the ioctl) is
+			 * exercised instead of short-circuiting on the first probe. The
+			 * shim cannot run 64-bit kernel code, so this only gets us as far
+			 * as KVM_RUN -- which is the point: everything before it is ours.
+			 */
+			switch ((unsigned int)(uintptr_t)arg) {
+			case KVM_CAP_IRQCHIP:
+			case KVM_CAP_PIT2:
+			case KVM_CAP_SET_IDENTITY_MAP_ADDR:
+				return 1;
+			default:
+				return 0;
+			}
 		default:
 			errno = ENOTTY;
 			return -1;
@@ -2377,6 +2514,22 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 
 	if (fd == FAKE_VM_FD) {
 		switch (req) {
+		case KVM_CREATE_IRQCHIP:
+			/* No state to keep: KVM owns the PIC/IOAPIC, and the shim is
+			 * only pretending one exists. Accepting is honest here because
+			 * nothing downstream in the shim depends on it. */
+			return 0;
+		case KVM_CREATE_PIT2: {
+			struct kvm_pit_config *cfg = arg;
+
+			if (cfg == NULL) {
+				errno = EINVAL;
+				return -1;
+			}
+			return 0;
+		}
+		case KVM_SET_IDENTITY_MAP_ADDR:
+			return 0;
 		case KVM_CREATE_VCPU:
 			return FAKE_VCPU_FD;
 		case KVM_SET_USER_MEMORY_REGION: {
@@ -2400,6 +2553,8 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 
 	if (fd == FAKE_VCPU_FD) {
 		switch (req) {
+		case KVM_SET_CPUID2:
+			return fake_set_cpuid2(arg);
 		case KVM_GET_VCPU_MMAP_SIZE:
 			return (int)MAX_RUN_PAGE;
 		case KVM_GET_REGS:

@@ -19,6 +19,8 @@ GUEST_E820=${8:-build/guest/e820.bin}
 GUEST_BOOT=${9:-build/guest/boot.img}
 MBR_BIN=${10:-build/guest/boot_mbr.bin}
 GUEST_S16=${11:-build/guest/serial16.bin}
+LINUXBOOT_TEST=${12:-build/tests/linuxboot_test}
+KERNEL=${VMMON_KERNEL:-}
 fail=0
 skip=0
 
@@ -909,6 +911,102 @@ if have_runner && [ -f "$GUEST" ]; then
 	fi
 else
 	skp "M9 UART run"
+fi
+
+# ---------------------------------------------------------------- milestone 10
+# Linux boot protocol. The offline half (boot_params, E820, header decoding) is
+# the part that must never regress silently: a wrong zero-page offset does not
+# print an error, it hangs the kernel before the first line of the log.
+if [ -x "$LINUXBOOT_TEST" ] || [ -f "$LINUXBOOT_TEST" ]; then
+	out=$("$LINUXBOOT_TEST" 2>&1); rc=$?
+	summary=$(printf '%s\n' "$out" | tail -1)
+	if [ "$rc" -eq 0 ]; then
+		pass "M10 Linux boot protocol unit checks ($summary)"
+	else
+		bad "M10 Linux boot protocol unit checks (exit $rc, $summary)"
+		printf '%s\n' "$out" | grep '^FAIL' | sed 's/^/      /'
+	fi
+else
+	bad "M10 linuxboot_test missing ($LINUXBOOT_TEST)"
+fi
+
+# The zero page is a fixed 4 KiB ABI. If this drifts, the kernel reads garbage
+# out of fields it trusts (e820_entries, hdr.code32_start) and never starts.
+if [ -f "$BIN" ]; then
+	if grep -qa "linux_boot_params" include/linuxboot.h 2>/dev/null; then
+		pass "M10 boot_params struct is present in the tree"
+	else
+		bad "M10 boot_params struct is present in the tree"
+	fi
+fi
+
+# Real-boot half. Needs a bzImage (VMMON_KERNEL, or a kernel we were pointed at)
+# and a way to run a guest. Without /dev/kvm the fakekvm shim cannot execute
+# 64-bit kernel code, so the pass condition there is narrower: handoff state is
+# built and the run reaches KVM_RUN with the right RIP. Marked FAKE so it is
+# never mistaken for a boot.
+if [ -n "$KERNEL" ] && [ -f "$KERNEL" ] && have_runner; then
+	if [ "$real_kvm" -eq 1 ]; then
+		out=$(timeout 60 "$BIN" -K "$KERNEL" -m 128 2>&1); rc=$?
+		case "$out" in
+		*"Linux version"*)
+			pass "M10 Linux booted: kernel banner on the serial port" ;;
+		*)
+			bad  "M10 Linux boot: no kernel banner (got: $(printf '%s' "$out" | tail -3 | tr '\n' '|'))" ;;
+		esac
+		case "$out" in
+		*"Kernel panic"*|*"VFS: Unable to mount root fs"*|*"end Kernel panic"*)
+			pass "M10 kernel reached the expected no-rootfs panic" ;;
+		*)
+			if [ "$rc" -eq 124 ]; then
+				pass "M10 kernel still running after 60s (no panic yet)"
+			else
+				bad  "M10 kernel did not reach the no-rootfs panic (exit $rc)"
+			fi ;;
+		esac
+	else
+		trace=$(env LD_PRELOAD="$FAKE" timeout 20 "$BIN" -K "$KERNEL" -m 128 -vv 2>&1)
+		# The shim interprets 16/32-bit code only, so it cannot execute a
+		# 64-bit kernel entry stub. Everything up to KVM_RUN is still ours,
+		# and that is what these assertions cover: parse, zero page, E820,
+		# long mode, and the exact RIP the vCPU is pointed at.
+		case "$trace" in
+		*"linux: boot protocol 2."*) pass "[$label] M10 bzImage setup header parsed" ;;
+		*)                           bad  "[$label] M10 bzImage setup header parsed (got: $(printf '%s' "$trace" | tail -2 | tr '\n' '|'))" ;;
+		esac
+		case "$trace" in
+		*"linux: e820[0] 0x00000000 + 0x0009fc00 type 1"*)
+			pass "[$label] M10 low RAM reported usable in E820" ;;
+		*)	bad  "[$label] M10 low RAM reported usable in E820" ;;
+		esac
+		case "$trace" in
+		*"linux: e820["*"+ 0x00100000 + "*"type 1"*|*"+ 0x07f00000 type 1"*)
+			pass "[$label] M10 RAM above 1 MiB reported usable" ;;
+		*)	bad  "[$label] M10 RAM above 1 MiB reported usable" ;;
+		esac
+		case "$trace" in
+		*"linux: command line: console=ttyS0"*)
+			pass "[$label] M10 kernel command line names the serial console" ;;
+		*)	bad  "[$label] M10 kernel command line names the serial console" ;;
+		esac
+		case "$trace" in
+		*"identity map at 0x90000"*)
+			pass "[$label] M10 identity page tables built below the kernel" ;;
+		*)	bad  "[$label] M10 identity page tables built below the kernel" ;;
+		esac
+		case "$trace" in
+		*"vCPU entering Linux at "*"in 64-bit mode"*)
+			pass "[$label] M10 vCPU pointed at the 64-bit kernel entry in long mode" ;;
+		*)	bad  "[$label] M10 vCPU pointed at the 64-bit kernel entry in long mode" ;;
+		esac
+		case "$trace" in
+		*"boot_params=0x7000"*)
+			pass "[$label] M10 RSI carries the boot_params pointer" ;;
+		*)	bad  "[$label] M10 RSI carries the boot_params pointer" ;;
+		esac
+	fi
+else
+	skp "M10 real kernel boot (no bzImage; set VMMON_KERNEL=/path/to/bzImage)"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

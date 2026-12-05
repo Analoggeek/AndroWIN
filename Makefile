@@ -41,7 +41,7 @@ GUEST_GAS   := guest/hello_gas.s
 GUESTS      := hello pm idt crash serial16
 NASM        := $(shell command -v nasm 2>/dev/null)
 
-.PHONY: all clean test test-fake guest run check-kvm install fmt help
+.PHONY: all clean test test-fake guest run check-kvm install fmt help linuxboot-test
 
 all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
      $(GUEST_LM) $(GUEST_E820) $(GUEST_S16) $(GUEST_BOOT)
@@ -116,6 +116,17 @@ $(FAKEKVM_SO): tests/fakekvm.c
 	$(CC) -shared -fPIC -D_GNU_SOURCE -O2 -Wall -Wextra -o $@ $< -ldl
 	@echo "  SO      $@"
 
+# Offline checks for the Linux boot protocol layer: header decoding, E820 and
+# the zero page. Needs neither KVM nor a kernel, so it runs on every host -- and
+# it is the only pre-flight check that can catch a bad boot_params before the
+# guest hangs with no output.
+LINUXBOOT_TEST := $(BUILD)/tests/linuxboot_test
+
+$(LINUXBOOT_TEST): tests/linuxboot_test.c src/linuxboot.c include/linuxboot.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/linuxboot_test.c src/linuxboot.c
+	@echo "  CC      $@"
+
 # The boot image is two separately assembled halves (see guest/boot_mbr.asm for
 # why): the MBR is linked at 0x7C00, the payload at 0x80000. The VMM maps only
 # the first sector and enters it at 0x7C00; the MBR reads sector 1 off the disk
@@ -186,10 +197,14 @@ check-kvm:
 
 # Acceptance test for the current milestone.
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
-      $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO)
+      $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
-		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16)
+		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST)
+
+# The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
+linuxboot-test: $(LINUXBOOT_TEST)
+	@$(LINUXBOOT_TEST)
 
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
@@ -200,6 +215,7 @@ test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_S16)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -d $(GUEST_BOOT)
+	@$(LINUXBOOT_TEST)
 
 # Nothing here removes a source file: the build never writes outside $(BUILD).
 clean:
