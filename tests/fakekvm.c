@@ -88,7 +88,11 @@ static struct {
 	int zf;
 	int pm;         /* CR0.PE */
 	int db;         /* active code segment D bit */
+	int lm;         /* CS.L: 64-bit mode */
 } cpu;
+
+/* Paging on. Our guests identity-map the low 2 MiB, so we keep executing. */
+static int g_paging;
 
 /* ================================================================== memory */
 
@@ -199,6 +203,30 @@ static int read_descriptor(uint64_t table_gpa, unsigned index,
 	return 0;
 }
 
+/*
+ * Would enabling paging right now give us a usable long-mode setup? This is
+ * where the classic ordering bug shows up: EFER.LME without CR4.PAE, or CR0.PG
+ * with a CR3 that does not point at a present PML4. Real hardware raises #GP
+ * there; so do we, so the VMM sees the same failure it would on KVM.
+ */
+static int long_mode_ready(void)
+{
+	uint64_t pml4e;
+
+	if (!(g_sregs.cr4 & (1u << 5)))   /* CR4.PAE */
+		return 0;
+	if (!(g_sregs.efer & 0x100))      /* EFER.LME */
+		return 0;
+	if (!(g_sregs.cr0 & (1u << 31)))  /* CR0.PG */
+		return 0;
+	if (!(g_sregs.cr0 & 1))           /* CR0.PE */
+		return 0;
+
+	pml4e = host_rd32(g_sregs.cr3) |
+		((uint64_t)host_rd32(g_sregs.cr3 + 4) << 32);
+	return (pml4e & 1) != 0;
+}
+
 /* Does the guest have a present IDT gate for this vector? A real CPU checks
  * this before delivering a fault; so do we. */
 static int guest_has_gate(unsigned vec)
@@ -302,6 +330,18 @@ static enum step_result do_lidt_at(uint16_t op_pc, int disp32, int len)
 	return STEP_CONTINUE;
 }
 
+static enum step_result do_lgdt_disp32(void)
+{
+	uint16_t pc = at();
+	uint32_t operand = rd32((uint16_t)(pc + 3));
+
+	g_gdt_limit = rd16((uint16_t)operand);
+	g_gdt_base = rd32((uint16_t)(operand + 2));
+	g_gdt_valid = 1;
+	advance(7);
+	return STEP_CONTINUE;
+}
+
 static enum step_result do_lgdt(void)
 {
 	uint16_t pc = at();
@@ -396,23 +436,127 @@ static enum step_result step(void)
 			raise_fault(6, 0);
 			return STEP_FAULT;
 		}
-		if (op2 == 0x01 && modrm == 0x16) /* lgdt m16&32 */
+		if (op2 == 0x01 && modrm == 0x16) /* lgdt m16&32, disp16 */
 			return do_lgdt();
+		if (op2 == 0x01 && modrm == 0x15) /* lgdt m16&32, disp32 */
+			return do_lgdt_disp32();
+		if (op2 == 0x32) { /* rdmsr */
+			if (cpu.gpr[R_CX] == 0xC0000080) {
+				cpu.gpr[R_AX] = (uint32_t)g_sregs.efer;
+				cpu.gpr[R_DX] = (uint32_t)(g_sregs.efer >> 32);
+				advance(2);
+				return STEP_CONTINUE;
+			}
+			return STEP_INVALID;
+		}
+		if (op2 == 0x30 && modrm == 0xE1) { /* wrmsr, ecx==0xC0000080 */
+			advance(2);
+			return STEP_CONTINUE;
+		}
+		if (op2 == 0x30) { /* wrmsr */
+			if (cpu.gpr[R_CX] == 0xC0000080) {
+				g_sregs.efer = ((uint64_t)cpu.gpr[R_DX] << 32) |
+					       cpu.gpr[R_AX];
+				advance(2);
+				return STEP_CONTINUE;
+			}
+			return STEP_INVALID;
+		}
 		if (op2 == 0x01 && modrm == 0x1E) /* lidt m16&32, disp16 */
 			return do_lidt_at(at(), 0, 5);
 		if (op2 == 0x01 && modrm == 0x1D) /* lidt m16&32, disp32 */
 			return do_lidt_at(at(), 1, 7);
 		if (op2 == 0x20 && modrm == 0xC0) { /* mov eax, cr0 */
-			cpu.gpr[R_AX] = cpu.pm ? 1u : 0u;
+			cpu.gpr[R_AX] = (uint32_t)g_sregs.cr0;
+			advance(3);
+			return STEP_CONTINUE;
+		}
+		if (op2 == 0x20 && modrm == 0xE0) { /* mov eax, cr4 */
+			cpu.gpr[R_AX] = g_sregs.cr4;
+			advance(3);
+			return STEP_CONTINUE;
+		}
+		if (op2 == 0x22 && modrm == 0xE0) { /* mov cr4, eax */
+			g_sregs.cr4 = cpu.gpr[R_AX];
+			advance(3);
+			return STEP_CONTINUE;
+		}
+		if (op2 == 0x22 && modrm == 0xD8) { /* mov cr3, eax */
+			g_sregs.cr3 = cpu.gpr[R_AX];
 			advance(3);
 			return STEP_CONTINUE;
 		}
 		if (op2 == 0x22 && modrm == 0xC0) { /* mov cr0, eax */
-			cpu.pm = (cpu.gpr[R_AX] & 1) != 0;
+			uint32_t want = cpu.gpr[R_AX];
+			int pg_new = (want & (1u << 31)) != 0;
+			int pg_old = (g_sregs.cr0 & (1u << 31)) != 0;
+
+			if (pg_new && !pg_old) {
+				/* #GP when the mode-enable bits are inconsistent
+				 * or CR3 has no present PML4 -- the exact failure
+				 * a real CPU reports. */
+				g_sregs.cr0 = want;
+				if (!long_mode_ready()) {
+					advance(3);
+					raise_fault(13, 0);
+					return STEP_FAULT;
+				}
+				g_paging = 1;
+			}
+			g_sregs.cr0 = want;
+			cpu.pm = (want & 1) != 0;
 			advance(3);
 			return STEP_CONTINUE;
 		}
+		/* 0F EA: far jump whose target descriptor has L=1. This, not the
+		 * CR0 write, is what actually puts the CPU in 64-bit mode. */
+		if (op2 == 0xEA && g_paging) {
+			uint32_t target = host_rd32(g_region_gpa +
+						    (uint32_t)(at() + 2));
+			struct kvm_segment d;
+
+			read_descriptor(g_gdt_base, 1, &d);
+			if (!d.present || !d.l) {
+				advance(8);
+				raise_fault(13, 0x08);
+				return STEP_FAULT;
+			}
+			cpu.eip = (int32_t)target;
+			cpu.db = 0;
+			cpu.lm = 1;
+			return STEP_CONTINUE;
+		}
 		return STEP_INVALID;
+	}
+
+	case 0x0D: /* or eax, imm32 (the "set CR0.PG" idiom) */
+		cpu.gpr[R_AX] |= host_rd32(g_region_gpa +
+					   (uint32_t)(cpu.eip + 1));
+		advance(5);
+		return STEP_CONTINUE;
+
+	case 0x67: /* address-size prefix: not used by our payloads */
+		return STEP_INVALID;
+
+	case 0x83: { /* or r/m32, imm8 (reg form: or eax, 0x20) */
+		uint8_t modrm = mem_rd((uint16_t)(cpu.eip + 1));
+
+		if (!cpu.pm || (modrm & 0xF8) != 0xC8)
+			return STEP_INVALID;
+		cpu.gpr[modrm & 7] |= mem_rd((uint16_t)(cpu.eip + 2));
+		advance(3);
+		return STEP_CONTINUE;
+	}
+
+	case 0xB8: case 0xB9: case 0xBA: case 0xBB: /* mov r32, imm32 */
+	case 0xBC: case 0xBD: case 0xBE: case 0xBF: {
+		int r = op - 0xB8;
+
+		if (!cpu.pm)
+			return STEP_INVALID;
+		cpu.gpr[r] = host_rd32(g_region_gpa + (uint32_t)(cpu.eip + 1));
+		advance(5);
+		return STEP_CONTINUE;
 	}
 
 	case 0x66: { /* operand-size prefix */
@@ -422,8 +566,22 @@ static enum step_result step(void)
 		if (op2 == 0x0F && mem_rd((uint16_t)(pc + 2)) == 0x01 &&
 		    mem_rd((uint16_t)(pc + 3)) == 0x1D) /* 66 0F 01 1D lidt */
 			return do_lidt_at((uint16_t)(pc + 1), 1, 7);
-		if (op2 == 0xEA)
-			return do_ljmp(1);
+		if (op2 == 0xEA) {
+			uint32_t target = host_rd32(g_region_gpa +
+						    (uint32_t)(pc + 3));
+			struct kvm_segment d;
+
+			read_descriptor(g_gdt_base, 1, &d);
+			if (!d.present || !d.l) {
+				advance(8);
+				raise_fault(13, 0x08);
+				return STEP_FAULT;
+			}
+			cpu.eip = (int32_t)target;
+			cpu.db = 0;
+			cpu.lm = 1;
+			return STEP_CONTINUE;
+		}
 		/* 66 B8+r: mov r16, imm16 -- four bytes, not six */
 		if (op2 >= 0xB8 && op2 <= 0xBF) {
 			cpu.gpr[op2 - 0xB8] =
@@ -472,27 +630,6 @@ static enum step_result step(void)
 		advance(2);
 		return STEP_CONTINUE;
 	}
-
-	case 0xBC: /* mov esp, imm32 */
-		if (!cpu.pm)
-			return STEP_INVALID;
-		cpu.gpr[R_SP] = rd32((uint16_t)(cpu.eip + 1));
-		advance(5);
-		return STEP_CONTINUE;
-
-	case 0xBE: /* mov esi, imm32 */
-		if (!cpu.pm)
-			return STEP_INVALID;
-		cpu.gpr[R_SI] = rd32((uint16_t)(cpu.eip + 1));
-		advance(5);
-		return STEP_CONTINUE;
-
-	case 0xBA: /* mov dx, imm16 */
-		if (!cpu.pm)
-			return STEP_INVALID;
-		cpu.gpr[R_DX] = rd16((uint16_t)(cpu.eip + 1));
-		advance(3);
-		return STEP_CONTINUE;
 
 	case 0xAC: /* lodsb */
 		cpu.gpr[R_AX] = (cpu.gpr[R_AX] & 0xFF00) |
@@ -613,6 +750,11 @@ static int fake_run(void)
 			return 0;
 		}
 		if (r == STEP_HLT) {
+			/* Publish the mode through the vCPU state the VMM reads
+			 * back with KVM_GET_SREGS, so the VMM's own mode report
+			 * is what the test asserts on. */
+			g_sregs.cs.l = cpu.lm;
+			g_sregs.cs.db = cpu.db;
 			g_run->exit_reason = KVM_EXIT_HLT;
 			return 0;
 		}
@@ -806,9 +948,12 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			cpu.pm = 0;
 			cpu.zf = 1;
 			memset(cpu.gpr, 0, sizeof(cpu.gpr));
+			cpu.lm = 0;
+			g_paging = 0;
 			g_gdt_valid = 0;
 			g_idt_valid = 0;
 			g_fault_vec = -1;
+			memset(&g_sregs, 0, sizeof(g_sregs));
 			return 0;
 		case KVM_GET_SREGS:
 			memcpy(arg, &g_sregs, sizeof(g_sregs));

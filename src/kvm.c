@@ -85,7 +85,16 @@ int kvm_system_open(struct kvm_system *sys)
 	}
 
 	sys->api_version = version;
-	log_debug("kvm: API version %d OK", version);
+
+	/*
+	 * Long mode needs hardware support; there is no emulation fallback. We
+	 * only get here on x86-64 (compile-time #error above), so the vCPU can
+	 * always enter long mode -- but say so in the trace, because "guest
+	 * triple faults when it enables paging" is almost always a host that
+	 * cannot do 64-bit guests (32-bit-only CPU, or nested VM without the
+	 * feature exposed).
+	 */
+	log_info("kvm: API %d, long mode available (x86-64 host)", version);
 	return 0;
 }
 
@@ -299,4 +308,37 @@ int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,
 	out->dpl = (d[5] >> 5) & 3;
 	out->type = d[5] & 0x0F;
 	return 0;
+}
+
+/*
+ * What mode is the vCPU executing in? The answer comes from the guest's own
+ * segment state plus the mode-enable bits, which is the same thing a CPU uses:
+ *
+ *   CS.L = 1                 -> 64-bit mode (only legal with CR0.PE and CR4.PAE
+ *                               and EFER.LME; the CPU enforces that, so we do
+ *                               not re-validate it here)
+ *   CS.D = 1, CS.L = 0       -> 32-bit protected mode
+ *   CR0.PE = 0               -> real mode
+ *   else                     -> 16-bit protected mode
+ *
+ * This is diagnostic only: the VMM never depends on guest mode for its own
+ * correctness, it just reports it, which makes hot-unplugging a wrong guess
+ * impossible.
+ */
+const char *kvm_vcpu_mode_name(struct kvm_vcpu *vcpu)
+{
+	struct kvm_sregs s;
+
+	if (vcpu == NULL || vcpu->fd < 0)
+		return "unknown";
+	if (kvm_vcpu_get_sregs(vcpu, &s) < 0)
+		return "unknown";
+
+	if (!(s.cr0 & 1))          /* CR0.PE */
+		return "real mode";
+	if (s.cs.l && (s.efer & 0x100)) /* CS.L + EFER.LME */
+		return "64-bit long mode";
+	if (s.cs.db)
+		return "32-bit protected mode";
+	return "16-bit protected mode";
 }

@@ -341,7 +341,11 @@ int vm_run(struct vm *vm)
 			break;
 
 		case KVM_EXIT_HLT:
-			log_debug("exit %d: HLT", KVM_EXIT_HLT);
+			/* Reporting the mode here is what turns "the guest printed
+			 * nothing" into a one-line answer: if this says 32-bit, the
+			 * guest never completed the long-mode transition. */
+			log_debug("exit %d: HLT in %s", KVM_EXIT_HLT,
+				  kvm_vcpu_mode_name(&vm->vcpu));
 			return 0;
 
 		case KVM_EXIT_SHUTDOWN:

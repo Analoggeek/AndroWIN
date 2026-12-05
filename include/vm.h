@@ -20,11 +20,16 @@
 #include "kvm.h"
 
 /*
- * 1 MiB of low RAM: a real PC layout starts at 0x00000 and the first hole is
- * at 0xA0000 (VGA). We register 0x00000..0xFFFFF contiguously for now; the
- * 640K/384K split matters only once we emulate a framebuffer (milestone 6).
+ * 2 MiB of low RAM.
+ *
+ * Why 2 MiB and not 1: long mode set up by our guest uses 2 MiB pages, so the
+ * first identity mapping covers 0x00000..0x1FFFFF. Backing only 1 MiB would
+ * leave half of that "valid" mapping pointing at memory KVM has never heard of,
+ * and the first guest access there is a KVM_EXIT_MMIO instead of silent RAM.
+ * A real PC also has a hole at 0xA0000 (VGA); we keep the region contiguous
+ * until the framebuffer milestone.
  */
-#define VM_RAM_SIZE   (1024u * 1024u)
+#define VM_RAM_SIZE   (2u * 1024u * 1024u)
 #define VM_GUEST_BASE 0x00000000u     /* guest physical address of RAM       */
 #define VM_ENTRY_ADDR 0x00007C00u     /* 0000:7C00, classic load address     */
 #define VM_MAX_DEVICES 8

@@ -100,6 +100,9 @@ int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,
 			uint64_t guest_base_size, unsigned vector,
 			struct kvm_idt_entry *out);
 
+/* Name of the mode the vCPU is currently in, for logs. Never NULL. */
+const char *kvm_vcpu_mode_name(struct kvm_vcpu *vcpu);
+
 /* Human-readable reason the last kvm.c call failed (never NULL). */
 const char *kvm_last_error(void);
 

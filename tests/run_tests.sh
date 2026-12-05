@@ -14,6 +14,7 @@ FAKE=${3:-}
 GUEST_PM=${4:-build/guest/pm.bin}
 GUEST_IDT=${5:-build/guest/idt.bin}
 GUEST_CRASH=${6:-build/guest/crash.bin}
+GUEST_LM=${7:-build/guest/lm.bin}
 fail=0
 skip=0
 
@@ -120,15 +121,17 @@ else
 fi
 
 # ---------------------------------------------------------------- milestone 2
-# 1 MiB of RAM registered at guest phys 0.
+# RAM registered at guest phys 0. The size grew from 1 MiB (milestone 2) to
+# 2 MiB (milestone 4, so the guest's 2 MiB identity page is fully backed); the
+# test asserts the current size so a silent regression in VM_RAM_SIZE fails.
 if have_runner; then
 	trace=$(run_guest "$GUEST" -vv 2>&1 >/dev/null)
 	case "$trace" in
-	*"1024 KiB registered at guest phys 0x0 (slot 0)"*) pass "[$label] M2 1 MiB RAM registered at GPA 0" ;;
-	*)                                                 bad  "[$label] M2 1 MiB RAM registered at GPA 0" ;;
+	*"2048 KiB registered at guest phys 0x0 (slot 0)"*) pass "[$label] M4 2 MiB RAM registered at GPA 0" ;;
+	*)                                                 bad  "[$label] M4 2 MiB RAM registered at GPA 0 (got: $(printf '%s' "$trace" | grep 'registered at guest phys' | head -1))" ;;
 	esac
 else
-	skp "M2 1 MiB RAM registered at GPA 0"
+	skp "RAM registered at GPA 0"
 fi
 
 # The payload must really switch modes: GDT load, CR0 write, 32-bit far jump.
@@ -247,6 +250,84 @@ if have_runner && [ -f "$GUEST_CRASH" ]; then
 	fi
 else
 	skp "M3 triple-fault negative control"
+fi
+
+# ---------------------------------------------------------------- milestone 4
+# Long mode: the guest builds its own page tables and makes the transition.
+if [ -f "$GUEST_LM" ]; then
+	pass "M4 lm.bin built ($GUEST_LM)"
+
+	# Page tables must be at 0x8000 / 0x9000 / 0xA000 with the right entries.
+	# lm.bin is loaded at 0x7C00, so those are file offsets 0x400/0x1400/0x2400.
+	pml4=$(od -An -tx1 -j 1024 -N 8 "$GUEST_LM" | tr -d ' \n')
+	pdpt=$(od -An -tx1 -j 5120 -N 8 "$GUEST_LM" | tr -d ' \n')
+	pd=$(od   -An -tx1 -j 9216 -N 8 "$GUEST_LM" | tr -d ' \n')
+	if [ "$pml4" = "0390000000000000" ]; then
+		pass "M4 PML4[0] -> PDPT at 0x9000"
+	else
+		bad "M4 PML4[0] -> PDPT at 0x9000 (got $pml4)"
+	fi
+	if [ "$pdpt" = "03a0000000000000" ]; then
+		pass "M4 PDPT[0] -> PD at 0xA000"
+	else
+		bad "M4 PDPT[0] -> PD at 0xA000 (got $pdpt)"
+	fi
+	if [ "$pd" = "8300000000000000" ]; then
+		pass "M4 PD[0] = 2 MiB page at 0 (P|W|PS)"
+	else
+		bad "M4 PD[0] = 2 MiB page at 0 (P|W|PS) (got $pd)"
+	fi
+
+	hex=$(od -An -tx1 "$GUEST_LM" | tr -d ' \n')
+	case "$hex" in
+	*0f22d8*) pass "M4 enables paging (mov cr3)" ;;
+	*)        bad  "M4 enables paging (mov cr3)" ;;
+	esac
+	case "$hex" in
+	*0f22e0*) pass "M4 sets CR4.PAE (mov cr4)" ;;
+	*)        bad  "M4 sets CR4.PAE (mov cr4)" ;;
+	esac
+	case "$hex" in
+	*0f30*) pass "M4 writes EFER via wrmsr" ;;
+	*)      bad  "M4 writes EFER via wrmsr" ;;
+	esac
+	# GDT code descriptor with L=1, D=0 (flags byte 0xAF)
+	if od -An -tx1 "$GUEST_LM" | tr -d ' \n' | grep -q '9aaf00'; then
+		pass "M4 GDT has a 64-bit code descriptor (L=1, D=0)"
+	else
+		bad "M4 GDT has a 64-bit code descriptor (L=1, D=0)"
+	fi
+else
+	bad "M4 lm.bin missing ($GUEST_LM)"
+fi
+
+if have_runner && [ -f "$GUEST_LM" ]; then
+	out=$(run_guest "$GUEST_LM" 2>/dev/null); rc=$?
+	want="Hello from 64-bit long mode"
+	if [ "$out" = "$want" ]; then
+		pass "[$label] M4 stdout is exactly '$want'"
+	else
+		bad "[$label] M4 stdout (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	fi
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M4 guest reached HLT from long mode (exit 0)"
+	else
+		bad "[$label] M4 guest reached HLT from long mode (exit $rc)"
+	fi
+
+	# The VMM reports the mode it found in the vCPU state at HLT. This is the
+	# check that would catch a guest that silently stayed in 32-bit mode.
+	trace=$(run_guest "$GUEST_LM" -vv 2>&1 >/dev/null)
+	case "$trace" in
+	*"HLT in 64-bit long mode"*) pass "[$label] M4 VMM confirms the vCPU was in long mode" ;;
+	*)                           bad  "[$label] M4 VMM confirms the vCPU was in long mode" ;;
+	esac
+	case "$trace" in
+	*"IO out port=0x3f8"*) pass "[$label] M4 serial I/O handled from 64-bit code" ;;
+	*)                     bad  "[$label] M4 serial I/O handled from 64-bit code" ;;
+	esac
+else
+	skp "M4 long-mode guest run"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then
