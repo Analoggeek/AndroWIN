@@ -100,10 +100,15 @@ $(FAKEKVM_SO): tests/fakekvm.c
 	@echo "  SO      $@"
 
 # The boot image is two separately assembled halves (see guest/boot_mbr.asm for
-# why): the MBR is linked at 0x7C00, the payload at 0x100200. Concatenating them
-# gives the image the VMM stages at 0x100000 and enters at 0x7C00.
+# why): the MBR is linked at 0x7C00, the payload at 0x80000. The VMM maps only
+# the first sector and enters it at 0x7C00; the MBR reads sector 1 off the disk
+# device into 0x80000, so the second half is data, not code the loader needs.
 BOOT_MBR  := $(BUILD)/guest/boot_mbr.bin
 BOOT_PAY  := $(BUILD)/guest/boot_payload.bin
+
+# Both halves must come out byte-identical whichever toolchain assembles them:
+# the MBR is a 512-byte boot sector and the payload is linked at a fixed
+# address, so the NASM and GNU as sources are two spellings of the same bytes.
 
 ifeq ($(NASM),)
 $(BOOT_MBR): guest/boot_mbr_gas.s
@@ -116,7 +121,7 @@ $(BOOT_MBR): guest/boot_mbr_gas.s
 $(BOOT_PAY): guest/boot_payload_gas.s
 	@mkdir -p $(BUILD)/guest
 	as --32 -o $(BUILD)/guest/boot_payload.o guest/boot_payload_gas.s
-	ld -m elf_i386 -Ttext 0x100200 -e payload --oformat binary \
+	ld -m elf_i386 -Ttext 0x80000 -e payload --oformat binary \
 		-o $@ $(BUILD)/guest/boot_payload.o
 	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
 else
@@ -135,13 +140,22 @@ $(GUEST_BOOT): $(BOOT_MBR) $(BOOT_PAY)
 	@cat $(BOOT_MBR) $(BOOT_PAY) > $@
 	@echo "  IMG     $@ ($$(wc -c < $@) bytes: 512-byte MBR + payload)"
 
+# /dev/kvm sanity check. Delegates to tools/kvmcheck so a host that cannot run
+# the VMM can still run the check, then additionally opens the device from the
+# VMM's own perspective (no KVM headers needed here). Exit status is the tool's:
+# 0 ok, 1 API mismatch, 3 no device, 4 permission, 5 ioctl error.
+check-kvm:
+	@$(MAKE) -s -C tools/kvmcheck kvmcheck
+	@tools/kvmcheck/kvmcheck; rc=$$?; \
+	if [ $$rc -eq 0 ] && [ -x $(TARGET) ]; then $(TARGET) --version; fi; \
+	echo "kvmcheck exit=$$rc"; exit $$rc
+
 # Acceptance test for the current milestone.
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
-		$(GUEST_BOOT) \
-		$(GUEST_BOOT)
+		$(GUEST_BOOT) $(BOOT_MBR)
 
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
@@ -151,6 +165,11 @@ test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_LM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -d $(GUEST_BOOT)
+
+# Nothing here removes a source file: the build never writes outside $(BUILD).
+clean:
+	rm -rf $(BUILD)
+	@echo "  CLEAN   $(BUILD)"
 
 # Run the guest; needs /dev/kvm.
 run: all

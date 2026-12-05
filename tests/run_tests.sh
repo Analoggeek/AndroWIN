@@ -17,6 +17,7 @@ GUEST_CRASH=${6:-build/guest/crash.bin}
 GUEST_LM=${7:-build/guest/lm.bin}
 GUEST_E820=${8:-build/guest/e820.bin}
 GUEST_BOOT=${9:-build/guest/boot.img}
+MBR_BIN=${10:-build/guest/boot_mbr.bin}
 fail=0
 skip=0
 
@@ -87,6 +88,15 @@ else
 fi
 
 have_runner() { [ "$real_kvm" -eq 1 ] || { [ -n "$FAKE" ] && [ -f "$FAKE" ]; }; }
+
+run_disk() { # run_disk <image> [extra args...]
+	d=$1; shift
+	if [ "$real_kvm" -eq 1 ]; then
+		"$BIN" "$@" -d "$d"
+	else
+		env LD_PRELOAD="$FAKE" "$BIN" "$@" -d "$d"
+	fi
+}
 
 run_guest() { # run_guest <binary> [extra args...]
 	g=$1; shift
@@ -525,7 +535,10 @@ if have_runner && [ -f "$GUEST_BOOT" ]; then
 	else
 		bad "[$label] M6 boot image reached HLT (exit $rc)"
 	fi
-	want_out=$(printf 'boot: payload running\nboot: image GPA 0x100000 matches bootinfo\nboot: staged MBR signature is 0xAA55\nboot: done')
+	# Milestone 7 keeps the milestone-6 payload, so this is still the whole
+	# transcript: the MBR's three disk lines, then the payload proving its own
+	# GPA and the staged signature.
+	want_out=$(printf 'boot: read sector 0 from disk\nboot: disk signature ok\nboot: payload found on disk\nboot: payload running\nboot: image GPA 0x100000 matches bootinfo\nboot: staged MBR signature is 0xAA55\nboot: done')
 	if [ "$out" = "$want_out" ]; then
 		pass "[$label] M6 payload reported its GPA and the staged signature"
 	else
@@ -537,6 +550,104 @@ if have_runner && [ -f "$GUEST_BOOT" ]; then
 	esac
 else
 	skp "M6 boot image run"
+fi
+
+# ---------------------------------------------------------------- milestone 7
+# The disk is a real device: a PCI function with a memory BAR, a virtio 1.0
+# common-config page and two queues' worth of ring memory. The MBR finds it,
+# assigns its BAR, enables memory space and reads both sectors back -- so the
+# guest has a driver, not a shortcut through the VMM.
+if have_runner && [ -f "$GUEST_BOOT" ]; then
+	trace=$(run_guest "$GUEST_BOOT" -vv -d "$GUEST_BOOT" 2>&1 >/dev/null)
+
+	if [ -f "$MBR_BIN" ]; then
+		mbr_size=$(wc -c < "$MBR_BIN")
+		if [ "$mbr_size" -eq 512 ]; then
+			pass "M7 boot sector is exactly one sector (${mbr_size} bytes)"
+		else
+			bad "M7 boot sector is exactly one sector (got ${mbr_size})"
+		fi
+	else
+		skp "M7 boot sector size (no $MBR_BIN)"
+	fi
+
+	# A guest cannot find what the host bridge does not describe: vendor and
+	# device IDs come from the PCI config space, not from a hard-coded address.
+	case "$trace" in
+	*"pci: slot 4 = 1af4:1042"*) pass "[$label] M7 PCI scan finds the virtio-blk function" ;;
+	*)                           bad  "[$label] M7 PCI scan finds the virtio-blk function" ;;
+	esac
+
+	# BAR sizing (write all ones, read the mask) and then the assignment.
+	case "$trace" in
+	*"BAR0 write 0xffffffff -> base 0x"*"size 0x"*)
+		pass "[$label] M7 BAR0 answers the sizing handshake" ;;
+	*)	bad  "[$label] M7 BAR0 answers the sizing handshake" ;;
+	esac
+	case "$trace" in
+	*"BAR0 write 0xfe000000 -> base 0xfe000000"*)
+		pass "[$label] M7 BAR0 takes the address the guest assigned" ;;
+	*)	bad  "[$label] M7 BAR0 takes the address the guest assigned" ;;
+	esac
+
+	# Memory space has to be on or every BAR access is ignored.
+	case "$trace" in
+	*"command register <- 0x0002 (memory space on)"*)
+		pass "[$label] M7 guest enables memory space on the function" ;;
+	*)	bad  "[$label] M7 guest enables memory space on the function" ;;
+	esac
+
+	# The BAR writes arrive as MMIO exits: this is a real address decode, not a
+	# function call into the device.
+	case "$trace" in
+	*"MMIO write phys=0xfe000014 size=1"*"virtio-blk: status -> 0x03"*)
+		pass "[$label] M7 virtio status is written through BAR0 MMIO" ;;
+	*)	bad  "[$label] M7 virtio status is written through BAR0 MMIO" ;;
+	esac
+	case "$trace" in
+	*"MMIO write phys=0xfe001000 size=2"*)
+		pass "[$label] M7 queue notify is a doorbell write in BAR0's notify page" ;;
+	*)	bad  "[$label] M7 queue notify is a doorbell write in BAR0's notify page" ;;
+	esac
+
+	# Two requests, sequential LBAs: sector 0 (the MBR itself) and sector 1 (the
+	# payload). The second read only happens because the first one arrived.
+	case "$trace" in
+	*"virtio-blk: req 0 read 1 sector LBA 0"*"virtio-blk: req 1 read 1 sector LBA 1"*)
+		pass "[$label] M7 device serves both sectors the MBR asks for" ;;
+	*)	bad  "[$label] M7 device serves both sectors the MBR asks for" ;;
+	esac
+
+	out=$(run_guest "$GUEST_BOOT" -d "$GUEST_BOOT" 2>/dev/null); rc=$?
+	case "$out" in
+	*"boot: read sector 0 from disk"*"boot: disk signature ok"*"boot: payload found on disk"*)
+		pass "[$label] M7 MBR read the disk, checked its signature and found the payload" ;;
+	*)	bad  "[$label] M7 MBR disk transcript (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))" ;;
+	esac
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M7 boot image reached HLT (exit 0)"
+	else
+		bad "[$label] M7 boot image reached HLT (exit $rc)"
+	fi
+
+	# Negative control: an image whose second sector is all zeroes. The disk
+	# device answers both reads happily; the MBR must notice the missing 'PAY1'
+	# magic and stop with a clear line instead of jumping into zeroes.
+	nopay=$(mktemp)
+	cp "$GUEST_BOOT" "$nopay"
+	dd if=/dev/zero of="$nopay" bs=1 seek=512 count=305 conv=notrunc 2>/dev/null
+	out=$(run_disk "$nopay" 2>/dev/null); rc=$?
+	case "$out" in
+	*"boot: payload found on disk"*)
+		bad "M7 payload-less image is not mistaken for a valid one" ;;
+	*"boot: no disk"*)
+		pass "M7 payload-less image is rejected by the MBR (no 'PAY1')" ;;
+	*)
+		bad "M7 payload-less image is rejected by the MBR (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))" ;;
+	esac
+	rm -f "$nopay"
+else
+	skp "M7 virtio-blk run"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

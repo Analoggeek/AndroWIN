@@ -32,6 +32,7 @@
 #define VM_RAM_SIZE   (2u * 1024u * 1024u)
 #define VM_GUEST_BASE 0x00000000u     /* guest physical address of RAM       */
 #define VM_ENTRY_ADDR 0x00007C00u     /* 0000:7C00, classic load address     */
+#define VM_BOOT_SECTOR_SIZE 512u      /* only the MBR is entered in real mode */
 #define VM_MAX_DEVICES 8
 
 struct vm {
@@ -45,6 +46,14 @@ struct vm {
 	struct device_ops *devs[VM_MAX_DEVICES];
 	void *dev_data[VM_MAX_DEVICES];
 	int ndevs;
+
+	/*
+	 * Optional PCI host bridge, set by main.c after registration. A guest
+	 * assigns BARs at run time, so the bridge is the only thing that knows
+	 * where a PCI function's MMIO window ended up; the run loop asks it as a
+	 * last resort before declaring an MMIO exit unhandled.
+	 */
+	struct pci_host *pci;
 
 	/* Devices that want a direct host sink (console) get it from here. */
 	int io_log_level;

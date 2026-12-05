@@ -4,10 +4,11 @@
  * Two ways to boot:
  *   -g <flat binary>  milestones 1-5: raw code entered at 0000:7C00 with no
  *                     assumption about what it is (a mode-switch test, say).
- *   -d <disk image>   milestone 6: a boot image. The MBR is entered exactly as a
- *                     BIOS would enter it (AX=0xAA55, EBX=image GPA) and the
- *                     rest of the image is staged in RAM for the payload. Use
- *                     -d alone: it implies its own entry sector.
+ *   -d <disk image>   milestone 6+: a boot image. The MBR is entered exactly as a
+ *                     BIOS would enter it (AX=0xAA55, EBX=image GPA), the image
+ *                     is also attached as a virtio-blk disk, and the rest of the
+ *                     image is staged in RAM for the payload. Use -d alone: it
+ *                     implies its own entry sector.
  *
  * Without either flag the binary still builds and runs on hosts with no
  * /dev/kvm, which keeps `make test` usable in CI containers.
@@ -18,11 +19,13 @@
 
 #include "bootimage.h"
 #include "bootinfo.h"
+#include "pci.h"
 #include "debugport.h"
 #include "image.h"
 #include "log.h"
 #include "serial.h"
 #include "vm.h"
+#include "virtio_blk.h"
 #include "vmmon.h"
 
 static void usage(FILE *out, const char *argv0)
@@ -32,8 +35,8 @@ static void usage(FILE *out, const char *argv0)
 		"\n"
 		"options:\n"
 		"  -g, --guest PATH      flat 16-bit guest binary, loaded at 0000:7C00\n"
-		"  -d, --disk PATH       boot image (512-byte MBR + payload), staged\n"
-		"                        at 0x100000 and entered at 0x7C00\n"
+		"  -d, --disk PATH       boot image (512-byte MBR + payload) attached\n"
+		"                        as a virtio-blk disk and entered at 0x7C00\n"
 		"  -h, --help            show this help and exit\n"
 		"  -V, --version         print version and exit\n"
 		"  -v, --verbose         more logging (repeat: -vv shows I/O exits)\n"
@@ -71,6 +74,9 @@ static int run_guest(const char *path, const char *disk, int verbose)
 	struct vm vm;
 	struct serial_dev serial;
 	struct debugport_dev debugport;
+	struct pci_host pci;
+	struct virtio_blk blk;
+	struct pci_device blk_pci;
 	void *image = NULL;
 	size_t image_len = 0;
 	void *boot = NULL;
@@ -108,14 +114,45 @@ static int run_guest(const char *path, const char *disk, int verbose)
 	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
 		goto out_vm;
 
-	/* Only the first MBR sector is entered at 0x7C00; the payload stays
-	 * reachable through the image window the header describes. */
+	/*
+	 * The host bridge must exist before the disk, or a guest scanning the
+	 * bus finds nothing and never looks again. The virtio function sits in
+	 * slot 4: any free slot works, and slot 0 is best left to a future
+	 * chipset/host-bridge function.
+	 */
+	pci_host_init(&pci);
+	if (vm_add_device(&vm, &pci_host_ops, &pci) < 0)
+		goto out_vm;
+
 	if (boot != NULL) {
-		size_t entry_len = boot_len < MBR_SIZE ? boot_len : MBR_SIZE;
+		/* The disk backing store is the very image the guest entered:
+		 * one file, one truth, and the MBR can read its own payload
+		 * back through the device instead of the VMM pre-staging it. */
+		virtio_blk_init(&blk, boot, boot_len);
+		virtio_blk_pci_device(&blk, &blk_pci);
+		if (pci_host_add(&pci, 4, &blk_pci) < 0)
+			goto out_vm;
+		if (vm_add_device(&vm, &virtio_blk_ops, &blk) < 0)
+			goto out_vm;
+		/* BAR0 carries the registers, and the bridge must know which
+		 * device answers for it once the guest assigns the BAR. */
+		blk_pci.mmio_ops = (struct device_ops *)&virtio_blk_ops;
+		blk_pci.mmio_data = &blk;
+		blk_pci.mmio_bar = 0;
+		vm.pci = &pci;
+	}
+
+	/* Milestone 7: only the MBR sector is mapped at 0x7C00. The payload is
+	 * not copied here any more -- the MBR reads it off the disk device into
+	 * low memory -- so the first sector is all the loader needs, and the
+	 * 0x7C00 page keeps looking like a boot sector and nothing more. */
+	if (boot != NULL) {
+		size_t mbr_len = boot_len < VM_BOOT_SECTOR_SIZE ?
+				 boot_len : VM_BOOT_SECTOR_SIZE;
 
 		if (vm_stage_boot_image(&vm, boot, boot_len) < 0)
 			goto out_vm;
-		if (vm_load_image(&vm, boot, entry_len, VM_ENTRY_ADDR) < 0)
+		if (vm_load_image(&vm, boot, mbr_len, VM_ENTRY_ADDR) < 0)
 			goto out_vm;
 	} else if (vm_load_image(&vm, image, image_len, VM_ENTRY_ADDR) < 0) {
 		goto out_vm;

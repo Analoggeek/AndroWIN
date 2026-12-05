@@ -17,6 +17,15 @@ struct vm; /* defined in vm.h */
 struct device_ops {
 	const char *name;
 
+	/*
+	 * Optional memory-mapped window (PCI BARs, later the framebuffer).
+	 * The run loop hands every KVM_EXIT_MMIO inside [mmio_base, +mmio_size)
+	 * to this device and never looks at the address itself. A zero size
+	 * means "this device has no MMIO window".
+	 */
+	uint64_t mmio_base;
+	uint64_t mmio_size;
+
 	/* Called once at setup, in registration order. 0 ok, <0 errno-ish. */
 	int  (*init)(struct vm *vm, void *dev);
 
@@ -27,6 +36,16 @@ struct device_ops {
 	/* Guest read `port`. Return the value the guest should see. */
 	uint32_t (*pio_in)(struct vm *vm, void *dev,
 			   uint16_t port, int width);
+
+	/*
+	 * MMIO access at `addr` (which is inside this device's window). `width`
+	 * is 1, 2, 4 or 8. `mmio_read` returns the value the guest should see;
+	 * `mmio_write` is given the value the guest stored.
+	 */
+	uint32_t (*mmio_read)(struct vm *vm, void *dev, uint64_t addr,
+			      int width);
+	void (*mmio_write)(struct vm *vm, void *dev, uint64_t addr, int width,
+			   uint32_t value);
 
 	/* Called on teardown, reverse order of init. */
 	void (*destroy)(struct vm *vm, void *dev);

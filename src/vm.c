@@ -14,6 +14,7 @@
 #include "bootimage.h"
 #include "bootinfo_build.h"
 #include "log.h"
+#include "pci.h"
 #include "vm.h"
 
 /*
@@ -102,7 +103,12 @@ int vm_add_device(struct vm *vm, const struct device_ops *ops, void *data)
 	vm->devs[vm->ndevs] = (struct device_ops *)ops;
 	vm->dev_data[vm->ndevs] = data;
 	vm->ndevs++;
-	log_debug("vm: device %s registered", ops->name ? ops->name : "?");
+	if (ops->mmio_size != 0 && ops->mmio_base != 0)
+		log_debug("vm: device %s MMIO 0x%llx..0x%llx", ops->name,
+			  (unsigned long long)ops->mmio_base,
+			  (unsigned long long)(ops->mmio_base + ops->mmio_size));
+	else
+		log_debug("vm: device %s registered", ops->name ? ops->name : "?");
 	return 0;
 }
 
@@ -191,7 +197,9 @@ int vm_stage_boot_image(struct vm *vm, const void *data, size_t len)
 		return -1;
 
 	/* Placement is a policy decision from bootinfo.h, not a caller's choice:
-	 * the MBR finds the image through the header, so the two cannot diverge. */
+	 * the MBR finds the image through the header, so the two cannot diverge.
+	 * This staged copy is the milestone-6 fallback path; since milestone 7 the
+	 * MBR reads those same bytes from the virtio disk instead. */
 	if (vm_load_image(vm, data, len, BOOT_IMAGE_GPA) < 0)
 		return -1;
 
@@ -365,6 +373,70 @@ static int handle_pio(struct vm *vm, const struct kvm_run *run)
 	return 0;
 }
 
+/*
+ * Dispatch one MMIO exit to the device that owns the address. Devices register a
+ * window (mmio_base/mmio_size), so vm.c never needs to know what PCI or virtio
+ * looks like -- adding another MMIO device is a registration, not an edit here.
+ */
+static int handle_mmio(struct vm *vm, struct kvm_run *run)
+{
+	uint64_t addr = run->mmio.phys_addr;
+	int width = (int)run->mmio.len;
+	uint8_t *data = run->mmio.data;
+	uint64_t value = 0;
+	int i;
+
+	if (width != 1 && width != 2 && width != 4 && width != 8)
+		return 0;
+
+	log_msg(pio_trace_level(vm), "exit %d: MMIO %s phys=0x%llx size=%d",
+		run->exit_reason, run->mmio.is_write ? "write" : "read",
+		(unsigned long long)addr, width);
+
+	if (run->mmio.is_write)
+		for (i = 0; i < width; i++)
+			value |= (uint64_t)data[i] << (8 * i);
+
+	for (i = 0; i < vm->ndevs; i++) {
+		struct device_ops *d = vm->devs[i];
+
+		if (d->mmio_size == 0 || d->mmio_base == 0)
+			continue;       /* 0 window: reached through PCI */
+		if (addr < d->mmio_base || addr >= d->mmio_base + d->mmio_size)
+			continue;
+
+		if (run->mmio.is_write) {
+			if (d->mmio_write != NULL)
+				d->mmio_write(vm, vm->dev_data[i], addr, width,
+					      (uint32_t)value);
+			return 1;
+		}
+		if (d->mmio_read != NULL)
+			value = d->mmio_read(vm, vm->dev_data[i], addr, width);
+		for (i = 0; i < width; i++)
+			data[i] = (uint8_t)(value >> (8 * i));
+		return 1;
+	}
+
+	/*
+	 * Last resort: a PCI function's MMIO window. Where a BAR lands is only
+	 * known after the guest has assigned it, so it cannot be a fixed device
+	 * window here; the bridge resolves the address to a function.
+	 */
+	if (vm->pci != NULL) {
+		uint32_t result = 0;
+
+		if (pci_host_mmio(vm, vm->pci, addr, width,
+				  run->mmio.is_write ? 1 : 0, value, &result)) {
+			if (!run->mmio.is_write)
+				for (i = 0; i < width; i++)
+					data[i] = (uint8_t)(result >> (8 * i));
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int vm_run(struct vm *vm)
 {
 	static const char *const exit_names[] = {
@@ -472,10 +544,25 @@ int vm_run(struct vm *vm)
 			return -1;
 		}
 
-		case KVM_EXIT_MMIO:
-			log_warn("unhandled MMIO at phys 0x%llx",
-				 (unsigned long long)vm->vcpu.run->mmio.phys_addr);
-			return -1;
+		case KVM_EXIT_MMIO: {
+			/* MMIO is how a PCI device's BARs work: the guest cannot
+			 * tell them from RAM, so the CPU traps and we emulate.
+			 * An unhandled access is fatal on purpose -- returning
+			 * zeroes would let a driver believe a write landed. */
+			struct kvm_run *run = vm->vcpu.run;
+			int handled;
+
+			handled = handle_mmio(vm, run);
+			if (!handled) {
+				log_error("unhandled MMIO %s at phys 0x%llx "
+					  "size %d",
+					  run->mmio.is_write ? "write" : "read",
+					  (unsigned long long)run->mmio.phys_addr,
+					  run->mmio.len);
+				return -1;
+			}
+			break;
+		}
 
 		case KVM_EXIT_INTR:
 			/* Signal delivered to us; not an error, just resume. */

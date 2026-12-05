@@ -1,31 +1,40 @@
-; guest/boot_payload.asm - milestone 6, part 2 of 2: the payload.
+; guest/boot_payload.asm - milestone 7, part 2 of 2: the payload.
 ;
 ;   nasm -f bin -o boot_payload.bin boot_payload.asm
 ;
-; Linked at 0x100200, not 0x7C00: the VMM stages the whole boot image at
-; 0x100000, the MBR is image bytes 0..511, and the MBR jumps to image byte 516
-; (after the 'PAY1' magic) which is guest physical 0x100000 + 0x204.
+; Linked at 0x80000, not 0x100000 and not 0x7C00: sector 1 is not an image the
+; VMM stages any more, it is data the MBR *reads off the disk* through virtio-blk
+; and puts below the 0xA0000 hole. The MBR jumps to 0x80000 + 4, past the 'PAY1'
+; magic it used to recognise the payload in the first place.
 ;
-; The payload is 32-bit code entered by the MBR's far jump, so its first
+; The payload is 32-bit code entered by a jump from the MBR, so its first
 ; instruction is the first byte after the magic word.
 ;
 ; WHAT IT PROVES
-;   1. It is running at all, and where: prints the GPA the MBR passed in.
+;   1. It is running at all, and where: it prints the GPA the MBR passed in EBX.
 ;   2. That GPA is the one the VMM published in the boot-info header (0x5008).
 ;      The MBR could not have invented it: it came from the VMM's KVM_SET_REGS.
+;      The VMM also stages the image at that GPA, so a match means the disk copy
+;      and the staged copy describe the same image.
 ;   3. The staged MBR is intact in RAM: its signature at GPA+510 is 0x55AA,
-;      which is the same 0xAA55 the VMM validated on the host side.
+;      which is the same 0xAA55 the VMM validated on the host side and the MBR
+;      read back off the disk.
 ;
-; This is the first payload in the project that is *not* at 0x7C00, which is
-; what makes it a boot payload rather than a test blob.
+; This is the first payload in the project that arrived over a device driver
+; rather than being pre-staged by the VMM, which is what makes milestone 7 a
+; disk-controller milestone instead of a memory-copy one.
 
 BITS 32
-ORG 0x100200
+ORG 0x80000
 
-; 'PAY1' at 0x100200, checked by the MBR, never executed (the MBR jumps past it
-; to 0x100204). Keeping the magic first means the payload's entry point is a
-; fixed offset from the image base, not something the payload has to compute.
+; 'PAY1' at 0x80000, checked by the MBR, never executed (the MBR jumps past it
+; to 0x80004). Keeping the magic first means the payload's entry point is a
+; fixed offset from the load address, not something the payload has to compute.
     dd 0x31594150
+
+    ; EBX holds the image GPA the MBR passed; `mov ax, 0x10` would keep only
+    ; its low 16 bits, turning 0x100000 into 0x100010.
+    mov ebp, ebx
 
     mov ax, 0x10
     mov ds, ax
@@ -33,19 +42,16 @@ ORG 0x100200
     mov ss, ax
     mov esp, 0x9F000
 
-    ; EAX = image GPA, handed over by the MBR in a register that survives the
-    ; real -> protected mode transition.
     mov esi, msg_running
     call puts
 
-    cmp eax, [0x5008]           ; bootinfo: boot_image_gpa
+    cmp [0x5008], ebp           ; bootinfo: boot_image_gpa
     jne fail_gpa
     mov esi, msg_gpa
     call puts
 
-    mov edi, eax
-    mov esi, [edi + 510]
-    and esi, 0xFFFF
+    mov edi, ebp
+    movzx esi, word [edi + 510]
     cmp esi, 0xAA55
     jne fail_sig
     mov esi, msg_sig

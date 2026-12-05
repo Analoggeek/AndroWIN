@@ -2,11 +2,17 @@
  * guest/boot_payload_gas.s - GNU as fallback for guest/boot_payload.asm.
  *
  *   as --32 -o boot_payload.o boot_payload_gas.s
- *   ld -m elf_i386 -Ttext 0x100200 -e payload --oformat binary \
+ *   ld -m elf_i386 -Ttext 0x80000 -e payload --oformat binary \
  *          -o boot_payload.bin boot_payload.o
  *
- * Linked at 0x100200, the address the MBR jumps to: image base 0x100000 plus
- * one 512-byte sector plus the 4-byte 'PAY1' magic the MBR checks and skips.
+ * MILESTONE 7: sector 1 of the disk is not an image to be staged, it is the
+ * payload itself, and the MBR loads it to 0x80000 (below the 0xA0000 hole) and
+ * jumps to 0x80000 + 4. The 4 bytes skipped are the 'PAY1' magic, which is how
+ * the MBR knows it read a payload and not an empty sector.
+ *
+ * The image is still staged at 0x100000 by the VMM (milestone 6 behaviour, kept
+ * as the fallback path), so the checks below still describe the same boot image
+ * from two angles: the bytes the disk device served and the bytes in RAM.
  */
         .code32
         .text
@@ -14,9 +20,9 @@
 payload:
         .long   0x31594150              /* 'PAY1' */
 
-        /* EAX holds the image GPA from the MBR; `movw $0x10, %ax` would keep
+        /* EBX holds the image GPA from the MBR; `movw $0x10, %ax` would keep
          * only its low 16 bits, turning 0x100000 into 0x100010. */
-        movl    %eax, %ebp
+        movl    %ebx, %ebp              /* MBR leaves the image GPA in EBX */
 
         movw    $0x10, %ax
         movw    %ax, %ds
@@ -33,8 +39,7 @@ payload:
         call    puts
 
         movl    %ebp, %edi
-        movl    510(%edi), %esi
-        andl    $0xFFFF, %esi
+        movzwl  510(%edi), %esi
         cmpl    $0xAA55, %esi
         jne     fail_sig
         movl    $msg_sig, %esi

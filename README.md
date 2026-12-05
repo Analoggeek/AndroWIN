@@ -15,8 +15,8 @@ milestones — one milestone per commit, acceptance test first.
 | 4         | Long mode: PML4/PDPT/PD identity map, EFER.LME, 64-bit entry | done |
 | 5         | E820 handoff at 0x5000, 16-byte IDT gates, #UD in 64-bit | done |
 | 6         | Boot loader: MBR image, signature check, payload above 1 MiB | done |
-| 7         | Storage + input: virtio-blk, virtio-keyboard      | next |
-| 8         | UEFI (OVMF) + TPM 2.0 emulation                   | |
+| 7         | Storage: PCI bus, virtio-blk, MBR disk driver      | done |
+| 8         | Input: virtio-keyboard, then UEFI (OVMF) + TPM 2.0 | next |
 | 9         | Windows 11 boot bring-up                          | |
 
 ## Layout
@@ -38,7 +38,7 @@ Rules the code follows:
 * **Warnings are errors** (`-Werror`), and every ioctl failure carries a
   readable message via `kvm_last_error()`.
 
-## Milestones 1-6: what the run actually looks like
+## Milestones 1-7: what the run actually looks like
 
 ```sh
 make                                        # vmmon + both guest payloads
@@ -57,6 +57,9 @@ e820: map ok (3 entries)
 #UD in 64-bit
 done
 ./build/vmmon -d build/guest/boot.img
+boot: read sector 0 from disk
+boot: disk signature ok
+boot: payload found on disk
 boot: payload running
 boot: image GPA 0x100000 matches bootinfo
 boot: staged MBR signature is 0xAA55
@@ -113,24 +116,60 @@ boot sector (`CS:IP = 0000:7C00`, `AX = 0xAA55`, `EBX` = image GPA). The VMM
 validates the image on the host side (size, `0x55AA` at offset 510) because a
 corrupt image should fail with a message, not by executing random bytes.
 
-The payload is linked at **0x100200**, not 0x7C00. That is what makes this a
-boot loader and not just another stub: the MBR checks a `PAY1` magic at image
-offset 512 and jumps to `image GPA + 0x204`, so the payload runs from a memory
-region the VMM had to set up. There is no disk controller yet, so the VMM stages
-the whole image in RAM at 0x100000 and describes that window as E820 *reserved*
--- it is real RAM that the guest must not use as scratch while the boot image
-lives there. The payload then reads back the boot-info header's `boot_image_gpa`
-and the staged MBR's own signature, which proves both the handoff and the
-staging.
+The payload is not at 0x7C00. That is what makes this a boot loader and not just
+another stub: the MBR checks a `PAY1` magic at image offset 512 and jumps past
+it, so the payload runs from a memory region the loader had to set up. In
+milestone 6 the VMM still staged the whole image in RAM at 0x100000 and
+described that window as E820 *reserved*; milestone 7 replaces the staging with
+a disk read (below), while the staged copy stays as the payload's reference for
+the `boot_image_gpa` handoff.
 
 Two build notes worth knowing, both found the hard way:
 
-* The MBR and the payload are assembled **separately**, at 0x7C00 and 0x100200,
-  then concatenated. One flat binary at 0x7C00 gets every absolute address in
-  the payload wrong.
+* The MBR and the payload are assembled **separately**, at 0x7C00 and at the
+  payload's own load address, then concatenated. One flat binary at 0x7C00 gets
+  every absolute address in the payload wrong.
 * Only 512 bytes are in memory at 0x7C00, so the MBR's GDT lives inside the
-  first sector and the MBR must switch to protected mode before it can reach
-  0x100200 at all -- a real-mode segment base tops out below 0x110000.
+  first sector and the MBR must switch to protected mode before it can address
+  anything above 0x10FFEF -- the highest physical address a real-mode segment
+  base can reach.
+
+### Milestone 7: the disk is a device, not a copy
+
+The payload no longer arrives by being staged. Sector 1 is read off a virtio-blk
+device by a driver that lives in the 512-byte MBR:
+
+1. **PCI.** Config mechanism #1 on 0xCF8/0xCFC: the MBR scans bus 0 slots 0..31
+   for vendor `0x1AF4` / device `0x1042`. An empty slot reads all ones, so a
+   missing disk is one compare, not a timeout. The host bridge implements BAR
+   sizing (write all ones, read the mask back) and the `PCI_COMMAND` memory-space
+   bit; a device whose BAR was never assigned answers nothing.
+2. **virtio 1.0.** BAR0 holds the common-config page (0x00), the notify page
+   (0x1000) and the device config (0x2000, capacity at +0x00). The MBR publishes
+   the descriptor table, then the avail and used rings, enables queue 0, and
+   reads `capacity` to know the disk has two sectors.
+3. **Requests.** An avail ring entry points at a three-descriptor chain:
+   a 16-byte request header (type/read, LBA), a 512-byte data buffer, and a
+   status byte the device writes back. A write to the notify page is an MMIO
+   exit that makes the device walk the chain and fill the used ring; the guest
+   polls `used.idx`, because this VMM has no interrupt routing yet.
+4. **The read is the proof.** Sector 0 comes back with `0xAA55` at +510 -- the
+   same signature the VMM checks on the host side -- and sector 1 with `PAY1`.
+   Only then does the MBR jump to the payload, and `DRIVER_OK` is written after
+   both reads, because the spec allows a device to use a queue the moment it is
+   enabled.
+
+The whole driver is 512 bytes because nothing is copied and nothing is cleared:
+the descriptor table, the request header and the status byte live at fixed
+offsets inside the boot sector itself (it is RAM once loaded), and both rings sit
+in high RAM nothing has written, so they are zero without a single store. The
+device treats a bad chain (wrong length, a write-descriptor where a read belongs,
+a NEXT flag that loops) as a guest bug: it logs and fails the request instead of
+reading memory the guest did not offer.
+
+The `0xFE000000` BAR is deliberately outside the 2 MiB RAM region, so every BAR
+access is a genuine `KVM_EXIT_MMIO` the host must decode -- a shared memory
+window would make the "device" a pointer dereference.
 
 Guests can also use the debug port (0xE9): bytes written there appear in the
 host log as `dbgport: ...`, independent of the serial console.
@@ -146,7 +185,7 @@ correctly, not that hardware works.
 ```sh
 make            # -> build/vmmon
 make test       # milestone acceptance tests
-make check-kvm  # verify /dev/kvm accessibility
+make check-kvm  # verify /dev/kvm accessibility (exit 3 = no device)
 ./build/vmmon --help
 ```
 
