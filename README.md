@@ -1,0 +1,65 @@
+# vmmon
+
+A minimal x86-64 virtual machine monitor (VMM) on Linux/KVM, written in C.
+Long-term goal: boot Windows 11. Everything is built in small, testable
+milestones — one milestone per commit, acceptance test first.
+
+## Status
+
+| Milestone | Scope                                            | State |
+|-----------|--------------------------------------------------|-------|
+| 0         | Project skeleton, Makefile, CLI scaffolding      | done |
+| 1         | `kvm.c`: open `/dev/kvm`, API version check, create VM/vCPU | next |
+| 2         | `devices/serial.c`: 16550 UART on COM1, guest "hello" | |
+| 3         | Long mode setup: identity paging, GDT/IDT, real→long jump | |
+| 4         | VM exit loop: HLT, I/O, MMIO, shutdown handling   | |
+| 5         | Bootloader: minimal MBR/ELF loader, load a real kernel | |
+| 6         | Storage + input: virtio-blk, virtio-keyboard      | |
+| 7         | UEFI (OVMF) + TPM 2.0 emulation                   | |
+| 8         | Windows 11 boot bring-up                          | |
+
+## Layout
+
+```
+include/     public headers (kvm.h, devices.h, serial.h, log.h, vmmon.h)
+src/         main.c (CLI), log.c, kvm.c (all KVM ioctls live here)
+src/devices/ emulated hardware, one file per device
+tests/       acceptance tests per milestone (shell + later C unit tests)
+build/       out-of-tree output (git-ignored)
+```
+
+Rules the code follows:
+
+* **Only `src/kvm.c` includes `<linux/kvm.h>`.** Everything else sees opaque
+  handles, so KVM version differences are contained in one file.
+* **Devices talk to the VMM through `struct device_ops`** — adding hardware
+  never touches the main loop.
+* **Warnings are errors** (`-Werror`), and every ioctl failure carries a
+  readable message via `kvm_last_error()`.
+
+## Build & test
+
+```sh
+make            # -> build/vmmon
+make test       # milestone acceptance tests
+make check-kvm  # verify /dev/kvm accessibility
+./build/vmmon --help
+```
+
+## Host requirements (Ubuntu / Debian)
+
+```sh
+sudo apt update
+sudo apt install -y build-essential gcc make git \
+                    linux-headers-$(uname -r) \
+                    qemu-utils ovmf
+
+# hardware virtualization must be enabled in firmware
+egrep -c '(vmx|svm)' /proc/cpuinfo        # must be > 0
+sudo modprobe kvm_intel                   # or kvm_amd
+ls -l /dev/kvm
+sudo usermod -aG kvm "$USER"              # then re-login
+```
+
+`/dev/kvm` inside a container requires `--device /dev/kvm`. VMs inside VMs
+(nested virtualization) can be slow or unavailable.

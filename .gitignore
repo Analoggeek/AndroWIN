@@ -1,0 +1,20 @@
+# build output
+/build/
+*.o
+*.d
+*.a
+*.so
+
+# disk images / guest artifacts (never commit these)
+*.img
+*.qcow2
+*.iso
+*.vhd
+*.vhd/**
+
+# editor / tooling
+compile_commands.json
+.vscode/
+.idea/
+*.swp
+tags
