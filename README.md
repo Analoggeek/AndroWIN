@@ -16,16 +16,23 @@ milestones — one milestone per commit, acceptance test first.
 | 5         | E820 handoff at 0x5000, 16-byte IDT gates, #UD in 64-bit | done |
 | 6         | Boot loader: MBR image, signature check, payload above 1 MiB | done |
 | 7         | Storage: PCI bus, virtio-blk, MBR disk driver      | done |
-| 8         | Input: virtio-keyboard, then UEFI (OVMF) + TPM 2.0 | next |
-| 9         | Windows 11 boot bring-up                          | |
+| 8         | Input: virtio-keyboard, events into guest memory   | done |
+| 9         | Real UART: 16550 on COM1, polled guest drivers     | done |
+| 10        | Boot a real Linux bzImage with no firmware         | done |
+| 11        | Initrd, then a root filesystem                     | next |
+| 12        | UEFI (OVMF) + TPM 2.0                              | planned |
+| 13        | Windows 11 boot bring-up                           | planned |
 
 ## Layout
 
 ```
-include/     public headers (kvm.h, devices.h, serial.h, log.h, vmmon.h)
-src/         main.c (CLI), log.c, kvm.c (all KVM ioctls live here)
+include/     public headers (kvm.h, devices.h, serial.h, log.h, vmmon.h,
+             linuxboot.h -- the boot protocol structs, no kernel tree needed)
+src/         main.c (CLI), log.c, kvm.c (all KVM ioctls live here),
+             linuxboot.c (bzImage parsing + the zero page)
 src/devices/ emulated hardware, one file per device
-tests/       acceptance tests per milestone (shell + later C unit tests)
+tests/       acceptance tests (run_tests.sh) and offline unit tests
+             (linuxboot_test.c -- runs with no KVM and no kernel)
 build/       out-of-tree output (git-ignored)
 ```
 
@@ -269,6 +276,74 @@ the dispatcher only offers an access to devices whose window covers it.
 Guests can also use the debug port (0xE9): bytes written there appear in the
 host log as `dbgport: ...`, independent of the serial console.
 
+### Milestone 10: a real kernel, and no firmware at all
+
+Everything up to here booted a payload we wrote. Milestone 10 boots Linux:
+`-K bzImage` loads a real kernel and enters it with the x86 boot protocol, with
+no BIOS, no UEFI and no option ROMs in between.
+
+The protocol is the whole job, and it is small enough to state: a bzImage is a
+real-mode `setup` stub followed by the compressed kernel, and the stub's header
+at file offset `0x1f1` says where everything goes. Since protocol 2.12 a 64-bit
+loader is allowed to skip the stub entirely -- load the protected-mode payload
+itself, build `struct boot_params` ("the zero page") by hand, and jump to
+`load_address + 0x200` **in long mode** with `%rsi` pointing at the zero page.
+
+1. **Parse the header** (`linux_kernel_parse`). Magic, protocol >= 2.00,
+   `LOAD_HIGH` (a zImage needs the stub), and `XLF_KERNEL_64` (we only enter
+   64-bit). `syssize` is in 16-byte paragraphs; `setup_sects == 0` means 4.
+2. **Load address.** `pref_address` is not a hint -- it is the address the image
+   was linked for, so it wins even for a non-relocatable kernel. Without one,
+   `0x100000`. The kernel is copied there *before* the vCPU exists, because
+   nothing may write to it afterwards.
+3. **Build the zero page** (`linux_build_boot_params`). Start from a
+   `calloc`'d 4 KiB buffer, copy the setup header in, then fill the fields the
+   kernel actually reads: `type_of_loader = 0xff` (an honest "unknown loader"),
+   `loadflags = LOAD_HIGH`, `code32_start`, `cmd_line_ptr`, the E820 table and
+   `screen_info`. `sentinel` stays zero -- it is a broken-loader detector, and a
+   non-zero value makes the kernel discard most of what we wrote.
+4. **The E820 map** (`linux_build_e820`). Low RAM to `0x9FC00`, the EBDA and the
+   VGA hole reserved, then RAM above 1 MiB *minus* the ranges this loader owns
+   (the zero page, the command line, the page tables). Those ranges are removed,
+   not marked reserved: reserved memory may be reused by the kernel, and our
+   command line is not something it may reuse.
+5. **Long mode** (`vm_setup_long_mode`). A GDT with `__BOOT_CS` (0x10, L=1,
+   execute/read) and `__BOOT_DS` (0x18, read/write), both 4 GiB flat; unused
+   selectors marked unusable rather than merely empty, because KVM rejects a
+   present descriptor with selector 0. Then `CR3`, `CR4.PAE`, `CR0.PG` and
+   `EFER.LME` -- and in that order, since `PG` alone gives a 32-bit page walk and
+   `LME` alone does nothing. Interrupts are disabled and `%rsi` carries
+   `boot_params`.
+6. **The interrupt controller is KVM's.** `KVM_CREATE_IRQCHIP` gives the guest a
+   PIC, an IOAPIC and a local APIC; `KVM_CREATE_PIT2` gives it the 8254. None of
+   that is modelled here, and that is the point: a hand-written PIC would be a
+   third source of interrupt state to debug against a kernel that reconfigures
+   everything anyway.
+
+Two things are easy to get wrong and both fail as a triple fault with no
+message:
+
+* **The identity map must cover more than RAM.** Linux probes the LAPIC at
+  `0xFEE00000` and the IOAPIC at `0xFEC00000` before it has its own tables, and
+  an unmapped guest-physical address is a machine check. The PD is filled with
+  all 512 entries -- 1 GiB of coverage -- and reads outside a KVM memory slot
+  return all-ones, which is what firmware returns for "no device".
+* **CPUID must not promise more than the tables cover.** 512 x 2 MiB is 1 GiB,
+  so `0x80000008` reports a 32-bit physical address width. Tell a kernel it has
+  40 bits and it will happily use an address the tables do not describe.
+
+The expected end of this milestone is a **panic**, not a prompt: with no
+initrd there is no root filesystem to mount, and the kernel says so on the
+serial console after printing its version banner. `panic=-1` in the default
+command line keeps the guest parked at the panic so the log stays readable
+instead of rebooting in a loop.
+
+`tests/linuxboot_test.c` checks all of the above offline -- header decoding,
+E820 arithmetic and every zero-page offset -- against a synthetic bzImage, so a
+typo in a pad size is caught by `make test` instead of by a kernel that hangs
+before its first line. `VMMON_KERNEL=/path/to/bzImage make test` adds the
+handoff assertions against a real kernel.
+
 `make test` runs the acceptance suite. On a host **without** `/dev/kvm` the
 run-loop checks fall back to `tests/fakekvm.c`, an `LD_PRELOAD` shim that
 implements the KVM ioctls we use plus a tiny interpreter for the guest payload.
@@ -278,10 +353,17 @@ correctly, not that hardware works.
 ## Build & test
 
 ```sh
-make            # -> build/vmmon
-make test       # milestone acceptance tests
-make check-kvm  # verify /dev/kvm accessibility (exit 3 = no device)
+make                    # -> build/vmmon
+make test               # milestone acceptance tests
+make linuxboot-test     # the M10 protocol checks alone (seconds, no KVM)
+make check-kvm          # verify /dev/kvm accessibility (exit 3 = no device)
 ./build/vmmon --help
+
+# Boot a real kernel. Needs /dev/kvm; expect a panic about the missing rootfs.
+./build/vmmon -K /boot/vmlinuz-$(uname -r) -m 512 -vv
+
+# Same, but let the suite assert the handoff against that kernel too.
+VMMON_KERNEL=/boot/vmlinuz-$(uname -r) make test
 ```
 
 ## Host requirements (Ubuntu / Debian)
