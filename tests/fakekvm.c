@@ -334,6 +334,28 @@ static uint16_t imm16_at(uint32_t pc)
 	return (uint32_t)(mem_rd(pc) | (mem_rd((uint32_t)(pc + 1)) << 8));
 }
 
+/*
+ * Byte registers. ModRM register numbers 0-3 are AL/CL/DL/BL and 4-7 are
+ * AH/CH/DH/BH -- the high halves of AX/CX/DX/BX, not SP/BP/SI/DI. A UART driver
+ * saves the byte it is about to send in AH while it polls LSR in AL (`mov ah, al`
+ * ... `mov al, ah`), so getting this wrong loses the character.
+ */
+static uint32_t get_r8(int r)
+{
+	if (r < 4)
+		return cpu.gpr[r] & 0xFF;
+	return (cpu.gpr[r - 4] >> 8) & 0xFF;
+}
+
+static void set_r8(int r, uint32_t v)
+{
+	v &= 0xFF;
+	if (r < 4)
+		cpu.gpr[r] = (cpu.gpr[r] & 0xFFFFFF00u) | v;
+	else
+		cpu.gpr[r - 4] = (cpu.gpr[r - 4] & 0xFFFF00FFu) | (v << 8);
+}
+
 static void gpr_set16(int r, uint16_t v) { cpu.gpr[r] = (cpu.gpr[r] & 0xFFFF0000u) | v; }
 static uint16_t gpr_get16(int r) { return (uint16_t)cpu.gpr[r]; }
 
@@ -470,9 +492,26 @@ static int decode_mem_operand(uint32_t pc, uint32_t *addr, int *reg,
 	}
 
 	if (mod == 0) {
+		/* 32-bit addressing (any protected-mode payload): rm 0-3 and 6-7
+		 * are [reg] with no displacement, rm 5 is [disp32] with no base.
+		 * Treating rm != 5 as invalid was harmless only because every
+		 * payload so far used the absolute form -- the moment a helper
+		 * said `mov ecx, [edi]` the shim called it an unknown opcode.
+		 * Real-mode code keeps the old rule: there rm 5 is [di] and the
+		 * absolute form is rm 6. */
+		if (cpu.pm) {
+			if (rm == 5) {
+				*addr = host_rd32(g_region_gpa + pos);
+				*len = 6;
+			} else {
+				*addr = (uint32_t)cpu.gpr[rm];
+				*len = 2;
+			}
+			return 0;
+		}
 		if (rm != 5)
-			return -1;              /* [reg] with no displacement */
-		*addr = host_rd32(g_region_gpa + pos);
+			return -1;
+		*addr = host_rd16(g_region_gpa + pos);
 		*len = 6;
 		return 0;
 	}
@@ -514,7 +553,8 @@ static void raise_fault(int vec, uint64_t error)
 static enum step_result do_ljmp(int prefixed)
 {
 	uint32_t pc = at();
-	uint16_t target, sel;
+	uint32_t target;
+	uint16_t sel;
 	struct kvm_segment d;
 
 	/* A far jump from 16-bit (db=0) code into a D=1 code segment is the
@@ -525,21 +565,25 @@ static enum step_result do_ljmp(int prefixed)
 		return STEP_INVALID;
 
 	if (prefixed) {
-		target = rd16((uint32_t)(pc + 1));  /* 0x66 EA off32:sel16 */
-		sel = rd16((uint32_t)(pc + 5));
+		/* 66 EA off32:sel16 -- the 0x66 is at pc, so the opcode is at
+		 * pc + 1, the 32-bit offset at pc + 2 and the selector at
+		 * pc + 6. The offset must be read as 32 bits: truncating it to
+		 * 16 sent a payload entered above 0xFFFF back into low memory. */
+		target = rd32((uint32_t)(pc + 2));
+		sel = rd16((uint32_t)(pc + 6));
 	} else {
 		target = rd16((uint32_t)(pc + 1));  /* EA off16:sel16 */
 		sel = rd16((uint32_t)(pc + 3));
 	}
 
 	if (!g_gdt_valid || sel == 0 || sel + 7 > g_gdt_limit) {
-		advance(prefixed ? 7 : 5);
+		advance(prefixed ? 8 : 5);
 		raise_fault(13, sel);
 		return STEP_FAULT;
 	}
 	read_descriptor(g_gdt_base, sel >> 3, &d);
 	if (!d.present || !d.s || d.l || !d.db || !(d.type & 0x08)) {
-		advance(prefixed ? 7 : 5);
+		advance(prefixed ? 8 : 5);
 		raise_fault(13, sel);
 		return STEP_FAULT;
 	}
@@ -682,6 +726,11 @@ static enum step_result step(void)
 				advance(3);
 				return STEP_CONTINUE;
 			}
+			/* 0F 8x is Jcc rel16 in 16-bit code and Jcc rel32 in
+			 * 32-bit code; the shared handler picks the width from
+			 * the mode, so real mode just falls through to it. */
+			if (op2 >= 0x80 && op2 <= 0x8F)
+				goto shared;
 			fprintf(stderr, "fakekvm: real-mode 0F %02x /%d unsupported\n",
 				op2, (modrm >> 3) & 7);
 			return STEP_INVALID;
@@ -841,6 +890,26 @@ shared:
 		if (op2 == 0x01 && modrm == 0x1C &&
 		    mem_rd((uint32_t)(at() + 3)) == 0x25)
 			return do_lidt_at((uint32_t)(at() + 1), 1, 8);
+		/* 0F EA off32:sel16 -- the long-mode far jump, without a 0x66
+		 * prefix. paging tells it apart from an ordinary far jump, and
+		 * the descriptor has to be the L=1 code segment. Same instruction
+		 * as the 66 EA branch below, minus the prefix byte. */
+		if (op2 == 0xEA && g_paging) {
+			uint32_t target = host_rd32(g_region_gpa +
+						    (uint32_t)(cpu.eip + 2));
+			struct kvm_segment d;
+
+			read_descriptor(g_gdt_base, 1, &d);
+			if (!d.present || !d.l) {
+				advance(7);
+				raise_fault(13, 0x08);
+				return STEP_FAULT;
+			}
+			cpu.eip = target;
+			cpu.db = 0;
+			cpu.lm = 1;
+			return STEP_CONTINUE;
+		}
 		if (op2 == 0xB6 || op2 == 0xB7) {
 			/* movzx r32, r/m8|r/m16 -- the payload reads the staged
 			 * signature word with `movzwl 510(%edi), %esi`. */
@@ -857,19 +926,17 @@ shared:
 				advance(3);
 				return STEP_CONTINUE;
 			}
-			/* For 0F B6/B7 the ModRM is at at()+2, so the
-			 * decoder is handed at()+1 and its length is
-			 * measured from there. */
-			if (decode_mem_operand((uint32_t)(at() + 1), &addr, &reg,
+			/* For 0F B6/B7 the escape byte is at cpu.eip and the
+			 * ModRM at cpu.eip + 2, so the decoder is handed
+			 * cpu.eip + 1 (the 0F position) and the instruction is
+			 * one byte longer than the length it reports. */
+			if (decode_mem_operand(cpu.eip + 1, &addr, &reg,
 					       &len) < 0)
 				return STEP_INVALID;
 			if (!in_ram(addr, op2 == 0xB7 ? 2u : 1u))
 				return STEP_INVALID;
 			v = (op2 == 0xB6) ? host_byte(addr) : host_rd16(addr);
 			cpu.gpr[reg] = v;
-			/* decode_mem_operand() counts its length from the pc it
-			 * was given, and for a two-byte opcode that pc is one
-			 * byte past the opcode. */
 			advance(1 + len);
 			return STEP_CONTINUE;
 		}
@@ -943,13 +1010,20 @@ shared:
 		}
 		/* 0F EA: far jump whose target descriptor has L=1. This, not the
 		 * CR0 write, is what actually puts the CPU in 64-bit mode. */
-		if (op2 >= 0x80 && op2 <= 0x8F) { /* jcc rel32 */
+		if (op2 >= 0x80 && op2 <= 0x8F) {
+			/* Jcc: rel16 in 16-bit code, rel32 in 32-bit code. The width
+			 * follows the operand size, so a real-mode driver that jumps
+			 * around registers and helpers decodes correctly. */
+			int w16 = !cpu.pm && !g_opsize16;
 			uint32_t pc = at();
-			(void)0;
-			int32_t rel = (int32_t)host_rd32(g_region_gpa +
-							 (uint32_t)(pc + 2));
+			int32_t rel = w16
+				? (int32_t)(int16_t)rd16((uint32_t)(pc + 2))
+				: (int32_t)host_rd32(g_region_gpa +
+						     (uint32_t)(pc + 2));
+			uint32_t next = pc + (w16 ? 4u : 6u);
 			int taken;
 
+			g_opsize16 = 0;
 			switch (op2) {
 			case 0x84: taken = cpu.zf; break;               /* je  */
 			case 0x85: taken = !cpu.zf; break;              /* jne */
@@ -959,8 +1033,7 @@ shared:
 			case 0x83: taken = !cpu.cf && !cpu.zf; break;   /* jae */
 			default: return STEP_INVALID;
 			}
-			cpu.eip = taken ? (uint32_t)(pc + 6 + (uint32_t)rel)
-					: (uint32_t)(pc + 6);
+			cpu.eip = taken ? (uint32_t)(next + (uint32_t)rel) : next;
 			return STEP_CONTINUE;
 		}
 		if (op2 == 0xEA && g_paging) {
@@ -988,6 +1061,19 @@ shared:
 		advance(5);
 		g_opsize16 = 0;
 		return STEP_CONTINUE;
+
+	case 0x03: { /* add r32, r/m32 */
+		uint32_t addr;
+		int reg, len;
+
+		if (decode_mem_operand(cpu.eip, &addr, &reg, &len) < 0)
+			return STEP_INVALID;
+		if (!in_ram(addr, 4))
+			return STEP_INVALID;
+		cpu.gpr[reg] += host_rd32(addr);
+		advance(len);
+		return STEP_CONTINUE;
+	}
 
 	case 0x0D: /* or eax, imm32 (the "set CR0.PG" idiom) */
 		cpu.gpr[R_AX] |= host_rd32(g_region_gpa +
@@ -1021,6 +1107,28 @@ shared:
 		return STEP_CONTINUE;
 	}
 
+	case 0x30:   /* xor r/m8, r8 */
+	case 0x32: { /* xor r8, r/m8 -- `xor al, al` is how a boot sector zeroes AL */
+		uint8_t modrm = mem_rd((uint32_t)(cpu.eip + 1));
+
+		if ((modrm & 0xC0) != 0xC0)
+			return STEP_INVALID;
+		if (op == 0x30) {
+			uint32_t v = get_r8(modrm & 7) ^ get_r8((modrm >> 3) & 7);
+
+			set_r8(modrm & 7, v);
+			cpu.zf = (v == 0);
+		} else {
+			uint32_t v = get_r8((modrm >> 3) & 7) ^ get_r8(modrm & 7);
+
+			set_r8((modrm >> 3) & 7, v);
+			cpu.zf = (v == 0);
+		}
+		cpu.cf = 0;
+		advance(2);
+		return STEP_CONTINUE;
+	}
+
 	case 0x88:   /* mov r/m8, r8 */
 	case 0x8A: { /* mov r8, r/m8 */
 		uint32_t addr;
@@ -1029,14 +1137,9 @@ shared:
 
 		if ((modrm & 0xC0) == 0xC0) {
 			if (op == 0x88)
-				cpu.gpr[modrm & 7] =
-					(cpu.gpr[modrm & 7] & 0xFFFFFF00u) |
-					(cpu.gpr[(modrm >> 3) & 7] & 0xFF);
+				set_r8(modrm & 7, get_r8((modrm >> 3) & 7));
 			else
-				cpu.gpr[(modrm >> 3) & 7] =
-					(cpu.gpr[(modrm >> 3) & 7] &
-					 0xFFFFFF00u) |
-					(cpu.gpr[modrm & 7] & 0xFF);
+				set_r8((modrm >> 3) & 7, get_r8(modrm & 7));
 			advance(2);
 			return STEP_CONTINUE;
 		}
@@ -1052,10 +1155,9 @@ shared:
 			return STEP_MMIO_READ;
 		}
 		if (op == 0x88)
-			host_wr8(addr, (uint8_t)cpu.gpr[reg]);
+			host_wr8(addr, (uint8_t)get_r8(reg));
 		else
-			cpu.gpr[reg] = (cpu.gpr[reg] & 0xFFFFFF00u) |
-				       host_byte(addr);
+			set_r8(reg, host_byte(addr));
 		advance(len);
 		return STEP_CONTINUE;
 	}
@@ -1111,11 +1213,10 @@ shared:
 
 	case 0x3C: { /* cmp al, imm8: the byte half of the group-1 family. A hex
 		     * printer compares a digit against 10 before turning it into
-		     * 'a'..'f', so the flags must come from the low byte only. */
+		     * 'a'..'f', so the flags must come from the low byte only. It
+		     * is also how a real-mode serial driver checks a divisor latch. */
 		uint32_t imm = mem_rd((uint32_t)(cpu.eip + 1));
 
-		if (!cpu.pm)
-			return STEP_INVALID;
 		cpu_cmp(cpu.gpr[R_AX] & 0xFF, imm);
 		advance(2);
 		return STEP_CONTINUE;
@@ -1182,7 +1283,13 @@ shared:
 		if (op2 == 0x0F && mem_rd((uint32_t)(pc + 2)) == 0x01 &&
 		    mem_rd((uint32_t)(pc + 3)) == 0x1D) /* 66 0F 01 1D lidt */
 			return do_lidt_at((uint32_t)(pc + 1), 1, 7);
-		if (op2 == 0xEA) {
+		if (op2 == 0xEA && g_paging) {
+			/* 66 EA off32:sel16 with paging on: the long-mode
+			 * transition, whose target selector is the 64-bit code
+			 * segment (L=1). Without paging the very same encoding
+			 * is the ordinary real -> protected far jump, which
+			 * do_ljmp() models; borrowing this branch for it made
+			 * every 32-bit-only GDT fail with #GP(0x08). */
 			uint32_t target = host_rd32(g_region_gpa +
 						    (uint32_t)(pc + 3));
 			struct kvm_segment d;
@@ -1198,6 +1305,8 @@ shared:
 			cpu.lm = 1;
 			return STEP_CONTINUE;
 		}
+		if (op2 == 0xEA)
+			return do_ljmp(1);
 		/* 66 B8+r: mov r16, imm16 -- four bytes, not six */
 		if (op2 >= 0xB8 && op2 <= 0xBF) {
 			cpu.gpr[op2 - 0xB8] =
@@ -1232,13 +1341,36 @@ shared:
 		return STEP_INVALID;
 	}
 
-	case 0xEA: /* ljmp ptr32:16 (no prefix): not used by our payloads */
+	case 0xEA: /* ljmp ptr32:16 */
+		/* From 16-bit code this is EA off16:sel16 and do_ljmp() models
+		 * it. From 32-bit code (db=1) the offset is already 32 bits wide,
+		 * which is how lm.bin enters its L=1 segment: paging separates that
+		 * from the real -> protected jump and the descriptor must be L=1. */
+		if (cpu.db && g_paging) {
+			uint32_t target = host_rd32(g_region_gpa +
+						    (uint32_t)(cpu.eip + 1));
+			struct kvm_segment d;
+
+			read_descriptor(g_gdt_base, 1, &d);
+			if (!d.present || !d.l) {
+				advance(7);
+				raise_fault(13, 0x08);
+				return STEP_FAULT;
+			}
+			cpu.eip = target;
+			cpu.db = 0;
+			cpu.lm = 1;
+			return STEP_CONTINUE;
+		}
 		return do_ljmp(0);
 
 	case 0xB0: case 0xB1: case 0xB2: case 0xB3: /* mov r8, imm8 */
 	case 0xB4: case 0xB5: case 0xB6: case 0xB7:
-		gpr_set16(op - 0xB0, (uint32_t)((cpu.gpr[op - 0xB0] & 0xFF00) |
-						 mem_rd((uint32_t)(cpu.eip + 1))));
+		/* B4-B7 are AH/CH/DH/BH, not SP/BP/SI/DI: `mov al, 0x83` and
+		 * `mov ah, 0x20` must not land in the same byte. Writing the low
+		 * half of the GPR for both turned a driver's `mov ah, al` byte
+		 * save into a no-op. */
+		set_r8(op - 0xB0, mem_rd((uint32_t)(cpu.eip + 1)));
 		advance(2);
 		return STEP_CONTINUE;
 
@@ -1346,6 +1478,45 @@ shared:
 		advance(1);
 		return STEP_CONTINUE;
 
+	case 0xA8: { /* test al, imm8: a UART driver masks LSR against THRE.
+		     * Mode-independent, so no cpu.pm guard: real-mode drivers do
+		     * this before anything else runs. */
+		uint32_t imm = mem_rd((uint32_t)(cpu.eip + 1));
+
+		cpu.zf = ((cpu.gpr[R_AX] & 0xFF & imm) == 0);
+		cpu.cf = 0;
+		advance(2);
+		return STEP_CONTINUE;
+	}
+
+	case 0xF6: { /* group 3, r/m8 with imm8: test /0 (not /x!) */
+		uint8_t modrm = mem_rd((uint32_t)(cpu.eip + 1));
+		uint32_t imm;
+		uint32_t v;
+
+		if ((modrm >> 3) & 7)
+			return STEP_INVALID;
+		if ((modrm & 0xC0) == 0xC0) {
+			imm = mem_rd((uint32_t)(cpu.eip + 2));
+			v = cpu.gpr[modrm & 7] & 0xFF;
+			advance(3);
+		} else {
+			uint32_t addr;
+			int reg, len;
+
+			if (decode_mem_operand(cpu.eip, &addr, &reg, &len) < 0)
+				return STEP_INVALID;
+			if (!in_ram(addr, 1) || !in_ram((uint32_t)(addr + 1), 1))
+				return STEP_INVALID;
+			imm = host_byte(addr + 1);
+			v = host_byte(addr);
+			advance(len + 1);
+		}
+		cpu.zf = ((v & imm) == 0);
+		cpu.cf = 0;
+		return STEP_CONTINUE;
+	}
+
 	case 0x84: { /* test al, al */
 		if (mem_rd((uint32_t)(cpu.eip + 1)) != 0xC0)
 			return STEP_INVALID;
@@ -1427,27 +1598,38 @@ shared:
 	 * whatever it clobbers and the payload uses ebx/edi as well as eax/edx. */
 	case 0x50: case 0x51: case 0x52: case 0x53:
 	case 0x54: case 0x55: case 0x56: case 0x57:
-		if (!cpu.pm)
-			return STEP_INVALID;
-		push32(cpu.gpr[op - 0x50]);
-		advance(1);
-		return STEP_CONTINUE;
 	case 0x58: case 0x59: case 0x5A: case 0x5B:
 	case 0x5C: case 0x5D: case 0x5E: case 0x5F:
-		if (!cpu.pm)
-			return STEP_INVALID;
-		cpu.gpr[op - 0x58] = pop32();
+		/* push/pop r32, all eight registers and both modes. A routine saves
+		 * whatever it clobbers, and in real mode the shim keeps a 32-bit
+		 * stack anyway (push32/pop32), so the width does not depend on the
+		 * mode here -- only the register number does. */
+		if (op < 0x58)
+			push32(cpu.gpr[op - 0x50]);
+		else
+			cpu.gpr[op - 0x58] = pop32();
 		advance(1);
 		return STEP_CONTINUE;
 
-	case 0xE8: { /* call rel32 */
+	case 0xE8: { /* call rel16 / call rel32. The immediate width is the
+		     * operand size, not the mode: a 16-bit code section emits a
+		     * bare E8 rel16 even though the assembler's default in 32-bit
+		     * code is rel32, and 0x66 flips it. A boot sector that
+		     * factors its serial writer into a subroutine is the normal
+		     * case, so real mode needs this too. */
+		int width16 = (!cpu.pm && !g_opsize16) ||
+			      (cpu.pm && g_opsize16);
 		int32_t rel;
 
-		if (!cpu.pm)
-			return STEP_INVALID;
+		g_opsize16 = 0;
+		if (width16) {
+			rel = (int32_t)(int16_t)rd16((uint32_t)(cpu.eip + 1));
+			push32((uint32_t)(cpu.eip + 3));
+			cpu.eip = cpu.eip + 3 + (uint32_t)rel;
+			return STEP_CONTINUE;
+		}
 		rel = (int32_t)host_rd32(g_region_gpa +
-						 (uint32_t)(cpu.eip + 1));
-
+					 (uint32_t)(cpu.eip + 1));
 		push32((uint32_t)(cpu.eip + 5));
 		cpu.eip = cpu.eip + 5 + (uint32_t)rel;
 		return STEP_CONTINUE;
@@ -1775,9 +1957,7 @@ shared:
 		return STEP_CONTINUE;
 	}
 
-	case 0xC3: /* ret */
-		if (!cpu.pm)
-			return STEP_INVALID;
+	case 0xC3: /* ret: both modes, for the same reason as call/push/pop */
 		cpu.eip = pop32();
 		return STEP_CONTINUE;
 
@@ -1945,7 +2125,18 @@ static int fake_run(void)
 
 		for (i = 0; i < g_io_width && i < 4; i++)
 			v |= (uint32_t)data[i] << (8 * i);
-		cpu.gpr[g_io_in_reg] = v;
+		/*
+		 * A 1-byte IN loads AL only. Writing the whole 32-bit GPR throws
+		 * away the high half -- and a driver that keeps the character it
+		 * is about to send in AH (`mov ah, al`, poll LSR in AL, then
+		 * `mov al, ah`) sees its saved byte replaced by the LSR value.
+		 */
+		if (g_io_width == 1)
+			set_r8(0, v);
+		else if (g_io_width == 2)
+			gpr_set16(0, (uint16_t)v);
+		else
+			cpu.gpr[g_io_in_reg] = v;
 		g_io_in_reg = -1;
 	}
 	if (g_mmio_reg >= 0) {
@@ -2252,7 +2443,11 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			cpu.gpr[R_SI] = (uint32_t)g_regs.rsi;
 			cpu.gpr[R_DI] = (uint32_t)g_regs.rdi;
 			cpu.gpr[R_BP] = (uint32_t)g_regs.rbp;
-			cpu.gpr[R_SP] = 0x7C00;
+			/* The VMM sets up the stack; the shim must not invent one.
+			 * It used to hardcode 0x7C00 here, which hid the fact that
+			 * vm_setup_real_mode() left RSP at 0 -- a guest that called
+			 * a subroutine worked on the shim and faulted on KVM. */
+			cpu.gpr[R_SP] = (uint32_t)g_regs.rsp;
 			g_opsize16 = 0;
 			g_addrsize32 = 0;
 			cpu.lm = 0;

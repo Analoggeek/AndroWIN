@@ -7,6 +7,7 @@
  */
 #include <errno.h>
 #include <stdlib.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -28,12 +29,35 @@ static int pio_trace_level(const struct vm *vm)
 	return vm->io_log_level;
 }
 
+/*
+ * Guest time. Kept in one pointer rather than handed to every handler: the clock
+ * is a property of the running VM, exactly like the RAM pointer, and a device that
+ * had to be passed one more context argument to ask "how long has the guest been
+ * running" would be a device that is harder to write for no gain.
+ *
+ * Only one VM runs per process, and vm_init() is where that stops being an
+ * assumption: it publishes itself here.
+ */
+static struct vm *g_running_vm;
+
+uint64_t vm_clock_ns(void)
+{
+	return g_running_vm != NULL ? g_running_vm->clock_ns : 0;
+}
+
+void vm_clock_advance(struct vm *vm, uint64_t ns)
+{
+	if (vm != NULL)
+		vm->clock_ns += ns;
+}
+
 int vm_init(struct vm *vm)
 {
 	if (vm == NULL)
 		return -1;
 
 	memset(vm, 0, sizeof(*vm));
+	g_running_vm = vm;
 	vm->kvm.fd = -1;
 	vm->kvmvm.fd = -1;
 	vm->vcpu.fd = -1;
@@ -77,6 +101,11 @@ void vm_destroy(struct vm *vm)
 			vm->devs[i]->destroy(vm, vm->dev_data[i]);
 	}
 	vm->ndevs = 0;
+
+	/* No VM is running after this: a device that asks the clock would
+	 * otherwise read a counter belonging to a torn-down machine. */
+	if (g_running_vm == vm)
+		g_running_vm = NULL;
 
 	if (vm->ram != NULL) {
 		munmap(vm->ram, vm->ram_size);
@@ -300,6 +329,18 @@ int vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip)
 	memset(&regs, 0, sizeof(regs));
 	regs.rflags = 0x2;
 	regs.rip = ip;
+	/*
+	 * A real-mode guest needs a stack before it can CALL anything, and a
+	 * bootloader's output routine is a subroutine precisely because it is
+	 * called from everywhere. Leaving RSP at 0 meant the first PUSH wrote to
+	 * 0xFFFFFFFC, which is outside RAM: the shim reported "unsupported
+	 * opcode 0x00 at 0" and real KVM would have raised #PF.
+	 *
+	 * 0x7C00 is where a BIOS stands the stack on a real boot: it grows down
+	 * away from the MBR entry point, so the sector the guest is executing
+	 * from is never written over.
+	 */
+	regs.rsp = 0x7C00;
 	/* BIOS/EDD convention for an MBR entry: AX = 0xAA55 means "you were
 	 * loaded as a boot sector", EBX = destination of the drive access. Our
 	 * payloads ignore both; a real boot sector can check AX. */
@@ -330,10 +371,29 @@ static int handle_pio(struct vm *vm, const struct kvm_run *run)
 		run->exit_reason, io->direction == KVM_EXIT_IO_IN ? "in" : "out",
 		io->port, io->size);
 
+	/*
+	 * Every port access is a guest step, so this is where guest time comes
+	 * from. Advancing before the device sees it means a device may assume the
+	 * clock has moved since the previous exit but not since this one.
+	 */
+	vm_clock_advance(vm, VM_CLOCK_NS_PER_IO);
+
 	for (i = 0; i < vm->ndevs; i++) {
 		struct device_ops *d = vm->devs[i];
 		uint16_t port;
 		uint32_t b;
+
+		/*
+		 * A device that declares a port window owns it outright. Only a
+		 * device with no window (0,0) is offered everything, which is the
+		 * old behaviour and is now reserved for devices that really do
+		 * decode by port value themselves.
+		 */
+		if (d->pio_count != 0 &&
+		    (io->port < d->pio_base ||
+		     io->port + io->size * io->count > (unsigned)d->pio_base +
+						       d->pio_count))
+			continue;
 
 		/* KVM gives one exit per string-I/O iteration; the count tells us
 		 * how many consecutive accesses to replay. */

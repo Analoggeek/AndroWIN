@@ -60,6 +60,19 @@ struct vm {
 
 	/* RIP at the last KVM_RUN entry, for exception diagnostics. */
 	uint64_t last_rip;
+
+	/*
+	 * Guest time, in nanoseconds, advanced by the run loop itself.
+	 *
+	 * A device that needs to model duration -- a UART's shift register, a
+	 * timer, a DMA burst -- must not read the host clock: on the fake-KVM
+	 * shim the host clock runs in microseconds per instruction, and on real
+	 * KVM the same guest would take a wildly different time. Neither is a
+	 * property of the guest. This counter is: it is derived from the number
+	 * of I/O exits the guest has caused, which is the guest's own behaviour
+	 * and is identical under both runners.
+	 */
+	uint64_t clock_ns;
 };
 
 int  vm_init(struct vm *vm);
@@ -99,5 +112,15 @@ int  vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip);
 
 /* Run until HLT or a fatal exit. Returns 0 on HLT, -1 on error. */
 int  vm_run(struct vm *vm);
+
+/*
+ * Guest-nanosecond clock.
+ *
+ * Advanced once per I/O exit, so it is a measure of guest activity, not of wall
+ * time. Devices may read it; only the run loop may advance it.
+ */
+#define VM_CLOCK_NS_PER_IO 1000u
+uint64_t vm_clock_ns(void);
+void     vm_clock_advance(struct vm *vm, uint64_t ns);
 
 #endif /* VMMON_VM_H */

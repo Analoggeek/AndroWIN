@@ -34,16 +34,17 @@ GUEST_IDT   := $(BUILD)/guest/idt.bin
 GUEST_CRASH := $(BUILD)/guest/crash.bin
 GUEST_LM    := $(BUILD)/guest/lm.bin
 GUEST_E820  := $(BUILD)/guest/e820.bin
+GUEST_S16   := $(BUILD)/guest/serial16.bin
 GUEST_BOOT  := $(BUILD)/guest/boot.img
 GUEST_ASM   := guest/hello.asm
 GUEST_GAS   := guest/hello_gas.s
-GUESTS      := hello pm idt crash
+GUESTS      := hello pm idt crash serial16
 NASM        := $(shell command -v nasm 2>/dev/null)
 
 .PHONY: all clean test test-fake guest run check-kvm install fmt help
 
 all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
-     $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT)
+     $(GUEST_LM) $(GUEST_E820) $(GUEST_S16) $(GUEST_BOOT)
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
@@ -56,7 +57,10 @@ $(BUILD)/%.o: %.c
 	@echo "  CC      $<"
 
 # Flat guest payloads. NASM is authoritative (guest/<n>.asm); the byte-identical
-# guest/<n>_gas.s is used when NASM is not installed.
+# guest/<n>_gas.s is used when NASM is not installed. hello and serial16 are
+# required to be byte-identical, and tests/run_tests.sh diffs their two builds
+# whenever NASM is present, so a twin that drifts fails the suite instead of
+# quietly changing what a NASM-less host runs.
 define GUEST_RULE
 $(BUILD)/guest/$(1).bin: $(if $(NASM),guest/$(1).asm,guest/$(1)_gas.s)
 	@mkdir -p $$(dir $$@)
@@ -73,9 +77,10 @@ endef
 
 $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 
-# Payloads whose page tables must land at fixed physical addresses need the
-# linker script: it encodes 0x7C00 for .text and 0x8000 for .pg, which keeps the
-# tables put no matter how the code grows.
+# Payloads whose page tables must land at fixed physical addresses. The NASM
+# sources pad themselves (`times (0x400 - ($ - $$))`), so they need no linker
+# script; the GNU as fallbacks do, and the script encodes 0x7C00 for .text and
+# 0x8000 for .pg so the tables stay put no matter how the code grows.
 LDSCRIPT_GUESTS := lm e820
 
 ifeq ($(NASM),)
@@ -91,6 +96,18 @@ $(BUILD)/guest/$(1).bin: guest/$(1)_gas.s guest/lm.ld
 endef
 
 $(foreach g,$(LDSCRIPT_GUESTS),$(eval $(call LDSCRIPT_RULE,$(g))))
+else
+# Without this branch a NASM host had no rule for these two payloads at all, so
+# a clean tree could not be rebuilt -- it only worked because the binaries were
+# already in build/.
+define LDSCRIPT_NASM_RULE
+$(BUILD)/guest/$(1).bin: guest/$(1).asm
+	@mkdir -p $(BUILD)/guest
+	nasm -f bin -o $$@ guest/$(1).asm
+	@echo "  NASM    $$@ ($$$$(wc -c < $$@) bytes)"
+endef
+
+$(foreach g,$(LDSCRIPT_GUESTS),$(eval $(call LDSCRIPT_NASM_RULE,$(g))))
 endif
 # Test-only stand-in for /dev/kvm (see tests/fakekvm.c). Built always so hosts
 # without KVM can still exercise the run loop; never linked into vmmon.
@@ -172,7 +189,7 @@ test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
-		$(GUEST_BOOT) $(BOOT_MBR)
+		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16)
 
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
@@ -181,6 +198,7 @@ test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_IDT)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_LM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_S16)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -d $(GUEST_BOOT)
 
 # Nothing here removes a source file: the build never writes outside $(BUILD).

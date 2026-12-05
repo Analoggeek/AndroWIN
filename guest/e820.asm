@@ -68,7 +68,12 @@ pm32:
     mov cr0, eax
 
     lgdt [gdt64_desc]
-    jmp 0x08:lm64
+    ; 0F EA off32:sel16 -- the long-mode far jump. Spelled as bytes because the
+    ; target is an offset in a code section NASM has not sized yet; the 32-bit
+    ; immediate form is what the CPU expects here.
+    db 0x0F, 0xEA
+    dd lm64
+    dw 0x08
 
 BITS 64
 lm64:
@@ -79,73 +84,32 @@ lm64:
     mov esp, 0x7C00
 
     ; ---- 1) map validation ----
-    mov ebx, 0x5000             ; handoff base
-    mov eax, [ebx]              ; entry count
-    cmp eax, 1
-    jb .bad1
-    cmp eax, 16
-    ja .bad1
-
-    ; entry 0: base must be 0 and type must be usable(1)
-    mov ecx, [ebx + 8]          ; base low dword
-    test ecx, ecx
-    jnz .bad2
-    mov ecx, [ebx + 12]         ; base high dword
-    test ecx, ecx
-    jnz .bad2
-    mov ecx, [ebx + 24]         ; type of entry 0 (8 + 16)
-    cmp ecx, 1
-    jne .bad2
-
-    ; walk the entries: length != 0, end <= 2 MiB, accumulate usable bytes
-    mov edi, ebx
-    add edi, 8
-    mov esi, 0                  ; total usable
-.next:
-    mov ecx, [edi + 8]          ; length low
-    test ecx, ecx
-    jz .bad3
-    mov ecx, [edi + 12]         ; length high
-    test ecx, ecx
-    jnz .bad3                   ; any range over 4 GiB is wrong for us
-    mov ecx, [edi]              ; base low
-    add ecx, [edi + 8]          ; end = base + len
-    cmp ecx, 0x200000           ; 2 MiB
-    ja .bad3
-    mov ecx, [edi + 16]         ; type
-    cmp ecx, 1
-    jne .skip
-    add esi, [edi + 8]
-.skip:
-    mov ecx, 3
-    add edi, 24
-    sub eax, 1
-    jnz .next
-
-    test esi, esi
-    jz .bad4
-
-    mov esi, msg_ok
-    call puts
-    jmp .idtdone
-
-.bad1:
+    ; Done by a BITS 32 helper below, not inline: in 64-bit mode `[ebx+8]` needs
+    ; a 0x67 address-size prefix, which is correct code but a decode path no
+    ; other payload uses. The helper runs with the same flat segments, so the
+    ; only thing that changes is which section it is assembled in.
+    call check_map              ; 0 = ok, 1..4 = which check failed
+    test eax, eax
+    jz .mapok
     mov esi, bad1
-    jmp .bad
-.bad2:
+    cmp eax, 1
+    je .bad
     mov esi, bad2
-    jmp .bad
-.bad3:
+    cmp eax, 2
+    je .bad
     mov esi, bad3
-    jmp .bad
-.bad4:
+    cmp eax, 3
+    je .bad
     mov esi, bad4
 .bad:
     call puts
     hlt
     jmp $
 
-.idtdone:
+.mapok:
+    mov esi, msg_ok
+    call puts
+
     ; ---- 2) 64-bit IDT ----
     lidt [abs idt_desc]         ; abs: RIP-relative would need a relocatable disp
 
@@ -162,8 +126,8 @@ cont:
 ; puts: esi -> NUL-terminated string. Writes to COM1 and the 0xE9 debug port.
 ; ---------------------------------------------------------------------------
 puts:
-    push eax
-    push edx
+    push rax
+    push rdx
 .loop:
     lodsb
     test al, al
@@ -174,8 +138,8 @@ puts:
     out dx, al
     jmp .loop
 .done:
-    pop edx
-    pop eax
+    pop rdx
+    pop rax
     ret
 
 handler_ud:
@@ -183,6 +147,79 @@ handler_ud:
     call puts
     jmp cont
 
+; ---------------------------------------------------------------------------
+; check_map: validate the boot-info map at 0x5000.
+;   in:  nothing       out: eax = 0 ok, 1 count, 2 entry 0, 3 walk, 4 no usable
+; Assembled as 32-bit code so the base+displacement operands need no 0x67
+; address-size prefix; it is called from 64-bit code with the same flat
+; segments, so nothing else differs. Clobbers EBX, ECX, EDI, ESI.
+; ---------------------------------------------------------------------------
+BITS 32
+check_map:
+    ; Absolute operands only: [ebx+8] would be 8B 43 08, the ModRM form, and
+    ; the shim's interpreter models just the [disp32] one. The VMM runs this on
+    ; real KVM too, where either encoding is correct -- the absolute form is
+    ; simply the one both can decode.
+    mov eax, [0x5000]           ; entry count
+    cmp eax, 1
+    jb .cm_bad1
+    cmp eax, 16
+    ja .cm_bad1
+
+    ; entry 0: base must be 0 and type must be usable(1)
+    mov ecx, [0x5018]           ; entry 0, base low dword (header is 24 B)
+    test ecx, ecx
+    jnz .cm_bad2
+    mov ecx, [0x501C]           ; entry 0, base high dword
+    test ecx, ecx
+    jnz .cm_bad2
+    mov ecx, [0x5028]           ; entry 0, type (base 8 + len 8 + 16)
+    cmp ecx, 1
+    jne .cm_bad2
+
+    ; walk the entries: length != 0, end <= 2 MiB, accumulate usable bytes
+    mov edi, 0x5018             ; first entry
+    mov esi, 0                  ; total usable
+.cm_next:
+    mov ecx, [edi + 8]          ; length low (ModRM form, decoded in 32-bit)
+    test ecx, ecx
+    jz .cm_bad3
+    mov ecx, [edi + 12]         ; length high
+    test ecx, ecx
+    jnz .cm_bad3                ; any range over 4 GiB is wrong for us
+    mov ecx, [edi]              ; base low
+    add ecx, [edi + 8]          ; end = base + len
+    cmp ecx, 0x200000           ; 2 MiB
+    ja .cm_bad3
+    mov ecx, [edi + 16]         ; type
+    cmp ecx, 1
+    jne .cm_skip
+    add esi, [edi + 8]
+.cm_skip:
+    add edi, 24
+    sub eax, 1
+    jnz .cm_next
+
+    test esi, esi
+    jz .cm_bad4
+
+    xor eax, eax
+    ret
+
+.cm_bad1:
+    mov eax, 1
+    ret
+.cm_bad2:
+    mov eax, 2
+    ret
+.cm_bad3:
+    mov eax, 3
+    ret
+.cm_bad4:
+    mov eax, 4
+    ret
+
+BITS 64
 msg_ok:   db 'e820: map ok (3 entries)', 10, 0
 msg_ud:   db '#UD in 64-bit', 10, 0
 msg_done: db 'done', 10, 0
@@ -238,27 +275,37 @@ gdt64_desc:
 
 ; 64-bit trap gate (16 bytes): offset 15:0, selector, IST, type/attr,
 ; offset 31:16, offset 63:32, reserved.
-%macro GATE64 1
-    dw (%1 & 0xFFFF)
+;
+; No parameter: NASM 3 refuses `&` and `>>` on a macro argument that is still a
+; forward reference into a not-yet-assembled section, and the handler is below
+; this point in the file. Referencing the label directly keeps it an ordinary
+; expression; ORG 0x7C00 puts nothing in the upper dword, so the 63:32 field is
+; simply the zero the format requires.
+%macro GATE64 0
+    dw handler_ud
     dw 0x08
     db 0x00
     db 0x8E
-    dw ((%1 >> 16) & 0xFFFF)
-    dd ((%1 >> 32) & 0xFFFFFFFF)
+    dw ((handler_ud - $$) >> 16)
+    dd 0
     dd 0
 %endmacro
 
+; Seven gates, not 32: only vector 6 can ever fire here, and the tables sit at
+; 0x8000 (pml4), so this region has exactly 0x400 bytes before the padding to
+; that page. 32 gates would need 512 and would not fit -- the GAS twin has
+; always emitted seven, and the image is the same either way.
 align 16
 idt:
 %assign vec 0
-%rep 32
-    GATE64 handler_ud
+%rep 7
+    GATE64
 %assign vec vec+1
 %endrep
 idt_end:
 idt_desc:
     dw idt_end - idt - 1
-    dq idt
+    dd idt
 
 ; --------------------------------------------------------- page tables
 times (0x400 - ($ - $$)) db 0

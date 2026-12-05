@@ -140,12 +140,36 @@ gdt_desc:
 
 ; One 32-bit trap gate per vector: present, DPL 0, selector 0x08, type 0xF
 ; (trap: interrupts stay enabled while the handler runs).
-%macro IDT_ENTRY 1
-    dw (%1 & 0xFFFF)        ; handler offset 15:0
+;
+; Three macros instead of one taking the handler as a parameter: NASM 3 refuses
+; `&` and `>>` on a macro argument that is still a forward reference ("may only
+; be applied to scalar values"). Each handler gets its own macro so the label
+; stays a normal expression, and the two halves are written differently for the
+; same reason -- `dw handler_ud` assembles fine, but nothing may be done to it
+; until the final pass, so the high half uses a $$-relative value instead. Both
+; halves agree because ORG 0x7C00 has no bits above 16.
+%macro IDT_ENTRY_UD 0
+    dw handler_ud                           ; handler offset 15:0
     dw 0x08                 ; code selector
     db 0x00                 ; IST / reserved
     db 0x8E                 ; P=1, DPL=0, 32-bit trap gate (0x0F)
-    dw ((%1 >> 16) & 0xFFFF); handler offset 31:16
+    dw ((handler_ud - $$) >> 16)            ; handler offset 31:16
+%endmacro
+
+%macro IDT_ENTRY_GP 0
+    dw handler_gp
+    dw 0x08
+    db 0x00
+    db 0x8E
+    dw ((handler_gp - $$) >> 16)
+%endmacro
+
+%macro IDT_ENTRY_GENERIC 0
+    dw handler_generic
+    dw 0x08
+    db 0x00
+    db 0x8E
+    dw ((handler_generic - $$) >> 16)
 %endmacro
 
 align 8
@@ -153,11 +177,11 @@ idt:
 %assign vec 0
 %rep 32
 %if vec == 6
-    IDT_ENTRY handler_ud
+    IDT_ENTRY_UD
 %elif vec == 13
-    IDT_ENTRY handler_gp
+    IDT_ENTRY_GP
 %else
-    IDT_ENTRY handler_generic
+    IDT_ENTRY_GENERIC
 %endif
 %assign vec vec+1
 %endrep

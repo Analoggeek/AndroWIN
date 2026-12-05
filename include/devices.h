@@ -34,6 +34,18 @@ struct device_ops {
 	 */
 	void (*set_bar)(void *dev, uint64_t base);
 
+	/*
+	 * The I/O port window this device answers for, or (0, 0) for "none".
+	 *
+	 * Without it the run loop has to hand every port access to every device,
+	 * and the last device that returns a value wins -- which is how a UART
+	 * read of the divisor latch came back as 0xFF from an unrelated device
+	 * that owned a different port. A device that claims a window owns it; the
+	 * run loop asks nobody else.
+	 */
+	uint16_t pio_base;
+	uint16_t pio_count;
+
 	/* Called once at setup, in registration order. 0 ok, <0 errno-ish. */
 	int  (*init)(struct vm *vm, void *dev);
 

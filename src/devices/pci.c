@@ -365,6 +365,10 @@ static int pci_host_init_dev(struct vm *vm, void *dev)
 
 const struct device_ops pci_host_ops = {
 	.name = "pci-host",
+	/* Config mechanism #1 owns 0xCF8..0xCFF and nothing else. Without this
+	 * the bridge answered every port the guest read, including COM1's. */
+	.pio_base = PCI_CONFIG_ADDR,
+	.pio_count = 8,
 	.init = pci_host_init_dev,
 	.pio_out = pio_out,
 	.pio_in = pio_in,

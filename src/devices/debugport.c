@@ -91,6 +91,11 @@ static void debugport_dev_destroy(struct vm *vm, void *dev)
 
 const struct device_ops debugport_ops = {
 	.name = "debugport-0xe9",
+	/* One byte, port 0xE9, and nothing else. A device that claims no window
+	 * is offered every port access, so the bridge, the UART and this port
+	 * would all answer COM1 reads and the last one would win. */
+	.pio_base = DEBUGPORT_BASE,
+	.pio_count = 1,
 	.init = debugport_dev_init,
 	.pio_out = debugport_dev_pio_out,
 	.pio_in = debugport_dev_pio_in,

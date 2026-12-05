@@ -38,12 +38,20 @@ Rules the code follows:
 * **Warnings are errors** (`-Werror`), and every ioctl failure carries a
   readable message via `kvm_last_error()`.
 
-## Milestones 1-8: what the run actually looks like
+## Milestones 1-9: what the run actually looks like
 
 ```sh
 make                                        # vmmon + both guest payloads
 ./build/vmmon -g build/guest/hello.bin
 Hello
+serial: divisor latch reads back
+./build/vmmon -g build/guest/serial16.bin
+serial16: 16-bit polled output
+serial16: 32-bit polled output
+serial16: registers read back
+./build/vmmon -b 9600 -g build/guest/hello.bin   # same bytes, later
+Hello
+serial: divisor latch reads back
 ./build/vmmon -g build/guest/pm.bin
 Hello from 32-bit protected mode
 ./build/vmmon -g build/guest/lm.bin
@@ -214,6 +222,49 @@ function and, with it, the guest-ward direction:
 release, SYN) fed to the device before the vCPU starts, so the payload's poll loop
 has something to find. `a`, `d`, `m`, `x` and Enter are mapped; a character the
 map does not know is refused with a message rather than silently dropped.
+
+### Milestone 9: a real UART, and a driver that treats it as one
+
+Until now `out 0x3F8` printed a byte, because a device answered the port and the
+VMM wrote the result to stdout. That is a byte sink, not a serial port: it never
+says no. Milestone 9 replaces it with a 16550 model on `0x3F8`-`0x3FF` and
+rewrites the guest as the kind of driver every bootloader has:
+
+1. **Registers.** THR/RBR (0), IER (1), IIR/FCR (2), LCR (3), MCR (4), LSR (5),
+   MSR (6), SCR (7) -- plus DLL/DLM at 0 and 1 while LCR.DLAB is set. The MCR and
+   IER bits are latched and read back, the scratch register round-trips, and IIR
+   reports the FIFO-enable bits from FCR, so a driver that checks what it wrote
+   finds it there.
+2. **LSR tells the truth.** `THRE` (0x20) is set whenever the transmitter can
+   accept a byte; `TEMT` (0x40) only when the shift register is empty too. By
+   default there is no throttle and a byte is complete the moment it is written.
+   With `-b/--baud RATE` the device opens a real transmit window of
+   `10e9/RATE` ns per byte using the guest clock, `THRE` stays clear while it is
+   open, `TEMT` clears as soon as a byte is pending, and a `TEMT` poll blocks
+   until the line is genuinely idle.
+3. **The guest polls.** `hello.asm` programs 8N1 and a divisor, then for every
+   byte polls `LSR.THRE`, writes `THR`, and at the end waits for `LSR.TEMT` so the
+   last byte has shifted out before the `HLT`. It then re-reads the divisor
+   through the DLAB window and prints `serial: divisor latch reads back` only if
+   the latch, not the console, received it. Against a device that ignored DLAB
+   that line would be `serial: divisor latch clobbered`.
+4. **A second guest proves it is a device.** `serial16.bin` is written
+   separately: it programs divisor 2, prints a line from 16-bit real mode, checks
+   LCR/MCR/IIR/SCR readbacks, then switches to 32-bit protected mode and prints
+   two more lines with the same polled sequence. Same device, different binary,
+   both code models.
+
+Why the poll matters: the throttled run is the test that cannot be faked. At
+9600 baud a byte takes ~1.04 ms, so a driver that skips the `THRE` check loses
+characters and the output changes; the suite requires the same bytes and at
+least one `LSR` read per byte transmitted. The unthrottled run is what makes
+the default fast.
+
+One host-side bug this milestone had to fix first: `handle_pio()` offered every
+port access to every device and the *last* device that answered won, so
+`debugport` and the PCI host bridge were overwriting the UART's answers. Devices
+now declare a port window (`pio_base`, `pio_count`) in `struct device_ops`, and
+the dispatcher only offers an access to devices whose window covers it.
 
 Guests can also use the debug port (0xE9): bytes written there appear in the
 host log as `dbgport: ...`, independent of the serial console.

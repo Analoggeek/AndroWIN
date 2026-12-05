@@ -39,13 +39,16 @@ static void usage(FILE *out, const char *argv0)
 		"  -d, --disk PATH       boot image (512-byte MBR + payload) attached\n"
 		"                        as a virtio-blk disk and entered at 0x7C00\n"
 		"  -k, --keys STRING     scripted keystrokes for the virtio keyboard\n"
+		"  -b, --baud RATE       COM1 line rate; 0 (default) is unthrottled and\n"
+		"                        makes LSR.THRE read as a constant, any other\n"
+		"                        value makes a driver poll for it\n"
 		"  -h, --help            show this help and exit\n"
 		"  -V, --version         print version and exit\n"
 		"  -v, --verbose         more logging (repeat: -vv shows I/O exits)\n"
 		"  -q, --quiet           errors only\n"
 		"\n"
-		"guest binaries are COM1 (0x3F8) writers; the VMM prints those bytes\n"
-		"to stdout. milestone %d.\n",
+		"guest binaries drive the emulated 16550 on COM1 (0x3f8-0x3ff); the\n"
+		"VMM prints transmitted bytes to stdout. milestone %d.\n",
 		argv0, VMMON_MILESTONE);
 }
 
@@ -72,7 +75,7 @@ static int check_boot_image(const char *path, const void *data, size_t len)
 
 /* Returns 0 on success, or an exit code. */
 static int run_guest(const char *path, const char *disk, int verbose,
-		     const char *keys)
+		     const char *keys, unsigned baud)
 {
 	struct vm vm;
 	struct serial_dev serial;
@@ -116,6 +119,12 @@ static int run_guest(const char *path, const char *disk, int verbose,
 
 	if (vm_add_device(&vm, &serial_ops, &serial) < 0)
 		goto out_vm;
+	/*
+	 * The line rate is a property of the wire the VMM pretends to have, so it
+	 * is a host-side knob: a driver may not ask for it and a device must not
+	 * invent one. Left at 0 the transmitter is instantaneous.
+	 */
+	serial_set_baud(&serial, baud);
 	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
 		goto out_vm;
 
@@ -219,6 +228,7 @@ int main(int argc, char **argv)
 	const char *guest = NULL;
 	const char *disk = NULL;
 	const char *keys = NULL;
+	unsigned baud = 0;
 	int verbose = 0;
 	int quiet = 0;
 
@@ -277,6 +287,18 @@ int main(int argc, char **argv)
 			keys = arg + 7;
 			continue;
 		}
+		if (strcmp(arg, "-b") == 0 || strcmp(arg, "--baud") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a line rate", arg);
+				return VMMON_EUSAGE;
+			}
+			baud = (unsigned)strtoul(argv[++i], NULL, 10);
+			continue;
+		}
+		if (strncmp(arg, "--baud=", 7) == 0) {
+			baud = (unsigned)strtoul(arg + 7, NULL, 10);
+			continue;
+		}
 		if (arg[0] == '-' && arg[1] == 'v') {
 			int ok = 1;
 			for (const char *p = arg + 1; *p; p++)
@@ -311,5 +333,5 @@ int main(int argc, char **argv)
 		return VMMON_OK;
 	}
 
-	return run_guest(guest, disk, verbose, keys);
+	return run_guest(guest, disk, verbose, keys, baud);
 }

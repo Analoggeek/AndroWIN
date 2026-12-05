@@ -18,6 +18,7 @@ GUEST_LM=${7:-build/guest/lm.bin}
 GUEST_E820=${8:-build/guest/e820.bin}
 GUEST_BOOT=${9:-build/guest/boot.img}
 MBR_BIN=${10:-build/guest/boot_mbr.bin}
+GUEST_S16=${11:-build/guest/serial16.bin}
 fail=0
 skip=0
 
@@ -76,6 +77,47 @@ case "$hex" in
 	*)              bad  "guest code: mov dx,0x3f8 / out dx,al / hlt" ;;
 esac
 
+# ---------------------------------------------------------------- GAS twins
+# Every payload has a NASM source (authoritative) and a GNU as twin that must
+# assemble to the same bytes, or a host without NASM runs a different guest than
+# the one the tests describe. Checked only where both toolchains exist.
+nasm_bin=$(command -v nasm 2>/dev/null)
+if [ -n "$nasm_bin" ] && command -v as >/dev/null 2>&1 && \
+   command -v ld >/dev/null 2>&1; then
+	srcdir=$(dirname "$0")/../guest
+	tmpd=${TMPDIR:-/tmp}/vmmon-twins.$$
+	mkdir -p "$tmpd" || tmpd=
+	for twin in hello serial16; do
+		[ -n "$tmpd" ] || break
+		if [ ! -f "$srcdir/${twin}.asm" ] || [ ! -f "$srcdir/${twin}_gas.s" ]; then
+			bad "twin $twin: missing source or GAS twin"
+			continue
+		fi
+		if ! "$nasm_bin" -f bin -o "$tmpd/$twin.n.bin" \
+				"$srcdir/${twin}.asm" >/dev/null 2>&1; then
+			bad "twin $twin: NASM build failed"
+			continue
+		fi
+		if ! as --32 -o "$tmpd/$twin.o" "$srcdir/${twin}_gas.s" \
+				>/dev/null 2>&1 ||
+		   ! ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
+				-o "$tmpd/$twin.g.bin" "$tmpd/$twin.o" >/dev/null 2>&1; then
+			bad "twin $twin: GNU as build failed"
+			continue
+		fi
+		if cmp -s "$tmpd/$twin.n.bin" "$tmpd/$twin.g.bin"; then
+			pass "twin $twin: NASM and GNU as produce identical bytes ($(wc -c < "$tmpd/$twin.n.bin") bytes)"
+		else
+			bad "twin $twin: NASM and GNU as builds differ"
+		fi
+	done
+	if [ -n "$tmpd" ]; then
+		rm -rf "$tmpd"
+	fi
+else
+	skp "GAS twin byte-identity (needs nasm, as and ld)"
+fi
+
 # ---------------------------------------------------------------- run helpers
 # Prefer a real KVM run. If there is no /dev/kvm, fall back to the fakekvm shim
 # and label those results FAKE so they are never mistaken for hardware runs.
@@ -112,8 +154,14 @@ if have_runner; then
 	out=$(run_guest "$GUEST" 2>/dev/null); rc=$?
 	if [ "$rc" -eq 0 ]; then pass "[$label] M1 hello.bin ran and HLTed (exit 0)"
 	else bad "[$label] M1 hello.bin ran and HLTed (exit $rc)"; fi
-	if [ "$out" = "Hello" ]; then pass "[$label] M1 stdout is exactly 'Hello'"
-	else bad "[$label] M1 stdout (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"; fi
+	# Since milestone 9 hello.bin is a driver, not a byte sink: it prints the
+	# greeting and then a line proving the divisor latches read back.
+	want_hello=$(printf 'Hello\nserial: divisor latch reads back')
+	if [ "$out" = "$want_hello" ]; then
+		pass "[$label] M1 stdout is the greeting plus the latch readback"
+	else
+		bad "[$label] M1 stdout (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	fi
 
 	trace=$(run_guest "$GUEST" -vv 2>&1 >/dev/null)
 	case "$trace" in
@@ -734,6 +782,133 @@ if have_runner && [ -f "$GUEST_BOOT" ]; then
 	esac
 else
 	skp "M8 virtio-input run"
+fi
+
+# ---------------------------------------------------------------- milestone 9
+# 16550 UART on COM1 (0x3F8-0x3FF). Acceptance is two independent guests: the
+# milestone-1 payload rewritten as a polled driver, and a second binary that
+# drives the same device from 16-bit real mode and 32-bit protected mode.
+if [ -f "$GUEST" ]; then
+	if grep -qa "serial: divisor latch reads back" "$GUEST"; then
+		pass "M9 hello.bin carries the divisor-latch readback string"
+	else
+		bad "M9 hello.bin carries the divisor-latch readback string"
+	fi
+	# A driver that never polls its transmitter is the bug this milestone
+	# exists to avoid: LSR (port 0x3FD) must be read before every THR write.
+	if grep -qa "serial: divisor latch clobbered" "$GUEST"; then
+		pass "M9 hello.bin can report a clobbered latch"
+	else
+		bad "M9 hello.bin can report a clobbered latch"
+	fi
+else
+	bad "M9 hello.bin missing ($GUEST)"
+fi
+
+if [ -f "$GUEST_S16" ]; then
+	pass "M9 serial16.bin built ($GUEST_S16)"
+	hex=$(od -An -tx1 "$GUEST_S16" | tr -d ' \n')
+	# LSR is 0x3FD: the polled driver must read it, so the image has to hold
+	# both "mov dx,0x3fd" and "in al,dx".
+	case "$hex" in
+	*bafd03ec*) pass "M9 serial16.bin polls LSR (BA FD 03 / EC)" ;;
+	*)          bad  "M9 serial16.bin polls LSR (BA FD 03 / EC)" ;;
+	esac
+	# The 32-bit half is entered with a 66 EA far jump into a D=1 segment.
+	case "$hex" in
+	*66ea*) pass "M9 serial16.bin has the 66 EA real -> protected far jump" ;;
+	*)      bad  "M9 serial16.bin has the 66 EA real -> protected far jump" ;;
+	esac
+	for msg in "16-bit polled output" "32-bit polled output" "registers read back"; do
+		if grep -qa "$msg" "$GUEST_S16"; then
+			pass "M9 serial16.bin expects '$msg'"
+		else
+			bad "M9 serial16.bin expects '$msg'"
+		fi
+	done
+else
+	bad "M9 serial16.bin missing ($GUEST_S16)"
+fi
+
+if have_runner && [ -f "$GUEST" ]; then
+	out=$(run_guest "$GUEST" 2>/dev/null); rc=$?
+	want_out=$(printf 'Hello\nserial: divisor latch reads back')
+	if [ "$out" = "$want_out" ]; then
+		pass "[$label] M9 hello.bin printed the driver output"
+	else
+		bad "[$label] M9 hello.bin output (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	fi
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M9 hello.bin HLTed (exit 0)"
+	else
+		bad "[$label] M9 hello.bin HLTed (exit $rc)"
+	fi
+
+	trace=$(run_guest "$GUEST" -vv 2>&1 >/dev/null)
+	# The THR write and the LSR poll are different ports, so the trace has to
+	# show both: an implementation that only ever answered 0x3F8 would pass
+	# the output check on a permissive device and fail here.
+	case "$trace" in
+	*"IO out port=0x3f8"*) pass "[$label] M9 THR writes go to 0x3f8" ;;
+	*)                     bad  "[$label] M9 THR writes go to 0x3f8" ;;
+	esac
+	case "$trace" in
+	*"IO in port=0x3fd"*) pass "[$label] M9 the driver polls LSR on 0x3fd" ;;
+	*)                    bad  "[$label] M9 the driver polls LSR on 0x3fd" ;;
+	esac
+
+	# Throttled: with a real transmit window the driver has to wait, which is
+	# the whole point of the LSR model. Same bytes, just later.
+	out=$(run_guest "$GUEST" -b 9600 2>/dev/null); rc=$?
+	if [ "$out" = "$want_out" ]; then
+		pass "[$label] M9 throttled to 9600 baud prints the same bytes"
+	else
+		bad "[$label] M9 throttled to 9600 baud (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	fi
+	trace=$(run_guest "$GUEST" -vv -b 9600 2>&1 >/dev/null)
+	lsr_polls=$(printf '%s' "$trace" | grep -c "IO in port=0x3fd")
+	# 40 bytes of text plus the flush; the driver must poll once per byte at
+	# the very least. Fewer reads than bytes means the wait was skipped.
+	if [ "$lsr_polls" -ge 40 ]; then
+		pass "[$label] M9 throttled run polls LSR $lsr_polls times (>= bytes sent)"
+	else
+		bad  "[$label] M9 throttled run polls LSR only $lsr_polls times"
+	fi
+
+	# The second guest: a different binary against the same device.
+	if [ -f "$GUEST_S16" ]; then
+		out=$(run_guest "$GUEST_S16" 2>/dev/null); rc=$?
+		want16=$(printf 'serial16: 16-bit polled output\nserial16: 32-bit polled output\nserial16: registers read back')
+		if [ "$out" = "$want16" ]; then
+			pass "[$label] M9 serial16.bin printed all three lines"
+		else
+			bad  "[$label] M9 serial16.bin output (got: $(printf '%s' "$out" | tr '\n' '|'))"
+		fi
+		if [ "$rc" -eq 0 ]; then
+			pass "[$label] M9 serial16.bin HLTed in 32-bit protected mode (exit 0)"
+		else
+			bad  "[$label] M9 serial16.bin HLTed (exit $rc)"
+		fi
+		# The register readbacks are the negative controls: a device that
+		# forgets LCR/MCR/IIR/SCR prints one of these instead of msg_ok.
+		case "$out" in
+		*"readback failed"*|*"not reported"*|*"lost its value"*)
+			bad "[$label] M9 serial16.bin reported a register readback failure" ;;
+		*)	pass "[$label] M9 serial16.bin found every register it wrote" ;;
+		esac
+
+		# Same device, throttled: the 16-bit and 32-bit loops both have to
+		# wait for the transmitter, so a device that only models the window
+		# in one direction loses bytes here.
+		out=$(run_guest "$GUEST_S16" -b 9600 2>/dev/null)
+		if [ "$out" = "$want16" ]; then
+			pass "[$label] M9 serial16.bin works at 9600 baud too"
+		else
+			bad  "[$label] M9 serial16.bin at 9600 baud (got: $(printf '%s' "$out" | tr '\n' '|'))"
+		fi
+	fi
+else
+	skp "M9 UART run"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then
