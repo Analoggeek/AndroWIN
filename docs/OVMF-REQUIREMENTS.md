@@ -216,6 +216,7 @@ console, with the firmware's own debug output visible above it.
 | 5 | PCI config windows `0xCF8`/`0xCFC` reachable from firmware, host bridge at 00:00.0 | done, observed |
 | 6 | 16550 on `0x3F8` as a real BRIEF-aligned device | done (milestone 9) |
 | 6b | a boot disk the firmware can find and boot from | done, observed |
+| 6c | that disk on **AHCI** (class `0x0106`, BAR5 = ABAR), not virtio-blk | done, observed |
 | 7 | boot a shell image through the disk device | blocked on the shim, see below |
 
 ### Where real OVMF stops today
@@ -234,6 +235,53 @@ so a 64-bit load from `0x100000000` comes back empty, and OVMF's PEI then runs
 off into zeroes. It is recorded here rather than worked around, because "the
 emulator cannot model it" and "the VMM does not have the device" look identical
 from the log and only one of them is worth fixing.
+
+### Step 6c note: why the boot disk is AHCI and not virtio-blk
+
+The disk was virtio-blk (milestone 12f) and is now also an AHCI controller at
+`00:06.0`. The reason is not preference, it is driver availability:
+
+* **virtio-blk needs a driver the guest does not have.** Linux has one in-tree,
+  which is why milestone 11 worked. Windows 11 does not ship a virtio-blk driver
+  at all, and UEFI does not either. Handing a guest a virtio disk is handing it a
+  device it cannot see until someone installs a signed driver we cannot supply.
+* **AHCI is what the SATA controller on a real PC speaks.** Windows 11 has
+  `storahci`, and every UEFI has an AHCI driver. Class code `0x0106`
+  (mass storage / SATA / AHCI 1.0) is the combination a driver's device table
+  matches, and `8086:2829` is a real ICH9 pair, so a driver with a hardware list
+  finds a match rather than falling back to a generic path.
+* Both are attached, on purpose. Slot 4 stays virtio-blk, because the VMM's own
+  boot images (`-d`) read their payload through it and milestones 12e/12f assert
+  on it. Slot 6 is the AHCI function. One backing store, two front doors: the
+  bytes cannot disagree.
+
+What the AHCI device models, and what it does not:
+
+| modelled | not modelled |
+|---|---|
+| `CAP`, `GHC` (AE, self-clearing HR), `IS`, `PI`, `VS` | port multipliers, hotplug, NCQ |
+| per-port `CLB/FB/CMD/TFD/SIG/SSTS/SCTL/SERR/SACT/CI` | SATA link negotiation (`SSTS.DET` always reads 3) |
+| command list → command table → PRD walk | interrupts (completion is synchronous) |
+| `IDENTIFY DEVICE`, `READ DMA EXT`, `WRITE DMA EXT`, `FLUSH CACHE EXT` | ATAPI (`PxSIG` says `0x00000101`, a plain ATA disk) |
+
+Two details are worth writing down because they cost time to find:
+
+* **The command structures have to be in RAM.** This VMM owns guest RAM as host
+  memory and the ABAR is a trapped window, so the device reaches the command
+  list, the command table and the PRDs by pointer. That is only valid for
+  addresses inside RAM. A firmware ROM is read-only pflash at the top of 4 GiB,
+  so a driver cannot put a command list there — and a test payload that tries to
+  is testing a VMM that does not check, not a controller that works.
+* **ATA stores text with the first character in the *low* byte of each word.**
+  "AN" is `0x4E41`, not `0x414E`. The other order looks right in a hexdump and
+  reads back as "NA" to every driver.
+
+The acceptance test is `tests/ahci_test.c`, 42 checks, and it drives the
+controller in edk2's order (GHC.AE → reset → CLB/FB → FRE/ST → slot bit in PxCI)
+rather than poking registers at random. It covers a two-PRD read specifically
+because a scatter/gather boundary is where a wrong byte order hides, and it ends
+with a hexdump of the sector it read — the milestone asked for a sector read
+verified by hexdump, and a test that prints hex it never checked is not that.
 
 ### What fw_cfg deliberately does not advertise
 
@@ -321,3 +369,13 @@ are all exercised here. What is not is a 64-bit interpreter, which would be a
 second CPU implementation and is not the milestone. Reaching a UEFI shell is
 therefore a real-`/dev/kvm` observation; until this environment has one, step 7
 stays unobserved rather than predicted.
+
+The AHCI disk does not change this. OVMF's own AHCI driver
+(`MdeModulePkg/Bus/Ata/AtaAtapiPassThru`) is 64-bit code in the same way the rest
+of DXE is, so the boot manager still cannot be reached here for the reason above
+— the disk is now a device the firmware *would* find, but the interpreter stops
+before the firmware looks. That is why the AHCI acceptance is a 42-check unit
+test against the device's real command path plus the attached-device assertions
+in milestones 12e/12f, and not a "disk appears in the boot manager" screenshot:
+the second claim is not observable in this environment, and saying otherwise
+would be handing off an acceptance criterion as verified.

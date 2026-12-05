@@ -93,6 +93,14 @@ $(GUEST_PCISCAN): guest/pciscan_gas.s
 		-o $@ $(BUILD)/guest/pciscan.o
 	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
 
+# M12 step 7: the AHCI disk, driven the way edk2's driver drives it.
+AHCI_TEST := $(BUILD)/tests/ahci_test
+
+$(AHCI_TEST): tests/ahci_test.c src/devices/ahci.c $(wildcard include/*.h)
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/ahci_test.c src/devices/ahci.c \
+		$(BUILD)/src/log.o
+
 # M12 step 4: the interrupt-hardware ordering rules, asserted against whatever
 # /dev/kvm is present.
 KVM_ORDER_TEST := $(BUILD)/tests/kvm_order_test
@@ -292,12 +300,14 @@ check-kvm:
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
       $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
-      $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN)
+      $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
+      $(AHCI_TEST)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
 		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
-		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN)
+		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
+		$(AHCI_TEST)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)

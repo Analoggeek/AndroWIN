@@ -1191,6 +1191,7 @@ FWCFG_PAYLOAD=${18:-build/guest/fwcfg.bin}
 KVM_ORDER=${19:-build/tests/kvm_order_test}
 PCISCAN=${20:-build/guest/pciscan.bin}
 BOOTIMG=${11:-build/guest/boot.img}
+AHCI_TEST=${21:-build/tests/ahci_test}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1487,6 +1488,37 @@ if have_runner && [ -f "$FWCFG_PAYLOAD" ] && [ -f "$BOOTIMG" ]; then
 	fi
 elif [ -f "$FWCFG_PAYLOAD" ]; then
 	skp "M12 firmware boot with a disk (no KVM and no fake shim)"
+fi
+
+
+# --------------------------------------------------------------- milestone 12g
+# An AHCI disk instead of a virtio one.
+#
+# Why the interface changed: virtio-blk needs a driver, and neither Windows 11 nor
+# UEFI ships one. AHCI is what the SATA controller on a real PC speaks, so both
+# already have the driver, and the disk is a device the firmware can find without
+# being told it exists.
+#
+# The unit test drives the controller exactly as edk2's AhciMode.c does -- GHC.AE,
+# reset, CLB/FB, FRE/ST, slot bit in PxCI -- and checks the bytes that come back
+# out of guest memory, including the scatter/gather boundary a single-PRD test
+# cannot see. A guest payload proves reachability; this proves the command path.
+if [ -f "$AHCI_TEST" ]; then
+	ahout=$("$AHCI_TEST" 2>/dev/null)
+	if printf '%s' "$ahout" | grep -q "ahci: ALL TESTS PASSED"; then
+		pass "[$label] M12 AHCI disk: registers, IDENTIFY, read, write, flush, errors ($(printf '%s' "$ahout" | grep -o '[0-9]* checks' | head -1))"
+	else
+		bad "[$label] M12 AHCI disk (got: $(printf '%s' "$ahout" | grep '^FAIL' | head -3 | tr '\n' ' '))"
+	fi
+	# The milestone asks for a sector read verified by hexdump. The check is
+	# that the dump is sector 7's data, not that some hex was printed.
+	case "$ahout" in
+	*"0000: 07 00 00 00"*)
+		pass "[$label] M12 AHCI sector read verified by hexdump (LBA 7, first dword = 7)" ;;
+	*)	bad "[$label] M12 AHCI sector hexdump" ;;
+	esac
+elif [ -f "$AHCI_TEST" ]; then
+	skp "M12 AHCI disk"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

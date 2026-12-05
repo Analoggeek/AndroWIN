@@ -20,8 +20,9 @@ milestones — one milestone per commit, acceptance test first.
 | 9         | Real UART: 16550 on COM1, polled guest drivers     | done |
 | 10        | Boot a real Linux bzImage with no firmware         | done |
 | 11        | Initramfs with a static busybox shell              | done |
-| 12        | UEFI (OVMF) + TPM 2.0                              | planned |
-| 13        | Windows 11 boot bring-up                           | planned |
+| 12        | UEFI (OVMF): pflash, fw_cfg, irqchip, PCI, AHCI boot disk | in progress |
+| 13        | TPM 2.0                                            | planned |
+| 14        | Windows 11 boot bring-up                           | planned |
 
 ## Layout
 

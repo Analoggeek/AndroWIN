@@ -29,6 +29,7 @@
 #include "log.h"
 #include "serial.h"
 #include "vm.h"
+#include "ahci.h"
 #include "virtio_blk.h"
 #include "virtio_input.h"
 #include "vmmon.h"
@@ -387,6 +388,8 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	struct pci_host pci;
 	struct virtio_blk blk;
 	struct pci_device blk_pci;
+	struct ahci_dev ahci;
+	struct pci_device ahci_pci;
 	struct virtio_input kbd;
 	struct pci_device kbd_pci;
 	void *image = NULL;
@@ -490,6 +493,31 @@ static int run_guest(const char *path, const char *disk, int verbose,
 		blk_pci.mmio_data = &blk;
 		blk_pci.mmio_bar = 0;
 		vm.pci = &pci;
+
+		/*
+		 * Firmware mode gets the same image twice, on purpose, through
+		 * two different interfaces:
+		 *
+		 *   slot 4, virtio-blk  -- what the VMM's own boot images use,
+		 *                          and what milestone 12e/12f scan for.
+		 *   slot 6, AHCI        -- what a real OS uses. Windows 11 and
+		 *                          every UEFI ship an AHCI driver; neither
+		 *                          ships a virtio-blk one, and a driver we
+		 *                          cannot supply is a disk that does not
+		 *                          exist as far as the guest is concerned.
+		 *
+		 * One backing store, two front doors: the bytes are the same, so
+		 * the two paths cannot disagree about what is on the disk.
+		 */
+		if (fw_code != NULL) {
+			ahci_init(&ahci, boot, boot_len, 0);
+			ahci_pci_device(&ahci, &ahci_pci);
+			if (pci_host_add(&pci, 6, &ahci_pci) < 0)
+				goto out_vm;
+			if (vm_add_device(&vm, &ahci_ops, &ahci) < 0)
+				goto out_vm;
+			log_info("ahci: disk at 00:06.0, BAR5 = ABAR");
+		}
 	}
 
 	/*
@@ -539,7 +567,8 @@ static int run_guest(const char *path, const char *disk, int verbose,
 		 * two paths made the bridge reject slot 4 as occupied.
 		 */
 		if (boot != NULL)
-			log_info("firmware: boot disk at 00:04.0 (%zu bytes)",
+			log_info("firmware: boot disk at 00:04.0 (virtio-blk) "
+				 "and 00:06.0 (AHCI), %zu bytes",
 				 boot_len);
 		/*
 		 * The interrupt hardware was created with the VM (see
