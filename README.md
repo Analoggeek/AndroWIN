@@ -9,7 +9,7 @@ milestones — one milestone per commit, acceptance test first.
 | Milestone | Scope                                            | State |
 |-----------|--------------------------------------------------|-------|
 | 0         | Project skeleton, Makefile, CLI scaffolding      | done |
-| 1         | `kvm.c`: open `/dev/kvm`, API version check, create VM/vCPU | next |
+| 1         | VM + vCPU + 64 KiB RAM, real-mode entry, COM1 output | done |
 | 2         | `devices/serial.c`: 16550 UART on COM1, guest "hello" | |
 | 3         | Long mode setup: identity paging, GDT/IDT, real→long jump | |
 | 4         | VM exit loop: HLT, I/O, MMIO, shutdown handling   | |
@@ -36,6 +36,21 @@ Rules the code follows:
   never touches the main loop.
 * **Warnings are errors** (`-Werror`), and every ioctl failure carries a
   readable message via `kvm_last_error()`.
+
+## Milestone 1: what the run actually looks like
+
+```sh
+make                                  # vmmon + build/guest/hello.bin
+./build/vmmon -g build/guest/hello.bin
+Hello
+./build/vmmon -vv -g build/guest/hello.bin   # + one line per KVM exit
+```
+
+`make test` runs the acceptance suite. On a host **without** `/dev/kvm` the
+run-loop checks fall back to `tests/fakekvm.c`, an `LD_PRELOAD` shim that
+implements the KVM ioctls we use plus a tiny interpreter for the guest payload.
+Those results are labelled `FAKE KVM shim` -- they prove the VMM side is wired
+correctly, not that hardware works.
 
 ## Build & test
 

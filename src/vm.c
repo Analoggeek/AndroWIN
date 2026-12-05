@@ -1,0 +1,373 @@
+/*
+ * vm.c - VM lifecycle, guest memory, real-mode entry state and the run loop.
+ *
+ * This file owns policy; kvm.c owns ioctls. Anything KVM-specific is a call
+ * into kvm.c so the run loop reads like a state machine instead of a pile of
+ * ioctl error checks.
+ */
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "log.h"
+#include "vm.h"
+
+/*
+ * Log level for per-exit lines (I/O port traffic). A normal run stays quiet so
+ * the only thing on stdout/stderr is the guest's own output; -vv turns each
+ * I/O exit into one debug line. Default is TRACE, i.e. above the default INFO
+ * threshold and therefore invisible.
+ */
+static int pio_trace_level(const struct vm *vm)
+{
+	return vm->io_log_level;
+}
+
+int vm_init(struct vm *vm)
+{
+	if (vm == NULL)
+		return -1;
+
+	memset(vm, 0, sizeof(*vm));
+	vm->kvm.fd = -1;
+	vm->kvmvm.fd = -1;
+	vm->vcpu.fd = -1;
+	vm->io_log_level = LOG_TRACE;
+
+	if (kvm_system_open(&vm->kvm) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+	if (kvm_vm_create(&vm->kvm, &vm->kvmvm) < 0) {
+		log_error("%s", kvm_last_error());
+		vm_destroy(vm);
+		return -1;
+	}
+	if (kvm_vm_create_vcpu(&vm->kvmvm, 0, &vm->vcpu) < 0) {
+		log_error("%s", kvm_last_error());
+		vm_destroy(vm);
+		return -1;
+	}
+	/*
+	 * The run page must be mapped before memory regions are registered:
+	 * KVM needs it to hand the region table to the vCPU.
+	 */
+	if (kvm_vcpu_run_map(&vm->vcpu) < 0) {
+		log_error("%s", kvm_last_error());
+		vm_destroy(vm);
+		return -1;
+	}
+	return 0;
+}
+
+void vm_destroy(struct vm *vm)
+{
+	int i;
+
+	if (vm == NULL)
+		return;
+
+	for (i = vm->ndevs - 1; i >= 0; i--) {
+		if (vm->devs[i] != NULL && vm->devs[i]->destroy != NULL)
+			vm->devs[i]->destroy(vm, vm->dev_data[i]);
+	}
+	vm->ndevs = 0;
+
+	if (vm->ram != NULL) {
+		munmap(vm->ram, vm->ram_size);
+		vm->ram = NULL;
+	}
+	kvm_vcpu_close(&vm->vcpu);
+	kvm_vm_close(&vm->kvmvm);
+	kvm_system_close(&vm->kvm);
+}
+
+int vm_add_device(struct vm *vm, const struct device_ops *ops, void *data)
+{
+	if (vm == NULL || ops == NULL)
+		return -1;
+	if (vm->ndevs >= VM_MAX_DEVICES) {
+		log_error("too many devices (max %d)", VM_MAX_DEVICES);
+		return -1;
+	}
+	if (ops->init != NULL && ops->init(vm, data) < 0) {
+		log_error("device %s failed to init",
+			  ops->name ? ops->name : "?");
+		return -1;
+	}
+	vm->devs[vm->ndevs] = (struct device_ops *)ops;
+	vm->dev_data[vm->ndevs] = data;
+	vm->ndevs++;
+	log_debug("vm: device %s registered", ops->name ? ops->name : "?");
+	return 0;
+}
+
+int vm_allocate_ram(struct vm *vm)
+{
+	long page;
+
+	if (vm == NULL)
+		return -1;
+
+	page = sysconf(_SC_PAGESIZE);
+	if (page <= 0)
+		page = 4096;
+
+	vm->ram_size = VM_RAM_SIZE;
+	if (vm->ram_size % (size_t)page != 0)
+		vm->ram_size = VM_RAM_SIZE + (size_t)page -
+			       (VM_RAM_SIZE % (size_t)page);
+
+	vm->ram = mmap(NULL, vm->ram_size, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (vm->ram == MAP_FAILED) {
+		vm->ram = NULL;
+		log_error("mmap guest RAM (%zu bytes): %s", vm->ram_size,
+			  strerror(errno));
+		return -1;
+	}
+	memset(vm->ram, 0, vm->ram_size);
+
+	if (kvm_vm_set_memory(&vm->kvmvm, 0, VM_GUEST_BASE,
+			      (kvm_userspace_mem_t)vm->ram,
+			      (uint64_t)vm->ram_size, 0) < 0) {
+		log_error("%s", kvm_last_error());
+		munmap(vm->ram, vm->ram_size);
+		vm->ram = NULL;
+		return -1;
+	}
+	return 0;
+}
+
+int vm_load_image(struct vm *vm, const void *data, size_t len,
+		  uint64_t guest_phys)
+{
+	if (vm == NULL || vm->ram == NULL || data == NULL)
+		return -1;
+
+	/* Reject rather than truncate: a short image means a broken build and
+	 * silently running half a guest is worse than failing loudly. */
+	/* RAM starts at guest phys 0, so only the upper bound can be violated.
+	 * Subtraction (not addition) keeps this immune to uint64 overflow. */
+	if (len > vm->ram_size ||
+	    guest_phys > (uint64_t)vm->ram_size - len) {
+		log_error("image (%zu bytes at 0x%llx) does not fit guest RAM "
+			  "(0x%llx..0x%llx)", len,
+			  (unsigned long long)guest_phys,
+			  (unsigned long long)VM_GUEST_BASE,
+			  (unsigned long long)(VM_GUEST_BASE + vm->ram_size));
+		return -1;
+	}
+
+	memcpy((uint8_t *)vm->ram + (guest_phys - VM_GUEST_BASE), data, len);
+	log_debug("vm: loaded %zu bytes at 0x%llx", len,
+		  (unsigned long long)guest_phys);
+	return 0;
+}
+
+/*
+ * Fill one descriptor cache for real mode: base 0, 4 GiB-ish limit expressed in
+ * bytes (0xFFFF with G=0), present, DPL 0, 16-bit, expand-up.
+ */
+static void vm_set_seg(struct kvm_segment *s, uint16_t selector, uint8_t type)
+{
+	s->selector = selector;
+	s->base = 0;
+	s->limit = 0xFFFF;
+	s->type = type;
+	s->present = 1;
+	s->dpl = 0;
+	s->db = 0;   /* 16-bit */
+	s->s = 1;    /* code/data, not system */
+	s->l = 0;    /* not long mode */
+	s->g = 0;    /* byte granularity */
+	s->avl = 0;
+	s->unusable = 0;
+}
+
+/*
+ * Real-mode entry state.
+ *
+ * Real mode means CR0.PE = 0, and the segment descriptor caches are flat:
+ * base 0, limit 0xFFFF, present, 16-bit. KVM keeps the caches in kvm_sregs;
+ * we do not need GDT/LDT entries as long as we stay in real mode.
+ *
+ * RFLAGS = 0x2 (reserved bit 1). EFER.LME must be 0, and for a clean real-mode
+ * start SYSENTER/STAR are irrelevant. RAX..R15 are zeroed so the guest starts
+ * from a known state, not from whatever the host left in the vCPU.
+ */
+int vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip)
+{
+	struct kvm_sregs sregs;
+	struct kvm_regs regs;
+
+	if (vm == NULL)
+		return -1;
+
+	if (kvm_vcpu_get_sregs(&vm->vcpu, &sregs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	/* 16-bit real-mode code and data segments: base 0, 64 KiB limit. */
+	vm_set_seg(&sregs.es, 0x0000, 0x3);   /* data */
+	vm_set_seg(&sregs.cs, cs,     0xB);   /* code, read/accessed */
+	vm_set_seg(&sregs.ss, 0x0000, 0x3);
+	vm_set_seg(&sregs.ds, 0x0000, 0x3);
+	vm_set_seg(&sregs.fs, 0x0000, 0x3);
+	vm_set_seg(&sregs.gs, 0x0000, 0x3);
+
+	/* Real mode: protection off. PAE/PSE/paging off too. */
+	sregs.cr0 &= ~0x80000001ULL; /* clear PE(0) and PG(31) */
+	sregs.cr3 = 0;
+	sregs.cr4 = 0;
+	sregs.efer = 0;
+
+	if (kvm_vcpu_set_sregs(&vm->vcpu, &sregs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	memset(&regs, 0, sizeof(regs));
+	regs.rflags = 0x2;
+	regs.rip = ip;
+	/* kvm_regs has no CS; it lives in sregs (set above). */
+	if (kvm_vcpu_set_regs(&vm->vcpu, &regs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	log_debug("vm: vCPU in real mode CS:IP=%04x:%04x, RFLAGS=0x%llx",
+		  cs, ip, (unsigned long long)regs.rflags);
+	return 0;
+}
+
+/* Dispatch a guest I/O port access to the registered devices. */
+static int handle_pio(struct vm *vm, const struct kvm_run *run)
+{
+	/* kvm_run's io member is an anonymous struct, so keep a pointer to it
+	 * rather than naming a type. */
+	const __typeof__(run->io) *io = &run->io;
+	uint8_t *data = (uint8_t *)run + run->io.data_offset;
+	int i, handled = 0;
+
+	log_msg(pio_trace_level(vm),
+		"exit %d: IO %s port=0x%03x size=%d",
+		run->exit_reason, io->direction == KVM_EXIT_IO_IN ? "in" : "out",
+		io->port, io->size);
+
+	for (i = 0; i < vm->ndevs; i++) {
+		struct device_ops *d = vm->devs[i];
+		uint16_t port;
+		uint32_t b;
+
+		/* KVM gives one exit per string-I/O iteration; the count tells us
+		 * how many consecutive accesses to replay. */
+		for (b = 0; b < io->count; b++) {
+			port = (uint16_t)(io->port + b * io->size);
+
+			if (io->direction == KVM_EXIT_IO_OUT) {
+				uint32_t v = 0;
+				memcpy(&v, data + b * io->size,
+				       (size_t)io->size);
+				if (d->pio_out != NULL) {
+					d->pio_out(vm, vm->dev_data[i], port,
+						   io->size, v);
+					handled = 1;
+				}
+			} else {
+				if (d->pio_in != NULL) {
+					uint32_t v = d->pio_in(vm,
+							       vm->dev_data[i],
+							       port, io->size);
+					memcpy(data + b * io->size, &v,
+					       (size_t)io->size);
+					handled = 1;
+				}
+			}
+		}
+	}
+
+	if (!handled) {
+		log_warn("unhandled I/O %s port=0x%03x size=%d",
+			 io->direction == KVM_EXIT_IO_IN ? "in" : "out",
+			 io->port, io->size);
+		/* Reads should not hang the guest on an unknown port. */
+		if (io->direction == KVM_EXIT_IO_IN)
+			memset(data, 0xFF, (size_t)io->size * io->count);
+	}
+	return 0;
+}
+
+int vm_run(struct vm *vm)
+{
+	static const char *const exit_names[] = {
+		[KVM_EXIT_UNKNOWN] = "UNKNOWN",
+		[KVM_EXIT_EXCEPTION] = "EXCEPTION",
+		[KVM_EXIT_IO] = "IO",
+		[KVM_EXIT_HYPERCALL] = "HYPERCALL",
+		[KVM_EXIT_DEBUG] = "DEBUG",
+		[KVM_EXIT_HLT] = "HLT",
+		[KVM_EXIT_MMIO] = "MMIO",
+		[KVM_EXIT_IRQ_WINDOW_OPEN] = "IRQ_WINDOW_OPEN",
+		[KVM_EXIT_SHUTDOWN] = "SHUTDOWN",
+		[KVM_EXIT_FAIL_ENTRY] = "FAIL_ENTRY",
+		[KVM_EXIT_INTR] = "INTR",
+		[KVM_EXIT_INTERNAL_ERROR] = "INTERNAL_ERROR",
+	};
+
+	if (vm == NULL || vm->vcpu.run == NULL)
+		return -1;
+
+	for (;;) {
+		if (kvm_vcpu_run(&vm->vcpu) < 0) {
+			log_error("%s", kvm_last_error());
+			return -1;
+		}
+
+		switch (vm->vcpu.run->exit_reason) {
+		case KVM_EXIT_IO:
+			handle_pio(vm, vm->vcpu.run);
+			break;
+
+		case KVM_EXIT_HLT:
+			log_debug("exit %d: HLT", KVM_EXIT_HLT);
+			return 0;
+
+		case KVM_EXIT_SHUTDOWN:
+		case KVM_EXIT_INTERNAL_ERROR:
+			log_error("fatal vCPU exit: %s",
+				  vm->vcpu.run->exit_reason == KVM_EXIT_SHUTDOWN ?
+				  "SHUTDOWN (triple fault)" :
+				  "INTERNAL_ERROR (bad vCPU state)");
+			return -1;
+
+		case KVM_EXIT_FAIL_ENTRY:
+			log_error("KVM_EXIT_FAIL_ENTRY: hardware entry error "
+				  "0x%llx",
+				  (unsigned long long)vm->vcpu.run->fail_entry.hardware_entry_failure_reason);
+			return -1;
+
+		case KVM_EXIT_MMIO:
+			log_warn("unhandled MMIO at phys 0x%llx",
+				 (unsigned long long)vm->vcpu.run->mmio.phys_addr);
+			return -1;
+
+		case KVM_EXIT_INTR:
+			/* Signal delivered to us; not an error, just resume. */
+			break;
+
+		default:
+			log_error("unhandled vCPU exit %d (%s)",
+				  vm->vcpu.run->exit_reason,
+				  vm->vcpu.run->exit_reason <
+				  (int)(sizeof(exit_names) /
+					sizeof(exit_names[0])) &&
+				  exit_names[vm->vcpu.run->exit_reason] ?
+				  exit_names[vm->vcpu.run->exit_reason] : "?");
+			return -1;
+		}
+	}
+}

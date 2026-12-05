@@ -7,6 +7,8 @@
 #  * -MMD -MP generates real header dependencies: no stale objects after a
 #    struct in a header changes (a classic VMM debugging trap).
 #  * Warnings are errors. In a VMM an ignored warning is a corrupted guest.
+#  * The guest payload prefers NASM and falls back to GNU as, producing the
+#    same bytes, so the project builds on hosts without NASM.
 
 CC      ?= gcc
 BUILD   ?= build
@@ -16,7 +18,6 @@ CFLAGS   ?= -O2 -g
 CFLAGS   += -std=c11 -Wall -Wextra -Wshadow -Wpointer-arith \
             -Wstrict-prototypes -Wmissing-prototypes -Werror
 LDFLAGS  +=
-
 LDLIBS   +=
 
 SRC_DIRS := src src/devices
@@ -26,9 +27,15 @@ DEPS     := $(OBJS:.o=.d)
 
 TARGET   := $(BUILD)/vmmon
 
-.PHONY: all clean test install check-kvm fmt help
+FAKEKVM_SO  := $(BUILD)/tests/fakekvm.so
+GUEST_BIN   := $(BUILD)/guest/hello.bin
+GUEST_ASM   := guest/hello.asm
+GUEST_GAS   := guest/hello_gas.s
+NASM        := $(shell command -v nasm 2>/dev/null)
 
-all: $(TARGET)
+.PHONY: all clean test test-fake guest run check-kvm install fmt help
+
+all: $(TARGET) $(GUEST_BIN)
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
@@ -40,11 +47,40 @@ $(BUILD)/%.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 	@echo "  CC      $<"
 
-# Acceptance test for the current milestone.
-test: $(TARGET)
-	@sh tests/run_tests.sh $(TARGET)
+# Flat 16-bit guest payload. NASM is authoritative; GNU as is the fallback.
+$(GUEST_BIN): $(if $(NASM),$(GUEST_ASM),$(GUEST_GAS))
+	@mkdir -p $(dir $@)
+ifneq ($(NASM),)
+	nasm -f bin -o $@ $(GUEST_ASM)
+	@echo "  NASM    $@ ($$(wc -c < $@) bytes)"
+else
+	as --32 -o $(BUILD)/guest/hello.o $(GUEST_GAS)
+	ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/hello.o
+	@echo "  AS      $@ (GNU as fallback, $$(wc -c < $@) bytes)"
+endif
 
-# Reminder of the host prerequisite (we do not need it until milestone 1).
+guest: $(GUEST_BIN)
+
+# Test-only stand-in for /dev/kvm (see tests/fakekvm.c). Built always so hosts
+# without KVM can still exercise the run loop; never linked into vmmon.
+$(FAKEKVM_SO): tests/fakekvm.c
+	@mkdir -p $(dir $@)
+	$(CC) -shared -fPIC -D_GNU_SOURCE -O2 -Wall -Wextra -o $@ $< -ldl
+	@echo "  SO      $@"
+
+# Acceptance test for the current milestone.
+test: $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO)
+	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO)
+
+# Run the run loop against the fake KVM shim (no hardware needed).
+test-fake: all $(FAKEKVM_SO)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_BIN)
+
+# Run the guest; needs /dev/kvm.
+run: all
+	./$(TARGET) -g $(GUEST_BIN)
+
 check-kvm:
 	@if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \
 		echo "ok: /dev/kvm present and writable"; \
@@ -66,6 +102,6 @@ fmt:
 	clang-format -i $(SRCS) $(wildcard include/*.h)
 
 help:
-	@echo "targets: all (default), test, check-kvm, install, fmt, clean"
+	@echo "targets: all (vmmon + guest), guest, test, run, check-kvm, install, fmt, clean"
 
 -include $(DEPS)

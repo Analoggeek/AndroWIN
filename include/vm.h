@@ -1,0 +1,64 @@
+#ifndef VMMON_VM_H
+#define VMMON_VM_H
+
+/*
+ * vm.h - the virtual machine as the rest of the VMM sees it.
+ *
+ * Layering:
+ *   main.c        CLI + config, owns nothing
+ *   vm.c          lifecycle, memory, real-mode setup, KVM_RUN loop
+ *   devices       PIO/MMIO handlers, reached only through device_ops
+ *   kvm.c         raw ioctls, no policy
+ *
+ * Keeping vm.c free of <linux/kvm.h> would be nice but the run loop needs
+ * kvm_run fields; instead vm.c is the ONLY file besides kvm.c that includes
+ * kvm.h, which keeps the ioctl surface contained to two files.
+ */
+#include <stdint.h>
+
+#include "devices.h"
+#include "kvm.h"
+
+#define VM_RAM_SIZE   (64u * 1024u)   /* 64 KiB: enough for milestone 1      */
+#define VM_GUEST_BASE 0x00000000u     /* guest physical address of RAM       */
+#define VM_ENTRY_ADDR 0x00007C00u     /* 0000:7C00, classic load address     */
+#define VM_MAX_DEVICES 8
+
+struct vm {
+	struct kvm_system kvm;
+	struct kvm_vm kvmvm;
+	struct kvm_vcpu vcpu;
+
+	void *ram;             /* host pointer to the 64 KiB guest RAM        */
+	size_t ram_size;
+
+	struct device_ops *devs[VM_MAX_DEVICES];
+	void *dev_data[VM_MAX_DEVICES];
+	int ndevs;
+
+	/* Devices that want a direct host sink (console) get it from here. */
+	int io_log_level;
+};
+
+int  vm_init(struct vm *vm);
+void vm_destroy(struct vm *vm);
+
+int  vm_add_device(struct vm *vm, const struct device_ops *ops, void *data);
+
+/* Register RAM with KVM. Must be called after vm_init, before vm_start. */
+int  vm_allocate_ram(struct vm *vm);
+
+/* Copy a length-checked guest image into RAM at guest_phys. */
+int  vm_load_image(struct vm *vm, const void *data, size_t len,
+		   uint64_t guest_phys);
+
+/*
+ * Real-mode reset state: RFLAGS=0x2, RIP=entry, all segment bases 0 with
+ * 64 KiB limits, CR0.PE=0. Does not touch RAM contents.
+ */
+int  vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip);
+
+/* Run until HLT or a fatal exit. Returns 0 on HLT, -1 on error. */
+int  vm_run(struct vm *vm);
+
+#endif /* VMMON_VM_H */

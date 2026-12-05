@@ -19,3 +19,7 @@ compile_commands.json
 *.swp
 tags
 tools/kvmcheck/kvmcheck
+
+# guest payload build output (regenerate with make)
+/guest/*.bin
+/guest/*.o
