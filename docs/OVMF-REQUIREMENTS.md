@@ -215,7 +215,8 @@ console, with the firmware's own debug output visible above it.
 | 4 | in-kernel irqchip (IOAPIC `0xFEC00000`, LAPIC `0xFEE00000`) + PIT | done, observed |
 | 5 | PCI config windows `0xCF8`/`0xCFC` reachable from firmware, host bridge at 00:00.0 | done, observed |
 | 6 | 16550 on `0x3F8` as a real BRIEF-aligned device | done (milestone 9) |
-| 7 | boot a shell image through the disk device | not started |
+| 6b | a boot disk the firmware can find and boot from | done, observed |
+| 7 | boot a shell image through the disk device | blocked on the shim, see below |
 
 ### Where real OVMF stops today
 
@@ -284,3 +285,39 @@ Two smaller things fell out of this step:
   register holding a stale value -- indistinguishable, from the scan's side, from
   an empty bus.
 * `KVM`-side: nothing. This step is entirely in the guest-visible device model.
+
+### Step 6 note: what a firmware boot needs that a kernel boot did not
+
+* `-m` now means something in firmware mode. OVMF places its PEI temporary RAM at
+  `0x8F00000` and writes there *before* it has discovered any memory at all, so
+  the default 2 MiB region is not a slower OVMF, it is a triple fault. There is
+  no hole to fill: RAM is one region from zero, so `-m 256` has to cover wherever
+  the firmware decided to put itself.
+* The disk is attached at `00:04.0` from the shared path, before the ROM runs.
+  Attaching it twice -- once in the payload path and once in the firmware branch
+  -- made the bridge reject slot 4 as occupied, which is the bridge doing its job.
+
+### Where real OVMF stops now, and why
+
+The reset vector is fully modelled and observed:
+
+```
+bf 66 ea ...            far jump into the flat segment at 0xFFFFF000
+0f 20 c0                mov %cr0,%eax      (32-bit, runs)
+a8 01                   test $1,%al        -> ZF=1, CR0.PE clear
+74 05                   je  +5             -> linear 0xFFFFFFFC
+e9 f1 fe 90             jmp -0x10F         -> into the body
+```
+
+Both branches land where the opcode says they should. What stops it is that the
+*body* is 64-bit code (`mov %cr0` with a REX prefix, `retfq`, eight-byte loads),
+and `tests/fakekvm.c` has no REX prefix and no 64-bit operand support. Reading
+past the top of RAM at `0x100000000` then returns zeroes, which decode as `add
+[bx+si],al` and run off into nothing.
+
+That is a limit of the *test double*, not a gap in the VMM, and the distinction
+matters: the VMM's ROM window, reset state, far-jump handling and identity map
+are all exercised here. What is not is a 64-bit interpreter, which would be a
+second CPU implementation and is not the milestone. Reaching a UEFI shell is
+therefore a real-`/dev/kvm` observation; until this environment has one, step 7
+stays unobserved rather than predicted.

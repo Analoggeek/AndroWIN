@@ -108,7 +108,19 @@ static struct fake_region *region_for(uint64_t gpa, uint64_t len)
 
 		if (!r->used)
 			continue;
-		if (gpa >= r->gpa && gpa + len <= r->gpa + r->size)
+		/*
+		 * Written as two subtractions rather than one addition on
+		 * purpose. `gpa + len` overflows when an access straddles the
+		 * top of the address space -- and firmware does exactly that:
+		 * a 4-byte read at 0xFFFFFFFD has its last byte at 0x100000000,
+		 * so the sum wraps to 0 and the access appears to be outside
+		 * every region. The bytes then read as zero, which decodes as a
+		 * jump to nothing. The whole reason the shim's addresses are
+		 * 64-bit is to be able to say this; leaving the comparison in
+		 * 32-bit-shaped arithmetic undoes it.
+		 */
+		if (gpa >= r->gpa && gpa - r->gpa <= r->size &&
+		    len <= r->size - (gpa - r->gpa))
 			return r;
 	}
 	return NULL;
@@ -146,7 +158,13 @@ static struct {
 	 * and it keeps the interpreter honest about what it does and does not
 	 * model. */
 	uint32_t gpr[8];
-	uint32_t eip;   /* 32-bit: payloads run above 0xFFFF, so 16 bits truncate */
+	/*
+	 * 64-bit, because firmware executes above 4 GiB. OVMF's PEI phase
+	 * relocates itself to 0x100000000 and runs there, which is legal on
+	 * x86-64 and is exactly where a 32-bit EIP stops being able to follow.
+	 * (16 bits truncated a boot sector; 32 bits truncates a firmware.)
+	 */
+	uint64_t eip;
 	int zf;
 	int cf;
 	int pm;         /* CR0.PE */
@@ -199,9 +217,16 @@ static uint8_t host_byte(uint64_t gpa)
 	return r->host[gpa - r->gpa];
 }
 
+/*
+ * Reads at the top of the address space are the reason this family takes 64-bit
+ * addresses all the way down. `host_rd16(gpa + 2)` with a uint32_t `gpa` wraps
+ * 0xFFFFFFFF to 0x00000001, so a jmp whose displacement straddles 4 GiB read its
+ * four bytes from 4 GiB below -- a plausible-looking displacement from the wrong
+ * place, which is the worst kind of bug to have in an address translator.
+ */
 static uint16_t host_rd16(uint64_t gpa)
 {
-	return (uint32_t)(host_byte(gpa) | (host_byte(gpa + 1) << 8));
+	return (uint16_t)(host_byte(gpa) | (host_byte(gpa + 1) << 8));
 }
 
 static uint32_t host_rd32(uint64_t gpa)
@@ -253,7 +278,7 @@ static void host_wr32(uint64_t gpa, uint32_t v)
  *
  * Instruction fetch does not come through here -- fetch8() uses lin_at().
  */
-static uint8_t mem_rd(uint32_t addr)
+static uint8_t mem_rd(uint64_t addr)
 {
 	return host_byte(addr);
 }
@@ -284,7 +309,7 @@ static uint8_t mem_rd(uint32_t addr)
  * what an address meant: branches computed linear targets while operands were
  * read region-relative, and every incorrect decode was a different bug.)
  */
-static uint32_t lin_at(void)
+static uint64_t lin_at(void)
 {
 	/*
 	 * EIP is an *offset* inside CS, exactly as KVM models it: KVM_SET_REGS
@@ -297,20 +322,21 @@ static uint32_t lin_at(void)
 	 * `pc`-style operand reads go through this too: instruction bytes are at
 	 * the same linear address the fetch used.
 	 */
-	uint32_t lin = (uint32_t)(cpu.eip + (uint32_t)g_sregs.cs.base);
+	uint64_t lin = cpu.eip + (uint64_t)g_sregs.cs.base;
 
 	return lin;
 }
 
-static uint16_t rd16(uint32_t a)
+static uint16_t rd16(uint64_t a)
 {
-	return (uint32_t)(mem_rd(a) | (mem_rd((uint32_t)(a + 1)) << 8));
+	return (uint16_t)(mem_rd(a) | (mem_rd(a + 1) << 8));
 }
 
-static uint32_t rd32(uint32_t a)
+static uint32_t rd32(uint64_t a)
 {
-	return (uint32_t)rd16(a) | ((uint32_t)rd16((uint32_t)(a + 2)) << 16);
+	return (uint32_t)rd16(a) | ((uint32_t)rd16(a + 2) << 16);
 }
+
 
 /* Instruction fetch address, 32 bits. Truncating to 16 bits made a payload above
  * 0xFFFF wrap into low memory and "execute zeroes"; the shim runs flat segments,
@@ -324,7 +350,7 @@ static uint32_t rd32(uint32_t a)
  * firmware resets with CS.base = 0xFFFF0000, so an EIP-relative operand fetch
  * read 4 GiB of nothing and decoded zeroes as pending opcodes.
  */
-static uint32_t at(void)
+static uint64_t at(void)
 {
 	return lin_at();
 }
@@ -342,8 +368,8 @@ static void trace_instr(void)
 {
 	if (!g_trace_all)
 		return;
-	fprintf(stderr, "  exec lin=%08x op=%02x  %02x %02x %02x %02x %02x %02x %02x %02x\n",
-		lin_at(), host_byte(lin_at()), host_byte(lin_at()+1),
+	fprintf(stderr, "  exec lin=%08llx op=%02x  %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		(unsigned long long)lin_at(), host_byte(lin_at()), host_byte(lin_at()+1),
 		host_byte(lin_at()+2), host_byte(lin_at()+3), host_byte(lin_at()+4),
 		host_byte(lin_at()+5), host_byte(lin_at()+6), host_byte(lin_at()+7),
 		host_byte(lin_at()+8));
@@ -367,15 +393,20 @@ static uint8_t fetch8(void)
  * Assigning the linear value straight to EIP made OVMF's second instruction
  * jump to EIP 0x10001, i.e. linear 0x00010001 in RAM.
  */
-static void set_eip_linear(uint32_t lin)
+static void set_eip_linear(uint64_t lin)
 {
 	/*
-	 * Branches compute linear targets; EIP stores an offset inside the
-	 * current CS, so subtract the segment base. With a flat segment (base 0)
-	 * this is the identity, which is why every payload before milestone 12
-	 * was unaffected by getting it "wrong".
+	 * `lin` is a *linear* address: what a branch computes, and what every
+	 * other address in this interpreter means. EIP is an offset inside CS,
+	 * so the segment base comes off here.
+	 *
+	 * Both of the other possibilities were tried and both were wrong in a
+	 * way that looked like a decode bug: treating the argument as an offset
+	 * (adding the base) put a flat payload's branch 4 GiB high, and
+	 * subtracting nothing but keeping a 32-bit EIP could not follow firmware
+	 * past 4 GiB at all. There is exactly one definition and it is this one.
 	 */
-	cpu.eip = (uint32_t)(lin - (uint32_t)g_sregs.cs.base);
+	cpu.eip = lin - (uint64_t)g_sregs.cs.base;
 }
 
 static void advance(int n)
@@ -744,7 +775,7 @@ static enum step_result do_ljmp_at(uint32_t pc, int prefixed)
 	g_sregs.cs.db = d.db ? 1 : 0;
 	cpu.db = d.db ? 1 : 0;
 	cpu.pm = 1;
-	set_eip_linear((uint32_t)d.base + target);
+	set_eip_linear((uint64_t)d.base + target);
 	return STEP_CONTINUE;
 }
 
@@ -1223,7 +1254,10 @@ shared:
 			case 0x83: taken = !cpu.cf && !cpu.zf; break;   /* jae */
 			default: return STEP_INVALID;
 			}
-			cpu.eip = taken ? (uint32_t)(next + (uint32_t)rel) : next;
+			if (taken)
+				set_eip_linear(next + (int64_t)rel);
+			else
+				set_eip_linear(next);
 			return STEP_CONTINUE;
 		}
 		if (op2 == 0xEA && g_paging) {
@@ -1748,7 +1782,7 @@ shared:
 
 		cpu.gpr[R_CX]--;
 		if (cpu.gpr[R_CX] != 0)
-			set_eip_linear(at() + 2 + (uint32_t)rel);
+			set_eip_linear(at() + 2 + (int64_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1758,7 +1792,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (!cpu.cf)
-			set_eip_linear(at() + 2 + (uint32_t)rel);
+			set_eip_linear(at() + 2 + (int64_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1768,7 +1802,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (cpu.cf)
-			set_eip_linear(at() + 2 + (uint32_t)rel);
+			set_eip_linear(at() + 2 + (int64_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1778,7 +1812,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (!cpu.cf && !cpu.zf)
-			set_eip_linear(at() + 2 + (uint32_t)rel);
+			set_eip_linear(at() + 2 + (int64_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1788,7 +1822,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (!cpu.zf)
-			set_eip_linear(at() + 2 + (uint32_t)rel);
+			set_eip_linear(at() + 2 + (int64_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1796,10 +1830,10 @@ shared:
 
 	case 0x74: { /* jz rel8 */
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
-		uint32_t lin = at();
+		uint64_t lin = at();
 
 		if (cpu.zf)
-			set_eip_linear(lin + 2 + (uint32_t)rel);
+			set_eip_linear(lin + 2 + (int64_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1808,7 +1842,7 @@ shared:
 	case 0xEB: { /* jmp rel8 */
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
-		set_eip_linear(at() + 2 + (uint32_t)rel);
+		set_eip_linear(at() + 2 + (int64_t)rel);
 		return STEP_CONTINUE;
 	}
 
@@ -1846,19 +1880,19 @@ shared:
 		 * model a flat stack, so the pushed return address has to be
 		 * the linear one for `ret` to find it. */
 		if (width16) {
-			uint32_t lin = at();
+			uint64_t lin = at();
 
 			rel = (int32_t)(int16_t)rd16(lin + 1);
 			push32(lin + 3);
-			set_eip_linear(lin + 3 + (uint32_t)rel);
+			set_eip_linear(lin + 3 + (int64_t)rel);
 			return STEP_CONTINUE;
 		}
 		{
-			uint32_t lin = at();
+			uint64_t lin = at();
 
 			rel = (int32_t)host_rd32(lin + 1);
 			push32(lin + 5);
-			set_eip_linear(lin + 5 + (uint32_t)rel);
+			set_eip_linear(lin + 5 + (int64_t)rel);
 		}
 		return STEP_CONTINUE;
 	}
@@ -2243,10 +2277,10 @@ shared:
 		return STEP_IO_IN;
 
 	case 0xE9: { /* jmp rel32 */
-		uint32_t lin = at();
+		uint64_t lin = at();
 		int32_t rel = (int32_t)host_rd32(lin + 1);
 
-		set_eip_linear(lin + 5 + (uint32_t)rel);
+		set_eip_linear(lin + 5 + (int64_t)rel);
 		return STEP_CONTINUE;
 	}
 
@@ -2938,7 +2972,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			g_have_regs = 1;
 			/* Installing registers is a reset: entry state comes from
 			 * the VMM, so this genuinely tests its setup. */
-			cpu.eip = (uint32_t)g_regs.rip;
+			cpu.eip = g_regs.rip;
 			cpu.db = 0;
 			cpu.pm = 0;
 			cpu.zf = 1;

@@ -1190,6 +1190,7 @@ FWCFG_UNIT=${17:-build/tests/fwcfg_test}
 FWCFG_PAYLOAD=${18:-build/guest/fwcfg.bin}
 KVM_ORDER=${19:-build/tests/kvm_order_test}
 PCISCAN=${20:-build/guest/pciscan.bin}
+BOOTIMG=${11:-build/guest/boot.img}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1456,6 +1457,36 @@ if have_runner && [ -f "$PCISCAN" ]; then
 	esac
 elif [ -f "$PCISCAN" ]; then
 	skp "M12 PCI scan (no KVM and no fake shim)"
+fi
+
+# --------------------------------------------------------------- milestone 12f
+# A firmware boot with something to boot. Firmware's job is to find a disk; with
+# an empty bus it finds nothing, and "no boot device" is what a shell says after
+# a boot that otherwise looked healthy.
+if have_runner && [ -f "$FWCFG_PAYLOAD" ] && [ -f "$BOOTIMG" ]; then
+	dtr=$(run_guest "$FWCFG_PAYLOAD" --firmware "$FWCFG_PAYLOAD" \
+		-d "$BOOTIMG" -vv 2>&1 >/dev/null)
+	case "$dtr" in
+	*"firmware: boot disk at 00:04.0"*)
+		pass "[$label] M12 firmware mode attaches the boot disk at 00:04.0" ;;
+	*)	bad  "[$label] M12 firmware mode attaches the boot disk (got: $(printf '%s' "$dtr" | grep -c 'boot disk') mentions)" ;;
+	esac
+	case "$dtr" in
+	*"pci: slot 4"*)
+		pass "[$label] M12 boot disk is a PCI function the firmware can scan" ;;
+	*)	bad  "[$label] M12 boot disk is a PCI function" ;;
+	esac
+	# The firmware still has to reach its own code: attaching a device must not
+	# have moved the ROM or the reset state.
+	dout=$(run_guest "$FWCFG_PAYLOAD" --firmware "$FWCFG_PAYLOAD" \
+		-d "$BOOTIMG" 2>/dev/null)
+	if [ "$dout" = "FW OK" ]; then
+		pass "[$label] M12 firmware still boots with a disk attached"
+	else
+		bad "[$label] M12 firmware still boots with a disk (got: $dout)"
+	fi
+elif [ -f "$FWCFG_PAYLOAD" ]; then
+	skp "M12 firmware boot with a disk (no KVM and no fake shim)"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

@@ -375,7 +375,8 @@ out_vm:
 
 static int run_guest(const char *path, const char *disk, int verbose,
 		     const char *keys, unsigned baud,
-		     const char *fw_code, const char *fw_vars)
+		     const char *fw_code, const char *fw_vars,
+		     uint64_t mem_mb)
 {
 	struct vm vm;
 	struct serial_dev serial;
@@ -424,6 +425,15 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	 */
 	vm.io_log_level = verbose >= 2 ? LOG_DEBUG : LOG_TRACE;
 
+	/*
+	 * Firmware needs a memory size it can work in, and the default (2 MiB)
+	 * is not one: OVMF's PEI phase places its temporary RAM at 0x8F00000 and
+	 * writes there before it has discovered any memory at all. RAM is one
+	 * contiguous region from zero, so -m has to cover wherever the firmware
+	 * decided to put itself -- there is no hole to fill.
+	 */
+	if (mem_mb > 0 && vm_set_ram_size(&vm, mem_mb * 1024ULL * 1024ULL) < 0)
+		goto out_vm;
 	if (vm_allocate_ram(&vm) < 0)
 		goto out_vm;
 
@@ -517,6 +527,21 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	 */
 	if (fw_code != NULL) {
 		/*
+		 * The disk, before the ROM runs. Firmware's whole job here is to
+		 * find a bootable device; with nothing on the bus there is
+		 * nothing to find, and "no boot device" is what the shell will
+		 * say after a boot that looked otherwise healthy.
+		 *
+		 * The device is attached above, in the same slot 4 with the same
+		 * virtio-blk function the disk boot path uses, so firmware and a
+		 * driver see one device rather than two that could drift. This
+		 * branch runs after that, and attaching a second time is how the
+		 * two paths made the bridge reject slot 4 as occupied.
+		 */
+		if (boot != NULL)
+			log_info("firmware: boot disk at 00:04.0 (%zu bytes)",
+				 boot_len);
+		/*
 		 * The interrupt hardware was created with the VM (see
 		 * vm_init()); it exists before the first instruction. UEFI's PEI
 		 * phase programs the 8254 to measure the CPU, builds its
@@ -607,7 +632,7 @@ int main(int argc, char **argv)
 	const char *append = NULL;
 	const char *fw_code = NULL;
 	const char *fw_vars = NULL;
-	uint64_t mem_mb = 128;
+	uint64_t mem_mb = 0;   /* 0 = the path's own default */
 	unsigned baud = 0;
 	int verbose = 0;
 	int quiet = 0;
@@ -786,6 +811,8 @@ int main(int argc, char **argv)
 				  "-g/-d; they are different boot paths");
 			return VMMON_EUSAGE;
 		}
+		if (mem_mb == 0)
+			mem_mb = 128;
 		if (mem_mb < 16 || mem_mb > 1024) {
 			log_error("--mem must be between 16 and 1024 MiB "
 				  "(got %llu)", (unsigned long long)mem_mb);
@@ -825,5 +852,6 @@ int main(int argc, char **argv)
 		log_error("--vars needs --firmware");
 		return VMMON_EUSAGE;
 	}
-	return run_guest(guest, disk, verbose, keys, baud, fw_code, fw_vars);
+	return run_guest(guest, disk, verbose, keys, baud, fw_code, fw_vars,
+			 mem_mb);
 }
