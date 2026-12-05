@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "bootimage.h"
 #include "bootinfo_build.h"
 #include "log.h"
 #include "vm.h"
@@ -150,7 +151,7 @@ int vm_allocate_ram(struct vm *vm)
  * log line comes from the same map that gets written, so the acceptance test
  * cannot pass while the guest actually received something different.
  */
-int vm_build_bootinfo(struct vm *vm)
+int vm_build_bootinfo(struct vm *vm, uint32_t image_bytes)
 {
 	struct e820_map map;
 	unsigned i;
@@ -158,6 +159,8 @@ int vm_build_bootinfo(struct vm *vm)
 	if (vm == NULL || vm->ram == NULL)
 		return -1;
 
+	memset(&map, 0, sizeof(map));
+	e820_set_image(&map, image_bytes);
 	e820_build(&map, (uint64_t)vm->ram_size);
 
 	if (e820_write(&map, vm->ram, vm->ram_size) < 0)
@@ -174,6 +177,26 @@ int vm_build_bootinfo(struct vm *vm)
 			  (unsigned long long)map.entries[i].len,
 			  map.entries[i].type);
 
+	if (map.image_bytes != 0)
+		log_info("bootinfo: boot image at 0x%llx (%u bytes, %u sectors)",
+			 (unsigned long long)map.image_gpa, map.image_bytes,
+			 map.image_sectors);
+
+	return 0;
+}
+
+int vm_stage_boot_image(struct vm *vm, const void *data, size_t len)
+{
+	if (vm == NULL || vm->ram == NULL || data == NULL)
+		return -1;
+
+	/* Placement is a policy decision from bootinfo.h, not a caller's choice:
+	 * the MBR finds the image through the header, so the two cannot diverge. */
+	if (vm_load_image(vm, data, len, BOOT_IMAGE_GPA) < 0)
+		return -1;
+
+	log_info("disk: staged %zu-byte boot image at GPA 0x%x (sectors 0..%u)",
+		 len, BOOT_IMAGE_GPA, bootimage_last_sector(len));
 	return 0;
 }
 
@@ -269,6 +292,11 @@ int vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip)
 	memset(&regs, 0, sizeof(regs));
 	regs.rflags = 0x2;
 	regs.rip = ip;
+	/* BIOS/EDD convention for an MBR entry: AX = 0xAA55 means "you were
+	 * loaded as a boot sector", EBX = destination of the drive access. Our
+	 * payloads ignore both; a real boot sector can check AX. */
+	regs.rax = 0xAA55;
+	regs.rbx = BOOT_IMAGE_GPA;
 	/* kvm_regs has no CS; it lives in sregs (set above). */
 	if (kvm_vcpu_set_regs(&vm->vcpu, &regs) < 0) {
 		log_error("%s", kvm_last_error());

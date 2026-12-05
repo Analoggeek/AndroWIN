@@ -65,7 +65,14 @@ int  vm_allocate_ram(struct vm *vm);
  * Write the VMM -> guest handoff structures (E820 memory map) into guest RAM at
  * BOOTINFO_GPA. Must be called after vm_allocate_ram(), before vm_run().
  */
-int  vm_build_bootinfo(struct vm *vm);
+int  vm_build_bootinfo(struct vm *vm, uint32_t image_bytes);
+
+/*
+ * Place the boot image (MBR + payload) in the reserved window at
+ * BOOT_IMAGE_GPA so the guest can reach it without a disk controller.
+ * Must be called after vm_allocate_ram() and before vm_build_bootinfo().
+ */
+int  vm_stage_boot_image(struct vm *vm, const void *data, size_t len);
 
 /* Copy a length-checked guest image into RAM at guest_phys. */
 int  vm_load_image(struct vm *vm, const void *data, size_t len,

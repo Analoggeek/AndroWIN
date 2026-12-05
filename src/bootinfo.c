@@ -57,10 +57,24 @@ static void add(struct e820_map *m, const char *name, uint64_t base,
 
 void e820_build(struct e820_map *map, uint64_t ram_size)
 {
+	uint32_t image_bytes;
+	uint64_t image_gpa;
+	uint32_t image_sectors;
+
 	if (map == NULL)
 		return;
 
+	/* The image is set first (e820_set_image) and must survive the reset: it
+	 * is the one input to the map that comes from outside the memory layout. */
+	image_bytes = map->image_bytes;
+	image_gpa = map->image_gpa;
+	image_sectors = map->image_sectors;
+
 	memset(map, 0, sizeof(*map));
+
+	map->image_bytes = image_bytes;
+	map->image_gpa = image_gpa;
+	map->image_sectors = image_sectors;
 
 	/* Low memory: conventional RAM below the EBDA. */
 	add(map, "low memory", 0,
@@ -76,8 +90,23 @@ void e820_build(struct e820_map *map, uint64_t ram_size)
 		    E820_RESERVED);
 	}
 
-	/* Everything above 1 MiB. */
-	if (ram_size > VGA_HOLE_TOP)
+	/*
+	 * The boot image window. It sits above the tested RAM span, so on our 2
+	 * MiB machine this entry is the top 1 MiB and nothing is lost. On a
+	 * larger machine it would carve a hole out of usable RAM, which is
+	 * exactly why the VMM only loads an image when one was supplied.
+	 */
+	if (map->image_bytes != 0 && ram_size > BOOT_IMAGE_GPA) {
+		uint64_t end = ram_size < BOOT_IMAGE_GPA + BOOT_IMAGE_MAX
+				       ? ram_size
+				       : (uint64_t)BOOT_IMAGE_GPA + BOOT_IMAGE_MAX;
+
+		add(map, "boot image", BOOT_IMAGE_GPA, end - BOOT_IMAGE_GPA,
+		    E820_RESERVED);
+	}
+
+	/* Everything above 1 MiB, minus the image window. */
+	if (ram_size > VGA_HOLE_TOP && map->image_bytes == 0)
 		add(map, "high memory", VGA_HOLE_TOP, ram_size - VGA_HOLE_TOP,
 		    E820_USABLE);
 }
@@ -107,6 +136,9 @@ int e820_write(const struct e820_map *map, void *guest_ram, size_t ram_size)
 
 	put_u32(ram + BOOTINFO_GPA, map->count);
 	put_u32(ram + BOOTINFO_GPA + 4, BOOTINFO_VERSION);
+	put_u64(ram + BOOTINFO_GPA + 8, map->image_gpa);
+	put_u32(ram + BOOTINFO_GPA + 16, map->image_bytes);
+	put_u32(ram + BOOTINFO_GPA + 20, map->image_sectors);
 
 	for (i = 0; i < map->count; i++) {
 		uint8_t *p = ram + BOOTINFO_GPA + BOOTINFO_HEADER_SIZE +
@@ -120,4 +152,16 @@ int e820_write(const struct e820_map *map, void *guest_ram, size_t ram_size)
 	}
 
 	return 0;
+}
+
+void e820_set_image(struct e820_map *map, uint32_t bytes)
+{
+	if (map == NULL)
+		return;
+
+	map->image_gpa = bytes ? BOOT_IMAGE_GPA : 0;
+	map->image_bytes = bytes;
+	map->image_sectors = bytes ? (bytes + BOOT_SECTOR_SIZE - 1) /
+					     BOOT_SECTOR_SIZE
+				   : 0;
 }

@@ -7,8 +7,8 @@
 #ifndef VMMON_H
 #define VMMON_H
 
-#define VMMON_VERSION   "0.6.0"
-#define VMMON_MILESTONE 4
+#define VMMON_VERSION   "0.7.0"
+#define VMMON_MILESTONE 6
 #define VMMON_NAME      "vmmon"
 
 /*

@@ -34,6 +34,7 @@ GUEST_IDT   := $(BUILD)/guest/idt.bin
 GUEST_CRASH := $(BUILD)/guest/crash.bin
 GUEST_LM    := $(BUILD)/guest/lm.bin
 GUEST_E820  := $(BUILD)/guest/e820.bin
+GUEST_BOOT  := $(BUILD)/guest/boot.img
 GUEST_ASM   := guest/hello.asm
 GUEST_GAS   := guest/hello_gas.s
 GUESTS      := hello pm idt crash
@@ -42,7 +43,7 @@ NASM        := $(shell command -v nasm 2>/dev/null)
 .PHONY: all clean test test-fake guest run check-kvm install fmt help
 
 all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
-     $(GUEST_LM) $(GUEST_E820)
+     $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT)
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
@@ -98,11 +99,49 @@ $(FAKEKVM_SO): tests/fakekvm.c
 	$(CC) -shared -fPIC -D_GNU_SOURCE -O2 -Wall -Wextra -o $@ $< -ldl
 	@echo "  SO      $@"
 
+# The boot image is two separately assembled halves (see guest/boot_mbr.asm for
+# why): the MBR is linked at 0x7C00, the payload at 0x100200. Concatenating them
+# gives the image the VMM stages at 0x100000 and enters at 0x7C00.
+BOOT_MBR  := $(BUILD)/guest/boot_mbr.bin
+BOOT_PAY  := $(BUILD)/guest/boot_payload.bin
+
+ifeq ($(NASM),)
+$(BOOT_MBR): guest/boot_mbr_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/boot_mbr.o guest/boot_mbr_gas.s
+	ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/boot_mbr.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+
+$(BOOT_PAY): guest/boot_payload_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/boot_payload.o guest/boot_payload_gas.s
+	ld -m elf_i386 -Ttext 0x100200 -e payload --oformat binary \
+		-o $@ $(BUILD)/guest/boot_payload.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+else
+$(BOOT_MBR): guest/boot_mbr.asm
+	@mkdir -p $(BUILD)/guest
+	nasm -f bin -o $@ guest/boot_mbr.asm
+	@echo "  NASM    $@ ($$(wc -c < $@) bytes)"
+
+$(BOOT_PAY): guest/boot_payload.asm
+	@mkdir -p $(BUILD)/guest
+	nasm -f bin -o $@ guest/boot_payload.asm
+	@echo "  NASM    $@ ($$(wc -c < $@) bytes)"
+endif
+
+$(GUEST_BOOT): $(BOOT_MBR) $(BOOT_PAY)
+	@cat $(BOOT_MBR) $(BOOT_PAY) > $@
+	@echo "  IMG     $@ ($$(wc -c < $@) bytes: 512-byte MBR + payload)"
+
 # Acceptance test for the current milestone.
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
-      $(GUEST_LM) $(GUEST_E820) $(FAKEKVM_SO)
+      $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
-		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820)
+		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
+		$(GUEST_BOOT) \
+		$(GUEST_BOOT)
 
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
@@ -111,8 +150,9 @@ test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_IDT)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_LM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -d $(GUEST_BOOT)
 
 # Run the guest; needs /dev/kvm.
 run: all
-	./$(TARGET) -g $(GUEST_E820)
+	./$(TARGET) -d $(GUEST_BOOT)
 -include $(DEPS)

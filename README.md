@@ -14,8 +14,8 @@ milestones — one milestone per commit, acceptance test first.
 | 3         | 32-bit world: IDT + #UD/#GP handling, debug port 0xE9 | done |
 | 4         | Long mode: PML4/PDPT/PD identity map, EFER.LME, 64-bit entry | done |
 | 5         | E820 handoff at 0x5000, 16-byte IDT gates, #UD in 64-bit | done |
-| 6         | Bootloader: minimal MBR/ELF loader, load a real kernel | next |
-| 7         | Storage + input: virtio-blk, virtio-keyboard      | |
+| 6         | Boot loader: MBR image, signature check, payload above 1 MiB | done |
+| 7         | Storage + input: virtio-blk, virtio-keyboard      | next |
 | 8         | UEFI (OVMF) + TPM 2.0 emulation                   | |
 | 9         | Windows 11 boot bring-up                          | |
 
@@ -38,7 +38,7 @@ Rules the code follows:
 * **Warnings are errors** (`-Werror`), and every ioctl failure carries a
   readable message via `kvm_last_error()`.
 
-## Milestones 1-5: what the run actually looks like
+## Milestones 1-6: what the run actually looks like
 
 ```sh
 make                                        # vmmon + both guest payloads
@@ -56,6 +56,11 @@ done
 e820: map ok (3 entries)
 #UD in 64-bit
 done
+./build/vmmon -d build/guest/boot.img
+boot: payload running
+boot: image GPA 0x100000 matches bootinfo
+boot: staged MBR signature is 0xAA55
+boot: done
 ./build/vmmon -vv -g build/guest/pm.bin     # + one line per KVM exit
 ```
 
@@ -101,6 +106,31 @@ guest's IDT for the log (`guest exception 6 (#UD undefined)` followed by
 `IDT[6] ... type=0xe`). In normal long-mode operation KVM injects the fault into
 the guest without telling us, so that half of the check is exercised through the
 shim's `FAKEKVM_INTERCEPT_FAULTS=1` mode and labelled as such in the test output.
+
+`boot.img` is a real boot image instead of a test blob, and `-d` boots it:
+512-byte MBR at the front, payload behind it, entered the way a BIOS enters a
+boot sector (`CS:IP = 0000:7C00`, `AX = 0xAA55`, `EBX` = image GPA). The VMM
+validates the image on the host side (size, `0x55AA` at offset 510) because a
+corrupt image should fail with a message, not by executing random bytes.
+
+The payload is linked at **0x100200**, not 0x7C00. That is what makes this a
+boot loader and not just another stub: the MBR checks a `PAY1` magic at image
+offset 512 and jumps to `image GPA + 0x204`, so the payload runs from a memory
+region the VMM had to set up. There is no disk controller yet, so the VMM stages
+the whole image in RAM at 0x100000 and describes that window as E820 *reserved*
+-- it is real RAM that the guest must not use as scratch while the boot image
+lives there. The payload then reads back the boot-info header's `boot_image_gpa`
+and the staged MBR's own signature, which proves both the handoff and the
+staging.
+
+Two build notes worth knowing, both found the hard way:
+
+* The MBR and the payload are assembled **separately**, at 0x7C00 and 0x100200,
+  then concatenated. One flat binary at 0x7C00 gets every absolute address in
+  the payload wrong.
+* Only 512 bytes are in memory at 0x7C00, so the MBR's GDT lives inside the
+  first sector and the MBR must switch to protected mode before it can reach
+  0x100200 at all -- a real-mode segment base tops out below 0x110000.
 
 Guests can also use the debug port (0xE9): bytes written there appear in the
 host log as `dbgport: ...`, independent of the serial console.

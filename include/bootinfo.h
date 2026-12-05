@@ -25,7 +25,10 @@
  *
  *   0x5000  u32  entry_count
  *   0x5004  u32  version            (currently 1)
- *   0x5008  entry[0]
+ *   0x5008  u64  boot_image_gpa
+ *   0x5010  u32  boot_image_bytes   (0 when no image was supplied)
+ *   0x5014  u32  boot_image_sectors
+ *   0x5018  entry[0]
  *           entry[]: u64 base, u64 len, u32 type, u32 acpi_extended
  *
  *   entry size is 24 bytes; `type` follows the E820 convention:
@@ -45,7 +48,39 @@
 #define BOOTINFO_MAX_ENTRIES 16u
 
 #define BOOTINFO_ENTRY_SIZE 24u
-#define BOOTINFO_HEADER_SIZE 8u
+#define BOOTINFO_HEADER_SIZE 24u /* entries start at 0x5018 */
+
+/*
+ * THE BOOT IMAGE, and why it is described three ways
+ *
+ *   The disk image the guest is booted from contains a 512-byte MBR (loaded by
+ *   the VMM at 0x7C00, as a BIOS would) followed by a flat payload. The MBR
+ *   cannot read a disk -- we have no disk controller yet -- so the VMM also
+ *   places the whole image in a reserved window of guest RAM. That window is a
+ *   convention, exactly like the map itself:
+ *
+ *     BOOT_IMAGE_GPA   where the image starts in guest RAM
+ *     BOOT_IMAGE_MAX   how much room the guest may read
+ *     BOOTINFO_GPA     where this header lives
+ *
+ *   is not described here a second time in a different layout; the guest reads
+ *   the two GPAs from the header:
+ *
+ *     0x5008  u64  boot_image_gpa
+ *     0x5010  u32  boot_image_bytes
+ *     0x5014  u32  boot_image_sectors
+ *
+ *   WHY NOT JUST USE THE E820 MAP: the map describes *memory*, not boot
+ *   artefacts. Encoding "the disk is at 0x100000" as an E820 entry would tell a
+ *   kernel it has less usable RAM than it does, permanently. Loading the image
+ *   into the top MiB and marking that reserved for the boot duration is the
+ *   honest description, and it is what a real firmware does with its own
+ *   reserved regions.
+ */
+#define BOOT_IMAGE_GPA   0x00100000u  /* 1 MiB: above the E820 span we test */
+#define BOOT_IMAGE_MAX   (1024u * 1024u)
+#define BOOT_SECTOR_SIZE 512u
+#define MBR_SIZE         512u
 
 /* E820 region types */
 #define E820_USABLE     1u

@@ -16,6 +16,7 @@ GUEST_IDT=${5:-build/guest/idt.bin}
 GUEST_CRASH=${6:-build/guest/crash.bin}
 GUEST_LM=${7:-build/guest/lm.bin}
 GUEST_E820=${8:-build/guest/e820.bin}
+GUEST_BOOT=${9:-build/guest/boot.img}
 fail=0
 skip=0
 
@@ -427,6 +428,115 @@ if have_runner && [ -f "$GUEST_E820" ]; then
 	fi
 else
 	skp "M5 E820 guest run"
+fi
+
+# ---------------------------------------------------------------- milestone 6
+# The VMM as a boot loader: a disk image with an MBR at 0x7C00 and a payload
+# above 1 MiB, staged in RAM and described by the boot-info header.
+if [ -f "$GUEST_BOOT" ]; then
+	pass "M6 boot.img built ($GUEST_BOOT)"
+
+	size=$(wc -c < "$GUEST_BOOT")
+	if [ "$size" -gt 512 ]; then
+		pass "M6 boot.img is bigger than one sector (${size} bytes)"
+	else
+		bad "M6 boot.img is bigger than one sector (${size} bytes)"
+	fi
+
+	# The boot signature at offset 510 is what the VMM validates.
+	sig=$(od -An -tx1 -j 510 -N 2 "$GUEST_BOOT" | tr -d ' \n')
+	if [ "$sig" = "55aa" ]; then
+		pass "M6 boot.img has the 0x55AA signature at offset 510"
+	else
+		bad "M6 boot.img has the 0x55AA signature at offset 510 (got $sig)"
+	fi
+
+	# The payload must not be linked at 0x7C00 any more: its message pointers
+	# point into the image window, which is the whole point of the milestone.
+	if grep -qa "boot: payload running" "$GUEST_BOOT"; then
+		pass "M6 payload is present in the image"
+	else
+		bad "M6 payload is present in the image"
+	fi
+	if od -An -tx1 -j 512 -N 4 "$GUEST_BOOT" | tr -d ' \n' | grep -q '50415931'; then
+		pass "M6 payload magic 'PAY1' sits right after the MBR"
+	else
+		bad "M6 payload magic 'PAY1' sits right after the MBR"
+	fi
+
+	# Negative controls: a broken image must be refused with a clear message
+	# instead of executed. The 0xAA55 check runs on a copy of the real image with
+	# the signature overwritten, so only the signature can make it fail.
+	nosig=$(mktemp)
+	cp "$GUEST_BOOT" "$nosig"
+	printf '\0\0' | dd of="$nosig" bs=1 seek=510 count=2 conv=notrunc 2>/dev/null
+	rc=0
+	msg=$("$BIN" -g "$nosig" -d "$nosig" 2>&1 >/dev/null) || rc=$?
+	if [ "$rc" -ne 0 ] &&
+	   printf '%s' "$msg" | grep -q "missing boot signature 0x55AA at offset 510"; then
+		pass "M6 image without 0x55AA is rejected (exit $rc)"
+	else
+		bad "M6 image without 0x55AA is rejected (got: $(printf '%s' "$msg" | head -1))"
+	fi
+	rm -f "$nosig"
+
+	tiny=$(mktemp)
+	printf 'x' > "$tiny"
+	rc=0
+	msg=$("$BIN" -g "$tiny" -d "$tiny" 2>&1 >/dev/null) || rc=$?
+	if [ "$rc" -ne 0 ] &&
+	   printf '%s' "$msg" | grep -q "smaller than one 512-byte sector"; then
+		pass "M6 image shorter than a sector is rejected (exit $rc)"
+	else
+		bad "M6 image shorter than a sector is rejected (got: $(printf '%s' "$msg" | head -1))"
+	fi
+	rm -f "$tiny"
+else
+	bad "M6 boot.img missing ($GUEST_BOOT)"
+fi
+
+if have_runner && [ -f "$GUEST_BOOT" ]; then
+	trace=$(run_guest "$GUEST_BOOT" -vv -d "$GUEST_BOOT" 2>&1 >/dev/null)
+	# The VMM stages the whole image, then enters only its first sector.
+	case "$trace" in
+	*"disk: staged"*"boot image at GPA 0x100000"*) pass "[$label] M6 VMM stages the image at 0x100000" ;;
+	*)                                             bad  "[$label] M6 VMM stages the image at 0x100000 (got: $(printf '%s' "$trace" | grep disk | head -1))" ;;
+	esac
+	case "$trace" in
+	*"loaded 512 bytes of guest image at 0x7c00"*) pass "[$label] M6 only the MBR sector is entered at 0x7C00" ;;
+	*)                                            bad  "[$label] M6 only the MBR sector is entered at 0x7C00" ;;
+	esac
+	# The boot image window is advertised reserved, not as usable RAM: the
+	# payload lives there until it is done with it.
+	case "$trace" in
+	*"[2] boot image"*"type 2"*) pass "[$label] M6 boot image window is E820-reserved" ;;
+	*)                           bad  "[$label] M6 boot image window is E820-reserved" ;;
+	esac
+	case "$trace" in
+	*"boot image at 0x100000"*) pass "[$label] M6 boot-info header names the image GPA" ;;
+	*)                          bad  "[$label] M6 boot-info header names the image GPA" ;;
+	esac
+
+	# The guest side: the MBR entered at 0x7C00, switched to protected mode and
+	# jumped into a payload that is not at 0x7C00.
+	out=$(run_guest "$GUEST_BOOT" -d "$GUEST_BOOT" 2>/dev/null); rc=$?
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M6 boot image reached HLT (exit 0)"
+	else
+		bad "[$label] M6 boot image reached HLT (exit $rc)"
+	fi
+	want_out=$(printf 'boot: payload running\nboot: image GPA 0x100000 matches bootinfo\nboot: staged MBR signature is 0xAA55\nboot: done')
+	if [ "$out" = "$want_out" ]; then
+		pass "[$label] M6 payload reported its GPA and the staged signature"
+	else
+		bad "[$label] M6 payload output (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	fi
+	case "$trace" in
+	*"IO out port=0x3f8"*) pass "[$label] M6 serial I/O handled from the payload above 1 MiB" ;;
+	*)                     bad  "[$label] M6 serial I/O handled from the payload above 1 MiB" ;;
+	esac
+else
+	skp "M6 boot image run"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

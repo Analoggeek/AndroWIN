@@ -26,6 +26,15 @@ struct e820_map {
 	struct e820_entry entries[BOOTINFO_MAX_ENTRIES];
 	unsigned count;
 	uint64_t usable_bytes;
+
+	/*
+	 * The boot image the VMM parked in RAM (see bootinfo.h). Zero when the
+	 * guest was started with no disk image, which is the case for every
+	 * payload from milestones 1-5.
+	 */
+	uint64_t image_gpa;
+	uint32_t image_bytes;
+	uint32_t image_sectors;
 };
 
 /*
@@ -34,6 +43,14 @@ struct e820_map {
  * and BIOS area, then RAM from 1 MiB upwards.
  */
 void e820_build(struct e820_map *map, uint64_t ram_size);
+
+/*
+ * Tell the map about the boot image the VMM parked at BOOT_IMAGE_GPA, so the
+ * window is advertised reserved (it is RAM, but the guest must not use it as
+ * scratch while the boot image lives there) and the GPAs land in the header.
+ * Call it before e820_write(). `bytes` of 0 means "no image".
+ */
+void e820_set_image(struct e820_map *map, uint32_t bytes);
 
 /*
  * Serialise `map` into guest RAM at BOOTINFO_GPA.

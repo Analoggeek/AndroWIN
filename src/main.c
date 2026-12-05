@@ -1,14 +1,23 @@
 /*
  * main.c - CLI entry point.
  *
- * Milestone 1: -g <flat binary> loads the guest, sets up real mode and runs it.
- * Without -g the binary still builds and runs on hosts with no /dev/kvm, which
- * keeps `make test` usable in CI containers.
+ * Two ways to boot:
+ *   -g <flat binary>  milestones 1-5: raw code entered at 0000:7C00 with no
+ *                     assumption about what it is (a mode-switch test, say).
+ *   -d <disk image>   milestone 6: a boot image. The MBR is entered exactly as a
+ *                     BIOS would enter it (AX=0xAA55, EBX=image GPA) and the
+ *                     rest of the image is staged in RAM for the payload. Use
+ *                     -d alone: it implies its own entry sector.
+ *
+ * Without either flag the binary still builds and runs on hosts with no
+ * /dev/kvm, which keeps `make test` usable in CI containers.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "bootimage.h"
+#include "bootinfo.h"
 #include "debugport.h"
 #include "image.h"
 #include "log.h"
@@ -23,6 +32,8 @@ static void usage(FILE *out, const char *argv0)
 		"\n"
 		"options:\n"
 		"  -g, --guest PATH      flat 16-bit guest binary, loaded at 0000:7C00\n"
+		"  -d, --disk PATH       boot image (512-byte MBR + payload), staged\n"
+		"                        at 0x100000 and entered at 0x7C00\n"
 		"  -h, --help            show this help and exit\n"
 		"  -V, --version         print version and exit\n"
 		"  -v, --verbose         more logging (repeat: -vv shows I/O exits)\n"
@@ -39,18 +50,46 @@ static void print_version(void)
 	       VMMON_NAME, VMMON_VERSION, VMMON_MILESTONE);
 }
 
+/*
+ * Validate the image before it touches RAM: a bad image must fail with a clear
+ * message, not by executing whatever bytes happen to be at 0x7C00.
+ */
+static int check_boot_image(const char *path, const void *data, size_t len)
+{
+	enum bootimage_status st = bootimage_check(data, len);
+
+	if (st == BOOTIMAGE_OK)
+		return 0;
+
+	log_error("disk: %s: %s", path, bootimage_status_name(st));
+	return VMMON_ERUNTIME;
+}
+
 /* Returns 0 on success, or an exit code. */
-static int run_guest(const char *path, int verbose)
+static int run_guest(const char *path, const char *disk, int verbose)
 {
 	struct vm vm;
 	struct serial_dev serial;
 	struct debugport_dev debugport;
 	void *image = NULL;
 	size_t image_len = 0;
+	void *boot = NULL;
+	size_t boot_len = 0;
 	int rc = VMMON_ERUNTIME;
 
 	if (image_load_file(path, &image, &image_len) < 0)
 		return VMMON_ERUNTIME;
+
+	/* -d means "boot this image"; the guest file only supplies the entry
+	 * stub in that case (and is usually the same file). */
+	if (disk != NULL) {
+		if (image_load_file(disk, &boot, &boot_len) < 0)
+			goto out_image;
+		if (check_boot_image(disk, boot, boot_len) < 0) {
+			rc = VMMON_ERUNTIME;
+			goto out_boot;
+		}
+	}
 
 	if (vm_init(&vm) < 0)
 		goto out_image;
@@ -69,12 +108,23 @@ static int run_guest(const char *path, int verbose)
 	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
 		goto out_vm;
 
-	/* The guest discovers RAM through this map, not by probing, so it has to
-	 * be in place before the first instruction runs. */
-	if (vm_build_bootinfo(&vm) < 0)
-		goto out_vm;
+	/* Only the first MBR sector is entered at 0x7C00; the payload stays
+	 * reachable through the image window the header describes. */
+	if (boot != NULL) {
+		size_t entry_len = boot_len < MBR_SIZE ? boot_len : MBR_SIZE;
 
-	if (vm_load_image(&vm, image, image_len, VM_ENTRY_ADDR) < 0)
+		if (vm_stage_boot_image(&vm, boot, boot_len) < 0)
+			goto out_vm;
+		if (vm_load_image(&vm, boot, entry_len, VM_ENTRY_ADDR) < 0)
+			goto out_vm;
+	} else if (vm_load_image(&vm, image, image_len, VM_ENTRY_ADDR) < 0) {
+		goto out_vm;
+	}
+
+	/* The guest discovers RAM through this map, not by probing, so it has to
+	 * be in place before the first instruction runs. It is built after the
+	 * image is staged so the reserved window can be described. */
+	if (vm_build_bootinfo(&vm, boot != NULL ? (uint32_t)boot_len : 0) < 0)
 		goto out_vm;
 
 	/* 0000:7C00 -- the classic MBR load address, so payloads can be written
@@ -88,6 +138,9 @@ static int run_guest(const char *path, int verbose)
 	rc = VMMON_OK;
 out_vm:
 	vm_destroy(&vm);
+out_boot:
+	if (boot != NULL)
+		image_free(boot, boot_len);
 out_image:
 	image_free(image, image_len);
 	return rc;
@@ -96,6 +149,7 @@ out_image:
 int main(int argc, char **argv)
 {
 	const char *guest = NULL;
+	const char *disk = NULL;
 	int verbose = 0;
 	int quiet = 0;
 
@@ -130,6 +184,18 @@ int main(int argc, char **argv)
 			guest = arg + 8;
 			continue;
 		}
+		if (strcmp(arg, "-d") == 0 || strcmp(arg, "--disk") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a path", arg);
+				return VMMON_EUSAGE;
+			}
+			disk = argv[++i];
+			continue;
+		}
+		if (strncmp(arg, "--disk=", 7) == 0) {
+			disk = arg + 7;
+			continue;
+		}
 		if (arg[0] == '-' && arg[1] == 'v') {
 			int ok = 1;
 			for (const char *p = arg + 1; *p; p++)
@@ -153,6 +219,10 @@ int main(int argc, char **argv)
 	else
 		log_set_level(LOG_INFO + verbose);
 
+	/* -d alone still needs an entry stub: the MBR of the very same image. */
+	if (guest == NULL && disk != NULL)
+		guest = disk;
+
 	if (guest == NULL) {
 		log_info("%s %s (milestone %d) - no guest given, nothing to run",
 			 VMMON_NAME, VMMON_VERSION, VMMON_MILESTONE);
@@ -160,5 +230,5 @@ int main(int argc, char **argv)
 		return VMMON_OK;
 	}
 
-	return run_guest(guest, verbose);
+	return run_guest(guest, disk, verbose);
 }
