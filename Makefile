@@ -83,6 +83,25 @@ $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 # different requirement from the shipped guests' byte-identical twins.
 GUEST_DEBUGCON := $(BUILD)/guest/debugcon.bin
 
+# M12 step 3: the fw_cfg unit test, linked against the device and its tables.
+FWCFG_TEST := $(BUILD)/tests/fwcfg_test
+
+$(FWCFG_TEST): tests/fwcfg_test.c src/devices/fwcfg.c src/devices/fwcfg_files.c \
+		$(wildcard include/*.h)
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/fwcfg_test.c \
+		src/devices/fwcfg.c src/devices/fwcfg_files.c src/log.c
+
+# M12 step 3 payload: reads fw_cfg the way OVMF's PEI library does.
+GUEST_FWCFG := $(BUILD)/guest/fwcfg.bin
+
+$(GUEST_FWCFG): guest/fwcfg_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/fwcfg.o guest/fwcfg_gas.s
+	ld -m elf_i386 -Ttext 0 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/fwcfg.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+
 # M12 step 2 payload: a 4 KiB pflash image whose last 16 bytes are the x86 reset
 # vector. Built with `ld -Ttext 0` so image offset 0 is linear 0xFFFFF000 once
 # the VMM places it to end at 4 GiB.
@@ -248,13 +267,19 @@ check-kvm:
 	echo "kvmcheck exit=$$rc"; exit $$rc
 
 # Acceptance test for the current milestone.
+# run_tests.sh takes its arguments positionally (14=debugcon payload,
+# 15=debugcon unit, 16=reset payload, 17=fw_cfg unit, 18=fw_cfg payload). The
+# order below is the contract; swapping two of them makes a test report a
+# failure against the wrong file, which reads as "the device is broken".
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
-      $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET)
+      $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
+      $(FWCFG_TEST) $(GUEST_FWCFG)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
-		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET)
+		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
+		$(FWCFG_TEST) $(GUEST_FWCFG)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)
@@ -270,6 +295,7 @@ test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_PM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_DEBUGCON)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv --firmware $(GUEST_FWRESET)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv --firmware $(GUEST_FWCFG)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_IDT)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_LM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)

@@ -315,9 +315,38 @@ static uint32_t rd32(uint32_t a)
 /* Instruction fetch address, 32 bits. Truncating to 16 bits made a payload above
  * 0xFFFF wrap into low memory and "execute zeroes"; the shim runs flat segments,
  * so the full 32-bit value is the right one in every mode it models. */
+/*
+ * The linear address of the instruction being decoded.
+ *
+ * Instruction *operands* live at linear addresses, not at CS offsets. Those two
+ * are the same number for every payload before milestone 12 (flat, base 0),
+ * which is exactly why this was wrong for so long without anything noticing:
+ * firmware resets with CS.base = 0xFFFF0000, so an EIP-relative operand fetch
+ * read 4 GiB of nothing and decoded zeroes as pending opcodes.
+ */
 static uint32_t at(void)
 {
-	return cpu.eip;
+	return lin_at();
+}
+
+/*
+ * FAKEKVM_TRACE=1 prints every instruction the shim executes, with its linear
+ * address and the bytes at it. It is the cheapest way to find out where the
+ * interpreter and the guest disagree -- three separate decode bugs in milestone
+ * 12 were found by reading this trace against an objdump of the payload, and
+ * none of them produced an error message of their own.
+ */
+static int g_trace_all;
+
+static void trace_instr(void)
+{
+	if (!g_trace_all)
+		return;
+	fprintf(stderr, "  exec lin=%08x op=%02x  %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		lin_at(), host_byte(lin_at()), host_byte(lin_at()+1),
+		host_byte(lin_at()+2), host_byte(lin_at()+3), host_byte(lin_at()+4),
+		host_byte(lin_at()+5), host_byte(lin_at()+6), host_byte(lin_at()+7),
+		host_byte(lin_at()+8));
 }
 
 static uint8_t fetch8(void)
@@ -483,41 +512,23 @@ static void set_r8(int r, uint32_t v)
 static void gpr_set16(int r, uint16_t v) { cpu.gpr[r] = (cpu.gpr[r] & 0xFFFF0000u) | v; }
 static uint16_t gpr_get16(int r) { return (uint16_t)cpu.gpr[r]; }
 
-static void push_stack(uint32_t v)
-{
-	if (g_opsize16) {
-		cpu.gpr[R_SP] -= 2;
-		host_wr16(g_region_gpa + cpu.gpr[R_SP], (uint16_t)v);
-	} else {
-		cpu.gpr[R_SP] -= 4;
-		host_wr32(g_region_gpa + cpu.gpr[R_SP], v);
-	}
-}
-
-static uint32_t pop_stack(void)
-{
-	uint32_t v;
-
-	if (g_opsize16) {
-		v = host_rd16(g_region_gpa + cpu.gpr[R_SP]);
-		cpu.gpr[R_SP] += 2;
-	} else {
-		v = host_rd32(g_region_gpa + cpu.gpr[R_SP]);
-		cpu.gpr[R_SP] += 4;
-	}
-	return v;
-}
-
 /* ================================================================== 32-bit stack */
 
 static void push32(uint32_t v)
 {
-	push_stack(v);
+	/* Always four bytes, and never influenced by a pending 0x66: the
+	 * prefix belongs to the instruction that is pushing, and its `ret` has
+	 * no prefix of its own to read the value back with. */
+	cpu.gpr[R_SP] -= 4;
+	host_wr32(g_region_gpa + cpu.gpr[R_SP], v);
 }
 
 static uint32_t pop32(void)
 {
-	return pop_stack();
+	uint32_t v = host_rd32(g_region_gpa + cpu.gpr[R_SP]);
+
+	cpu.gpr[R_SP] += 4;
+	return v;
 }
 
 /* ================================================================ execution */
@@ -822,6 +833,9 @@ static enum step_result step(void)
 		g_prefix16 = 0;
 		g_opsize16 = 1;
 	}
+	if (g_trace_all == 0 && getenv("FAKEKVM_TRACE"))
+		g_trace_all = 1;
+	trace_instr();
 	op = fetch8();
 
 	/* ---------------- real mode ---------------- */
@@ -1063,8 +1077,7 @@ shared:
 		 * the descriptor has to be the L=1 code segment. Same instruction
 		 * as the 66 EA branch below, minus the prefix byte. */
 		if (op2 == 0xEA && g_paging) {
-			uint32_t target = host_rd32(g_region_gpa +
-						    (uint32_t)(cpu.eip + 2));
+			uint32_t target = host_rd32((uint32_t)(at() + 2));
 			struct kvm_segment d;
 
 			read_descriptor(g_gdt_base, 1, &d);
@@ -1224,8 +1237,7 @@ shared:
 	}
 
 	case 0x25: /* and eax, imm32 */
-		cpu.gpr[R_AX] &= host_rd32(g_region_gpa +
-					   (uint32_t)(cpu.eip + 1));
+		cpu.gpr[R_AX] &= host_rd32((uint32_t)(at() + 1));
 		advance(5);
 		g_opsize16 = 0;
 		return STEP_CONTINUE;
@@ -1244,8 +1256,7 @@ shared:
 	}
 
 	case 0x0D: /* or eax, imm32 (the "set CR0.PG" idiom) */
-		cpu.gpr[R_AX] |= host_rd32(g_region_gpa +
-					   (uint32_t)(cpu.eip + 1));
+		cpu.gpr[R_AX] |= host_rd32((uint32_t)(at() + 1));
 		advance(5);
 		return STEP_CONTINUE;
 
@@ -1351,8 +1362,7 @@ shared:
 			advance(3);
 			return STEP_CONTINUE;
 		}
-		cpu_cmp(cpu.gpr[R_AX], host_rd32(g_region_gpa +
-						 (uint32_t)(cpu.eip + 1)));
+		cpu_cmp(cpu.gpr[R_AX], host_rd32((uint32_t)(at() + 1)));
 		advance(5);
 		return STEP_CONTINUE;
 
@@ -1405,8 +1415,7 @@ shared:
 			gpr_set16(r, imm16_at((uint32_t)(at() + 1)));
 			advance(3);
 		} else {
-			cpu.gpr[r] = host_rd32(g_region_gpa +
-					       (uint32_t)(cpu.eip + 1));
+			cpu.gpr[r] = host_rd32((uint32_t)(at() + 1));
 			advance(5);
 		}
 		g_opsize16 = 0;
@@ -1432,6 +1441,22 @@ shared:
 			g_io_width = 2;
 			advance(2);
 			return STEP_IO_OUT;
+		}
+		if (op2 == 0xEC) { /* 66 EC: in al, dx -- byte, but the prefix
+				    * must not be left pending for the next
+				    * instruction's decode */ 
+			g_io_width = 1;
+			g_io_in_target = R_AX;
+			g_opsize16 = 0;
+			advance(2);
+			return STEP_IO_IN;
+		}
+		if (op2 == 0xED) { /* 66 ED: in eax, dx */
+			g_io_width = 4;
+			g_io_in_target = R_AX;
+			g_opsize16 = 0;
+			advance(2);
+			return STEP_IO_IN;
 		}
 		if (op2 == 0xEE) {
 			g_io_width = 1;
@@ -1516,8 +1541,7 @@ shared:
 		 * which is how lm.bin enters its L=1 segment: paging separates that
 		 * from the real -> protected jump and the descriptor must be L=1. */
 		if (cpu.db && g_paging) {
-			uint32_t target = host_rd32(g_region_gpa +
-						    (uint32_t)(cpu.eip + 1));
+			uint32_t target = host_rd32((uint32_t)(at() + 1));
 			struct kvm_segment d;
 
 			read_descriptor(g_gdt_base, 1, &d);
@@ -1605,7 +1629,7 @@ shared:
 				mem_rd((uint32_t)(at() + 4)));
 		/* moffs forms: [disp32] with no ModRM. GAS picks these for
 		 * absolute addresses like `movb 0x9300f, %al`. */
-		uint32_t addr = host_rd32(g_region_gpa + (uint32_t)(cpu.eip + 1));
+		uint32_t addr = host_rd32((uint32_t)(at() + 1));
 		int width = (g_opsize16 ? 2 : 4);
 
 		g_opsize16 = 0;
@@ -1800,16 +1824,26 @@ shared:
 		int32_t rel;
 
 		g_opsize16 = 0;
+		/* Both the return address and the branch target are *linear*:
+		 * firmware runs with CS.base = 0xFFFF0000, so an EIP-relative
+		 * target lands 4 GiB below the instruction. push32()/pop32()
+		 * model a flat stack, so the pushed return address has to be
+		 * the linear one for `ret` to find it. */
 		if (width16) {
-			rel = (int32_t)(int16_t)rd16((uint32_t)(at() + 1));
-			push32((uint32_t)(cpu.eip + 3));
-			cpu.eip = cpu.eip + 3 + (uint32_t)rel;
+			uint32_t lin = at();
+
+			rel = (int32_t)(int16_t)rd16(lin + 1);
+			push32(lin + 3);
+			set_eip_linear(lin + 3 + (uint32_t)rel);
 			return STEP_CONTINUE;
 		}
-		rel = (int32_t)host_rd32(g_region_gpa +
-					 (uint32_t)(cpu.eip + 1));
-		push32((uint32_t)(cpu.eip + 5));
-		cpu.eip = cpu.eip + 5 + (uint32_t)rel;
+		{
+			uint32_t lin = at();
+
+			rel = (int32_t)host_rd32(lin + 1);
+			push32(lin + 5);
+			set_eip_linear(lin + 5 + (uint32_t)rel);
+		}
 		return STEP_CONTINUE;
 	}
 
@@ -1951,7 +1985,7 @@ shared:
 			advance(len + width);
 			return STEP_CONTINUE;
 		}
-		imm = host_rd32(g_region_gpa + (uint32_t)(cpu.eip + 2));
+		imm = host_rd32((uint32_t)(at() + 2));
 		int reg = modrm & 7;
 
 		switch (ext) {
@@ -1974,7 +2008,7 @@ shared:
 		if ((modrm & 0xC7) == 0x04 &&
 		    mem_rd((uint32_t)(at() + 2)) == 0x25) { /* [disp32] SIB */
 			cpu.gpr[(modrm >> 3) & 7] =
-				host_rd32(g_region_gpa + (uint32_t)(cpu.eip + 3));
+				host_rd32((uint32_t)(at() + 3));
 			advance(7);
 			return STEP_CONTINUE;
 		}
@@ -2106,8 +2140,7 @@ shared:
 					imm16_at((uint32_t)(at() + 2));
 				advance(4);
 			} else {
-				cpu.gpr[modrm & 7] = host_rd32(g_region_gpa +
-					(uint32_t)(cpu.eip + 2));
+				cpu.gpr[modrm & 7] = host_rd32((uint32_t)(at() + 2));
 				advance(6);
 			}
 			g_opsize16 = 0;
@@ -2139,6 +2172,32 @@ shared:
 		set_eip_linear(pop32());
 		return STEP_CONTINUE;
 
+	case 0x3A: { /* cmp r8, r/m8 -- the shim's compare ladder so far only
+		     * had the 32-bit forms, and a byte comparison against a
+		     * table is how a payload tests a struct field by field */
+		uint8_t modrm = mem_rd((uint32_t)(at() + 1));
+		int reg = (modrm >> 3) & 7;
+		int len = 2;            /* opcode + register-form ModRM */
+		uint32_t addr = 0;
+		uint32_t rhs;
+
+		if ((modrm & 0xC0) == 0xC0) {
+			rhs = get_r8(modrm & 7);
+		} else {
+			/* decode_mem_operand() reports the operand length the same
+			 * way every other memory-form handler here uses it. */
+			if (decode_mem_operand(at(), &addr, &reg, &len) < 0)
+				return STEP_INVALID;
+			rhs = mem_rd(addr);
+			reg = (modrm >> 3) & 7;
+		}
+		cpu_cmp(get_r8(reg), rhs);
+		/* decode_mem_operand() counts the ModRM byte in `len` (every other
+		 * memory-form handler here advances by exactly `len`). */
+		advance(len);
+		return STEP_CONTINUE;
+	}
+
 	case 0xEE: /* out dx, al */
 	case 0xEF: /* out dx, eax */
 		g_io_width = (op == 0xEF) ? 4 : 1;
@@ -2168,13 +2227,15 @@ shared:
 		return STEP_IO_IN;
 
 	case 0xE9: { /* jmp rel32 */
-		int32_t rel = (int32_t)host_rd32(g_region_gpa +
-						 (uint32_t)(cpu.eip + 1));
+		uint32_t lin = at();
+		int32_t rel = (int32_t)host_rd32(lin + 1);
 
-		cpu.eip = cpu.eip + 5 + (uint32_t)rel;
+		set_eip_linear(lin + 5 + (uint32_t)rel);
 		return STEP_CONTINUE;
 	}
 
+	case 0x08: case 0x00: /* or / add r/m8, r8 -- the byte form, which is
+		     * the only shape these opcodes have with a byte ModRM */
 	case 0x01: case 0x09: case 0x21: case 0x29: {
 		/* add / or / and / sub r/m32, r32 */
 		uint8_t modrm = mem_rd((uint32_t)(at() + 1));
@@ -2184,6 +2245,21 @@ shared:
 
 		if ((modrm & 0xC0) != 0xC0)
 			return STEP_INVALID;   /* memory forms: not needed yet */
+		if (op == 0x08 || op == 0x00) {
+			/* Byte form: 08 /r is `or r/m8, r8`, and the general
+			 * handlers in this switch are the 32-bit opcodes 09 and
+			 * 01 with their low bit cleared. Decoding 08 as a 32-bit
+			 * `or` would smear AL over the whole accumulator. */
+			uint32_t v = get_r8(rm);
+
+			if (op == 0x08)
+				v |= get_r8(reg);
+			else
+				v += get_r8(reg);
+			set_r8(rm, v);
+			advance(2);
+			return STEP_CONTINUE;
+		}
 		dst = &cpu.gpr[rm];
 		switch (op) {
 		case 0x01: *dst += cpu.gpr[reg]; break;

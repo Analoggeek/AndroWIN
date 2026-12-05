@@ -711,6 +711,28 @@ int vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip)
 }
 
 /* Dispatch a guest I/O port access to the registered devices. */
+/*
+ * One line per unhandled exit, with the exact address and size.
+ *
+ * A firmware boot does not fail at the first unknown device: it probes, gets
+ * 0xFF back from a read or silently drops a write, and then hangs somewhere
+ * unrelated twenty thousand instructions later. The exit that revealed the gap
+ * is the only useful evidence, so it is printed at *warning* level rather than
+ * trace -- a log that has to be re-run at higher verbosity to contain the one
+ * line that matters is a log that was not much use the first time.
+ *
+ * These are also counted, so the end of a run can say "17 unhandled exits" and a
+ * test can assert zero rather than grepping for the absence of a warning.
+ */
+static void note_unhandled_pio(struct vm *vm, uint16_t port, int size, int in)
+{
+	if (in)
+		log_warn("unhandled I/O in port=0x%03x size=%d", port, size);
+	else
+		log_warn("unhandled I/O out port=0x%03x size=%d", port, size);
+	vm->unhandled_io++;
+}
+
 static int handle_pio(struct vm *vm, const struct kvm_run *run)
 {
 	/* kvm_run's io member is an anonymous struct, so keep a pointer to it
@@ -776,10 +798,9 @@ static int handle_pio(struct vm *vm, const struct kvm_run *run)
 	}
 
 	if (!handled) {
-		log_warn("unhandled I/O %s port=0x%03x size=%d",
-			 io->direction == KVM_EXIT_IO_IN ? "in" : "out",
-			 io->port, io->size);
 		/* Reads should not hang the guest on an unknown port. */
+		note_unhandled_pio(vm, io->port, io->size,
+				   io->direction == KVM_EXIT_IO_IN);
 		if (io->direction == KVM_EXIT_IO_IN)
 			memset(data, 0xFF, (size_t)io->size * io->count);
 	}
@@ -850,6 +871,24 @@ static int handle_mmio(struct vm *vm, struct kvm_run *run)
 	return 0;
 }
 
+/*
+ * The one number a firmware port needs: how many accesses went unanswered.
+ *
+ * A UEFI boot that stops early almost always stopped because a device it probed
+ * was not there, and those probes are scattered across thousands of log lines.
+ * Saying the count at the end turns "it hung" into "the SMBus controller is not
+ * implemented", which is the answer the person running it actually wanted.
+ */
+static void vm_report_unhandled(const struct vm *vm)
+{
+	if (vm->unhandled_io == 0 && vm->unhandled_mmio == 0)
+		log_debug("run: every guest access was answered");
+	else
+		log_warn("run: %lu unhandled I/O and %lu unhandled MMIO exit(s); "
+			 "each one is a device this VMM does not have yet",
+			 vm->unhandled_io, vm->unhandled_mmio);
+}
+
 int vm_run(struct vm *vm)
 {
 	static const char *const exit_names[] = {
@@ -895,6 +934,7 @@ int vm_run(struct vm *vm)
 			 * guest never completed the long-mode transition. */
 			log_debug("exit %d: HLT in %s", KVM_EXIT_HLT,
 				  kvm_vcpu_mode_name(&vm->vcpu));
+			vm_report_unhandled(vm);
 			return 0;
 
 		case KVM_EXIT_SHUTDOWN:
@@ -967,6 +1007,9 @@ int vm_run(struct vm *vm)
 
 			handled = handle_mmio(vm, run);
 			if (!handled) {
+				/* The address and the size are the whole point: they
+				 * name the device that is missing. */
+				vm->unhandled_mmio++;
 				log_error("unhandled MMIO %s at phys 0x%llx "
 					  "size %d",
 					  run->mmio.is_write ? "write" : "read",

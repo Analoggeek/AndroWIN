@@ -78,6 +78,14 @@ struct vm {
 	/* Devices that want a direct host sink (console) get it from here. */
 	int io_log_level;
 
+	/*
+	 * Counts of guest accesses no device answered. A firmware boot's first
+	 * real question is "what is missing"; a number at the end of the run
+	 * answers it without reading the whole log, and a test can assert zero.
+	 */
+	unsigned long unhandled_io;
+	unsigned long unhandled_mmio;
+
 	/* RIP at the last KVM_RUN entry, for exception diagnostics. */
 	uint64_t last_rip;
 

@@ -22,6 +22,7 @@
 #include "pci.h"
 #include "debugcon.h"
 #include "debugport.h"
+#include "fwcfg.h"
 #include "firmware.h"
 #include "image.h"
 #include "linuxboot.h"
@@ -393,6 +394,7 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	struct serial_dev serial;
 	struct debugport_dev debugport;
 	struct debugcon_dev debugcon;
+	struct fwcfg_dev fwcfg;
 	struct firmware fw;
 	struct pci_host pci;
 	struct virtio_blk blk;
@@ -449,6 +451,20 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
 		goto out_vm;
 	if (vm_add_device(&vm, &debugcon_ops, &debugcon) < 0)
+		goto out_vm;
+
+	/*
+	 * fw_cfg exists for the firmware's sake, but it is registered in every
+	 * mode: the files it serves are built from this VM's RAM size, so
+	 * registering it here rather than inside the firmware branch means a
+	 * guest cannot see two different answers to "how much memory is there".
+	 * The tables are filled in once the RAM size is known and before the
+	 * first instruction runs.
+	 */
+	fwcfg_init(&fwcfg, (uint64_t)vm.ram_size, 1);
+	if (vm_add_device(&vm, &fwcfg_ops, &fwcfg) < 0)
+		goto out_vm;
+	if (fwcfg_add_default_files(&fwcfg) < 0)
 		goto out_vm;
 
 	/*

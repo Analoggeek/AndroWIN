@@ -204,3 +204,42 @@ what makes the *next* one observable:
 
 The acceptance target is the UEFI shell or the boot manager prompt on the serial
 console, with the firmware's own debug output visible above it.
+
+## Progress
+
+| step | what | state |
+|---|---|---|
+| 1 | debugcon on 0x402 | done, observed |
+| 2 | reset into flash at the top of 4 GiB, CODE read-only | done, observed |
+| 3 | fw_cfg (`0x510`/`0x511`), signature/version/RAM size/file dir/`etc/e820` | done, observed |
+| 4 | in-kernel irqchip (IOAPIC `0xFEC00000`, LAPIC `0xFEE00000`) + PIT | not started |
+| 5 | PCI config windows `0xCF8`/`0xCFC` reachable from firmware | partly: the bridge exists, firmware has not reached it yet |
+| 6 | 16550 on `0x3F8` as a real BRIEF-aligned device | done (milestone 9) |
+| 7 | boot a shell image through the disk device | not started |
+
+### Where real OVMF stops today
+
+Under the fake KVM shim, real OVMF now runs past its reset vector, out of the
+relocation loop, and into a RAM read above 4 GiB:
+
+```
+firmware: VARS 0x84000 at 0xffc00000 (writable), CODE 0x37C000 at 0xffc84000 (read-only)
+fakekvm: read at GPA 0x100000000 is in no registered region
+fakekvm: unsupported opcode 0x00 at f000:0091fef2 (pm=0 db=0)
+```
+
+That is a shim limitation, not a VMM gap: the shim's address space is `uint32_t`,
+so a 64-bit load from `0x100000000` comes back empty, and OVMF's PEI then runs
+off into zeroes. It is recorded here rather than worked around, because "the
+emulator cannot model it" and "the VMM does not have the device" look identical
+from the log and only one of them is worth fixing.
+
+### What fw_cfg deliberately does not advertise
+
+* **DMA** (version bit 1). OVMF probes for it by reading the version item, and a
+  guest that believes DMA works hands the copy to a device that never completes
+  it. Version 1 with no feature bits is honest and complete for the boot path.
+* **`etc/smbios/*`, `etc/acpi/*`**. A stub table is worse than no table: OVMF
+  installs the SMBIOS protocol from whatever is in the file and every OS that
+  boots afterwards walks a malformed record. Absent files mean "this machine has
+  none", and the boot continues.

@@ -1186,6 +1186,8 @@ fi
 DEBUGCON_GUEST=${14:-build/guest/debugcon.bin}
 DEBUGCON_UNIT=${15:-build/tests/debugcon_test}
 FW_RESET=${16:-build/guest/fwreset.bin}
+FWCFG_UNIT=${17:-build/tests/fwcfg_test}
+FWCFG_PAYLOAD=${18:-build/guest/fwcfg.bin}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1336,6 +1338,57 @@ if have_runner && [ -f "$FW_RESET" ]; then
 	esac
 elif [ -f "$FW_RESET" ]; then
 	skp "M12 firmware run (no KVM and no fake shim)"
+fi
+
+# --------------------------------------------------------------- milestone 12c
+# fw_cfg. The guest payload talks to ports 0x510/0x511 exactly as OVMF's PEI
+# library does, and prints "FW OK" only after checking the signature, the
+# version and its DMA flag, the RAM size, the file directory and the first e820
+# entry -- each of which OVMF would otherwise discover the hard way.
+if [ -f "$FWCFG_UNIT" ]; then
+	if out=$("$FWCFG_UNIT" 2>/dev/null); then
+		pass "M12 fw_cfg unit test ($out)"
+	else
+		bad "M12 fw_cfg unit test ($out)"
+	fi
+fi
+
+if have_runner && [ -f "$FWCFG_PAYLOAD" ]; then
+	trace=$(run_guest "$FWCFG_PAYLOAD" --firmware "$FWCFG_PAYLOAD" -vv 2>&1 >/dev/null)
+	# The device must have been selected for each item the payload asks for:
+	# a payload that "passes" without touching the ports would pass against
+	# any device at all.
+	case "$trace" in
+	*"select item 0x0000"*"select item 0x0001"*"select item 0x0003"*"select item 0x0019"*)
+		pass "[$label] M12 fw_cfg served signature, version, RAM size and file directory" ;;
+	*)	bad  "[$label] M12 fw_cfg served the item set (got: $(printf '%s' "$trace" | grep -c 'select item') selects)" ;;
+	esac
+	case "$trace" in
+	*"fw_cfg: etc/e820: 4 entries"*)
+		pass "[$label] M12 fw_cfg built an e820 map from the VM's own RAM size" ;;
+	*)	bad  "[$label] M12 fw_cfg built an e820 map" ;;
+	esac
+	# The guest's verdict: it printed "FW OK" to 0x402 and to COM1.
+	case "$trace" in
+	*"uefi-dbg: FW OK"*)
+		pass "[$label] M12 fw_cfg payload verified signature, version, RAM and e820" ;;
+	*)	bad  "[$label] M12 fw_cfg payload verified the device (got: $(printf '%s' "$trace" | grep 'uefi-dbg' | head -1))" ;;
+	esac
+	out=$(run_guest "$FWCFG_PAYLOAD" --firmware "$FWCFG_PAYLOAD" 2>/dev/null)
+	if [ "$out" = "FW OK" ]; then
+		pass "[$label] M12 fw_cfg payload reported FW OK on COM1"
+	else
+		bad "[$label] M12 fw_cfg payload reported FW OK on COM1 (got: $out)"
+	fi
+	# Every access answered: a passing payload that also logged an unhandled
+	# port would mean the device answered from the wrong window.
+	case "$trace" in
+	*"run: every guest access was answered"*)
+		pass "[$label] M12 fw_cfg run answered every guest access" ;;
+	*)	bad  "[$label] M12 fw_cfg run answered every guest access (got: $(printf '%s' "$trace" | grep 'unhandled' | head -1))" ;;
+	esac
+elif [ -f "$FWCFG_PAYLOAD" ]; then
+	skp "M12 fw_cfg payload (no KVM and no fake shim)"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then
