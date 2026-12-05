@@ -33,6 +33,7 @@ GUEST_PM    := $(BUILD)/guest/pm.bin
 GUEST_IDT   := $(BUILD)/guest/idt.bin
 GUEST_CRASH := $(BUILD)/guest/crash.bin
 GUEST_LM    := $(BUILD)/guest/lm.bin
+GUEST_E820  := $(BUILD)/guest/e820.bin
 GUEST_ASM   := guest/hello.asm
 GUEST_GAS   := guest/hello_gas.s
 GUESTS      := hello pm idt crash
@@ -40,7 +41,8 @@ NASM        := $(shell command -v nasm 2>/dev/null)
 
 .PHONY: all clean test test-fake guest run check-kvm install fmt help
 
-all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM)
+all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
+     $(GUEST_LM) $(GUEST_E820)
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
@@ -70,20 +72,25 @@ endef
 
 $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 
-# lm.bin needs a linker script: the page tables must land at fixed physical
-# addresses (0x8000/0x9000/0xA000), which the script encodes in the output
-# section addresses instead of relying on assembler padding arithmetic.
+# Payloads whose page tables must land at fixed physical addresses need the
+# linker script: it encodes 0x7C00 for .text and 0x8000 for .pg, which keeps the
+# tables put no matter how the code grows.
+LDSCRIPT_GUESTS := lm e820
+
 ifeq ($(NASM),)
-$(BUILD)/guest/lm.bin: guest/lm_gas.s guest/lm.ld
-	@mkdir -p $(dir $@)
-	as --32 -o $(BUILD)/guest/lm.o guest/lm_gas.s
+# One level of $$ per eval expansion: $(1) -> target name, $$@ -> the automatic
+# variable after eval, so the recipe needs single-$ automatic variables.
+define LDSCRIPT_RULE
+$(BUILD)/guest/$(1).bin: guest/$(1)_gas.s guest/lm.ld
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/$(1).o guest/$(1)_gas.s
 	ld -m elf_i386 -Tguest/lm.ld -e _start --oformat binary \
-		-o $@ $(BUILD)/guest/lm.o
-	@echo "  AS      $@ (GNU as fallback, $$(wc -c < $@) bytes)"
+		-o $(BUILD)/guest/$(1).bin $(BUILD)/guest/$(1).o
+	@echo "  AS      $(BUILD)/guest/$(1).bin"
+endef
+
+$(foreach g,$(LDSCRIPT_GUESTS),$(eval $(call LDSCRIPT_RULE,$(g))))
 endif
-
-guest: $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM)
-
 # Test-only stand-in for /dev/kvm (see tests/fakekvm.c). Built always so hosts
 # without KVM can still exercise the run loop; never linked into vmmon.
 $(FAKEKVM_SO): tests/fakekvm.c
@@ -93,9 +100,9 @@ $(FAKEKVM_SO): tests/fakekvm.c
 
 # Acceptance test for the current milestone.
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
-      $(GUEST_LM) $(FAKEKVM_SO)
+      $(GUEST_LM) $(GUEST_E820) $(FAKEKVM_SO)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
-		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM)
+		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820)
 
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
@@ -103,32 +110,9 @@ test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_PM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_IDT)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_LM)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)
 
 # Run the guest; needs /dev/kvm.
 run: all
-	./$(TARGET) -g $(GUEST_LM)
-
-check-kvm:
-	@if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \
-		echo "ok: /dev/kvm present and writable"; \
-		ls -l /dev/kvm; \
-	else \
-		echo "WARN: /dev/kvm missing or not accessible"; \
-		echo "      add yourself to the 'kvm' group, or run: sudo modprobe kvm_intel"; \
-		echo "      (check: egrep -c 'vmx|svm' /proc/cpuinfo)"; \
-	fi
-
-install: $(TARGET)
-	install -Dm755 $(TARGET) $(DESTDIR)/usr/local/bin/vmmon
-
-clean:
-	rm -rf $(BUILD)
-
-fmt:
-	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not installed"; exit 1; }
-	clang-format -i $(SRCS) $(wildcard include/*.h)
-
-help:
-	@echo "targets: all (vmmon + guest), guest, test, run, check-kvm, install, fmt, clean"
-
+	./$(TARGET) -g $(GUEST_E820)
 -include $(DEPS)

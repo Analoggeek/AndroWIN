@@ -69,6 +69,11 @@ static int run_guest(const char *path, int verbose)
 	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
 		goto out_vm;
 
+	/* The guest discovers RAM through this map, not by probing, so it has to
+	 * be in place before the first instruction runs. */
+	if (vm_build_bootinfo(&vm) < 0)
+		goto out_vm;
+
 	if (vm_load_image(&vm, image, image_len, VM_ENTRY_ADDR) < 0)
 		goto out_vm;
 

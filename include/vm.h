@@ -61,6 +61,12 @@ int  vm_add_device(struct vm *vm, const struct device_ops *ops, void *data);
 /* Register RAM with KVM. Must be called after vm_init, before vm_start. */
 int  vm_allocate_ram(struct vm *vm);
 
+/*
+ * Write the VMM -> guest handoff structures (E820 memory map) into guest RAM at
+ * BOOTINFO_GPA. Must be called after vm_allocate_ram(), before vm_run().
+ */
+int  vm_build_bootinfo(struct vm *vm);
+
 /* Copy a length-checked guest image into RAM at guest_phys. */
 int  vm_load_image(struct vm *vm, const void *data, size_t len,
 		   uint64_t guest_phys);

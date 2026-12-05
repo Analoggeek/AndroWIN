@@ -83,9 +83,12 @@ int kvm_vcpu_run(struct kvm_vcpu *vcpu);
  * same registered memory the guest uses -- exactly what a real CPU does.
  *
  * Returns 0 and fills offset/selector on success:
- *   has_entry   a present descriptor exists for this vector
+ *   present     a present descriptor exists for this vector
  *   dpl         descriptor privilege level the gate was installed with
  *   type        descriptor type (0xE interrupt gate, 0xF trap gate, ...)
+ * Handles both gate sizes: 8-byte legacy gates (real/32-bit mode) and 16-byte
+ * gates (64-bit mode), chosen from CS.L and EFER.LME the same way the CPU does.
+ *
  * Returns -1 if the IDT is out of reachable memory.
  */
 struct kvm_idt_entry {
@@ -93,7 +96,9 @@ struct kvm_idt_entry {
 	int dpl;
 	int type;
 	uint16_t selector;
-	uint32_t offset;
+	uint32_t offset;        /* low 32 bits; always meaningful */
+	uint32_t offset_high;   /* bits 63:32, 64-bit gates only */
+	unsigned ist;           /* interrupt stack table index, 64-bit only */
 };
 
 int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,

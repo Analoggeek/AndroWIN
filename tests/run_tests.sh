@@ -15,6 +15,7 @@ GUEST_PM=${4:-build/guest/pm.bin}
 GUEST_IDT=${5:-build/guest/idt.bin}
 GUEST_CRASH=${6:-build/guest/crash.bin}
 GUEST_LM=${7:-build/guest/lm.bin}
+GUEST_E820=${8:-build/guest/e820.bin}
 fail=0
 skip=0
 
@@ -328,6 +329,104 @@ if have_runner && [ -f "$GUEST_LM" ]; then
 	esac
 else
 	skp "M4 long-mode guest run"
+fi
+
+# ---------------------------------------------------------------- milestone 5
+# E820 handoff + 64-bit IDT. The VMM publishes the map at a fixed GPA before the
+# guest starts; the guest validates it, installs 16-byte IDT gates, and proves
+# #UD is delivered in long mode.
+if [ -f "$GUEST_E820" ]; then
+	pass "M5 e820.bin built ($GUEST_E820)"
+	hex=$(od -An -tx1 "$GUEST_E820" | tr -d ' \n')
+	case "$hex" in
+	*0f011c25*) pass "M5 guest lidt uses the absolute SIB form (0F 01 1C 25)" ;;
+	*)          bad  "M5 guest lidt uses the absolute SIB form (0F 01 1C 25)" ;;
+	esac
+	case "$hex" in
+	*0f0b*) pass "M5 guest contains UD2 (the #UD trigger)" ;;
+	*)      bad  "M5 guest contains UD2 (the #UD trigger)" ;;
+	esac
+	# 64-bit gate: selector 0x0008, IST 0, type/attr 0x8E -> bytes 08 00 00 8e
+	case "$hex" in
+	*0800008e*) pass "M5 guest IDT gates use the 16-byte 64-bit layout" ;;
+	*)          bad  "M5 guest IDT gates use the 16-byte 64-bit layout" ;;
+	esac
+	# The NASM payload carries the full string; the GNU as fallback builds it
+	# from a prefix, a digit read out of the map, and a suffix.
+	if grep -qa "e820: map ok (3 entries)" "$GUEST_E820" ||
+	   { grep -qa "e820: map ok (" "$GUEST_E820" &&
+	     grep -qa " entries)" "$GUEST_E820"; }; then
+		pass "M5 e820.bin expects a 3-entry map"
+	else
+		bad "M5 e820.bin expects a 3-entry map"
+	fi
+	if grep -qa "#UD in 64-bit" "$GUEST_E820"; then
+		pass "M5 e820.bin contains the 64-bit #UD handler string"
+	else
+		bad "M5 e820.bin contains the 64-bit #UD handler string"
+	fi
+else
+	bad "M5 e820.bin missing ($GUEST_E820)"
+fi
+
+if have_runner && [ -f "$GUEST_E820" ]; then
+	# The handoff contract: one info line naming the GPA, the count and the
+	# usable total. 1663 KiB = 0x9FC00 (low) + 0x100000 (high) = 0x19FC00.
+	trace=$(run_guest "$GUEST_E820" -vv 2>&1 >/dev/null)
+	want="info: bootinfo: E820 map at 0x5000 (3 entries, 1663 KiB usable)"
+	case "$trace" in
+	*"$want"*) pass "[$label] M5 VMM publishes the E820 map at 0x5000" ;;
+	*)         bad  "[$label] M5 VMM publishes the E820 map at 0x5000 (got: $(printf '%s' "$trace" | grep bootinfo | head -1))" ;;
+	esac
+	case "$trace" in
+	*"[0] low memory"*0x00009fc00*"type 1"*) pass "[$label] M5 map entry 0: base 0, len 0x9FC00, usable" ;;
+	*)                                       bad  "[$label] M5 map entry 0: base 0, len 0x9FC00, usable" ;;
+	esac
+	case "$trace" in
+	*"[1] vga/bios hole"*0x00000a0000*0x000060000*"type 2"*) pass "[$label] M5 map entry 1: 0xA0000+0x60000 reserved" ;;
+	*)                                                     bad  "[$label] M5 map entry 1: 0xA0000+0x60000 reserved" ;;
+	esac
+	case "$trace" in
+	*"[2] high memory"*0x000100000*"type 1"*) pass "[$label] M5 map entry 2: 0x100000 usable" ;;
+	*)                                       bad  "[$label] M5 map entry 2: 0x100000 usable" ;;
+	esac
+
+	# The guest side: it reads the map, then handles #UD from 64-bit code.
+	out=$(run_guest "$GUEST_E820" 2>/dev/null); rc=$?
+	want_out=$(printf 'e820: map ok (3 entries)\n#UD in 64-bit\ndone')
+	if [ "$out" = "$want_out" ]; then
+		pass "[$label] M5 guest printed the map result, the #UD and done"
+	else
+		bad "[$label] M5 guest output (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	fi
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M5 guest HLTed after the 64-bit #UD (exit 0)"
+	else
+		bad "[$label] M5 guest HLTed after the 64-bit #UD (exit $rc)"
+	fi
+	case "$trace" in
+	*"HLT in 64-bit long mode"*) pass "[$label] M5 HLT happened in long mode" ;;
+	*)                           bad  "[$label] M5 HLT happened in long mode" ;;
+	esac
+
+	# The VMM's own gate decode is only exercised when KVM reports the fault to
+	# userspace. On real hardware KVM normally injects #UD itself, so this half
+	# of the check runs against the shim's intercept mode only -- and says so.
+	if [ "$real_kvm" -eq 0 ]; then
+		trace=$(env FAKEKVM_INTERCEPT_FAULTS=1 LD_PRELOAD="$FAKE" "$BIN" -g "$GUEST_E820" 2>&1 >/dev/null)
+		case "$trace" in
+		*"guest exception 6 (#UD undefined)"*) pass "[FAKE KVM shim] M5 VMM decodes the intercepted #UD" ;;
+		*)                                     bad  "[FAKE KVM shim] M5 VMM decodes the intercepted #UD" ;;
+		esac
+		case "$trace" in
+		*"IDT[6] offset=0x"*"selector=0x0008"*"type=0xe"*) pass "[FAKE KVM shim] M5 VMM decodes the 64-bit gate (type 0xE)" ;;
+		*)                                                bad  "[FAKE KVM shim] M5 VMM decodes the 64-bit gate (type 0xE)" ;;
+		esac
+	else
+		skp "M5 VMM gate decode (KVM injects the fault itself; shim-only check)"
+	fi
+else
+	skp "M5 E820 guest run"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

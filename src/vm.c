@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "bootinfo_build.h"
 #include "log.h"
 #include "vm.h"
 
@@ -138,6 +139,41 @@ int vm_allocate_ram(struct vm *vm)
 		vm->ram = NULL;
 		return -1;
 	}
+	return 0;
+}
+
+/*
+ * Publish the memory map for the guest.
+ *
+ * Called after RAM is registered and before the guest runs, because the guest
+ * may read the map on its very first instruction after reaching long mode. The
+ * log line comes from the same map that gets written, so the acceptance test
+ * cannot pass while the guest actually received something different.
+ */
+int vm_build_bootinfo(struct vm *vm)
+{
+	struct e820_map map;
+	unsigned i;
+
+	if (vm == NULL || vm->ram == NULL)
+		return -1;
+
+	e820_build(&map, (uint64_t)vm->ram_size);
+
+	if (e820_write(&map, vm->ram, vm->ram_size) < 0)
+		return -1;
+
+	log_info("bootinfo: E820 map at 0x%x (%u entries, %llu KiB usable)",
+		 BOOTINFO_GPA, map.count,
+		 (unsigned long long)(map.usable_bytes / 1024));
+
+	for (i = 0; i < map.count; i++)
+		log_debug("bootinfo:   [%u] %-14s 0x%010llx len 0x%09llx type %u",
+			  i, map.entries[i].name,
+			  (unsigned long long)map.entries[i].base,
+			  (unsigned long long)map.entries[i].len,
+			  map.entries[i].type);
+
 	return 0;
 }
 
@@ -396,10 +432,14 @@ int vm_run(struct vm *vm)
 						  "fault escalates to a triple "
 						  "fault", vec);
 				else
-					log_error("IDT[%u] offset=0x%08x "
-						  "selector=0x%04x dpl=%d "
-						  "type=0x%x", vec, e.offset,
-						  e.selector, e.dpl, e.type);
+					/* 64-bit gate: the offset is 64 bits wide, so print
+					 * it as such -- truncating it to 32 bits hid exactly
+					 * the field that the 16-byte gate layout moves. */
+					log_error("IDT[%u] offset=0x%llx "
+						  "selector=0x%04x ist=%u dpl=%u "
+						  "type=0x%x", vec,
+						  (unsigned long long)e.offset,
+						  e.selector, e.ist, e.dpl, e.type);
 			}
 			return -1;
 		}

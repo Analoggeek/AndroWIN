@@ -77,15 +77,25 @@ static uint64_t g_idt_base;
 static uint16_t g_idt_limit;
 static int g_idt_valid;
 
+/* ISO style: 64-bit gates are 16 bytes with the offset split across three
+ * fields, so gate size and field extraction both depend on the mode. */
+#define IDT_GATE_LEGACY 8
+#define IDT_GATE_LONG   16
+
 /* Pending fault raised by the instruction most recently executed. */
 static int g_fault_vec = -1;
 static uint64_t g_fault_error;
 
 /* Guest CPU state, kept across KVM_RUN calls like a real vCPU. */
 static struct {
+	/* One register file. Our long-mode payloads deliberately use 32-bit
+	 * registers only (every address is < 4 GiB), so 32-bit storage is exact --
+	 * and it keeps the interpreter honest about what it does and does not
+	 * model. */
 	uint32_t gpr[8];
 	int32_t  eip;   /* low 16 bits are IP in real mode */
 	int zf;
+	int cf;
 	int pm;         /* CR0.PE */
 	int db;         /* active code segment D bit */
 	int lm;         /* CS.L: 64-bit mode */
@@ -229,16 +239,33 @@ static int long_mode_ready(void)
 
 /* Does the guest have a present IDT gate for this vector? A real CPU checks
  * this before delivering a fault; so do we. */
+static unsigned gate_size(void)
+{
+	return cpu.lm ? IDT_GATE_LONG : IDT_GATE_LEGACY;
+}
+
 static int guest_has_gate(unsigned vec)
 {
 	uint64_t gpa;
 
 	if (!g_idt_valid)
 		return 0;
-	if ((uint64_t)vec * 8 + 8 > (uint64_t)g_idt_limit + 1)
+	if ((uint64_t)vec * gate_size() + gate_size() >
+	    (uint64_t)g_idt_limit + 1)
 		return 0;
-	gpa = g_idt_base + (uint64_t)vec * 8;
+	gpa = g_idt_base + (uint64_t)vec * gate_size();
 	return (host_byte(gpa + 5) & 0x80) != 0;
+}
+
+/* Gate target address: the offset fields live in different places per mode. */
+static uint64_t gate_offset(unsigned vec)
+{
+	uint64_t gpa = g_idt_base + (uint64_t)vec * gate_size();
+	uint32_t lo = host_rd16(gpa) | ((uint32_t)host_rd16(gpa + 6) << 16);
+
+	if (gate_size() == IDT_GATE_LONG)
+		return (uint64_t)lo | ((uint64_t)host_rd32(gpa + 8) << 32);
+	return lo;
 }
 
 /* ================================================================== 32-bit stack */
@@ -267,6 +294,13 @@ enum step_result {
 	STEP_FAULT    = 4,
 	STEP_INVALID  = -1,
 };
+
+/* Enough flags for the compare-and-branch pairs our payloads use (jb/ja). */
+static void cpu_cmp(uint32_t a, uint32_t b)
+{
+	cpu.zf = (a == b);
+	cpu.cf = (a < b);
+}
 
 static void raise_fault(int vec, uint64_t error)
 {
@@ -322,10 +356,15 @@ static enum step_result do_lidt_at(uint16_t op_pc, int disp32, int len)
 	operand = disp32 ? rd32((uint16_t)(op_pc + 3))
 			 : rd16((uint16_t)(op_pc + 3));
 	g_idt_limit = rd16((uint16_t)operand);
-	g_idt_base = rd32((uint16_t)(operand + 2));
+	/* In long mode the pseudo-descriptor is 10 bytes: 16-bit limit followed by
+	 * a 64-bit base. Reading only 32 bits there would silently truncate. */
+	g_idt_base = (cpu.lm && disp32)
+			     ? ((uint64_t)rd32((uint16_t)(operand + 2)) |
+				((uint64_t)rd32((uint16_t)(operand + 6)) << 32))
+			     : rd32((uint16_t)(operand + 2));
 	g_idt_valid = 1;
 	cpu.eip += len;
-	if (!cpu.db)
+	if (!cpu.db && !cpu.lm)
 		cpu.eip &= 0xFFFF;
 	return STEP_CONTINUE;
 }
@@ -440,6 +479,11 @@ static enum step_result step(void)
 			return do_lgdt();
 		if (op2 == 0x01 && modrm == 0x15) /* lgdt m16&32, disp32 */
 			return do_lgdt_disp32();
+		/* lidt [disp32]: 0F 01 /3 with SIB 0x25 (no base, no index) so the
+		 * operand is a plain absolute address in any mode. */
+		if (op2 == 0x01 && modrm == 0x1C &&
+		    mem_rd((uint16_t)(at() + 3)) == 0x25)
+			return do_lidt_at((uint16_t)(at() + 1), 1, 8);
 		if (op2 == 0x32) { /* rdmsr */
 			if (cpu.gpr[R_CX] == 0xC0000080) {
 				cpu.gpr[R_AX] = (uint32_t)g_sregs.efer;
@@ -538,15 +582,62 @@ static enum step_result step(void)
 	case 0x67: /* address-size prefix: not used by our payloads */
 		return STEP_INVALID;
 
-	case 0x83: { /* or r/m32, imm8 (reg form: or eax, 0x20) */
+	case 0x8B: { /* mov r32, m32: only the absolute [disp32] form is used */
 		uint8_t modrm = mem_rd((uint16_t)(cpu.eip + 1));
 
-		if (!cpu.pm || (modrm & 0xF8) != 0xC8)
+		if (!cpu.lm) {
+			fprintf(stderr, "fakekvm: 8B but lm=0 (pm=%d db=%d)\n",
+				cpu.pm, cpu.db);
 			return STEP_INVALID;
-		cpu.gpr[modrm & 7] |= mem_rd((uint16_t)(cpu.eip + 2));
-		advance(3);
-		return STEP_CONTINUE;
+		}
+		if (modrm != 0x04 || mem_rd((uint16_t)(cpu.eip + 2)) != 0x25) {
+			fprintf(stderr, "fakekvm: 8B modrm=%02x sib=%02x\n",
+				modrm, mem_rd((uint16_t)(cpu.eip + 2)));
+			return STEP_INVALID;
+		}
+		{
+			uint32_t addr = host_rd32(g_region_gpa +
+						  (uint32_t)(cpu.eip + 3));
+
+			cpu.gpr[R_AX] = host_rd32(addr);
+			advance(7);
+			return STEP_CONTINUE;
+		}
 	}
+
+	case 0x3D: /* cmp eax, imm32 */
+		if (!cpu.lm)
+			return STEP_INVALID;
+		{
+			uint32_t imm = host_rd32(g_region_gpa +
+						 (uint32_t)(cpu.eip + 1));
+
+			cpu_cmp(cpu.gpr[R_AX], imm);
+			advance(5);
+			return STEP_CONTINUE;
+		}
+
+	case 0x83: /* group 1 with imm8: or/add/sub in 32-bit, cmp in long mode */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		{
+			uint8_t modrm = mem_rd((uint16_t)(cpu.eip + 1));
+			uint8_t imm = mem_rd((uint16_t)(cpu.eip + 2));
+			int reg = modrm & 7;
+			int ext = (modrm >> 3) & 7;
+
+			if ((modrm & 0xC0) != 0xC0)
+				return STEP_INVALID;
+			switch (ext) {
+			case 7: cpu_cmp(cpu.gpr[reg], imm); break;    /* cmp */
+			case 1: cpu.gpr[reg] |= imm; break;           /* or  */
+			case 0: cpu.gpr[reg] += imm; break;           /* add */
+			case 5: cpu.gpr[reg] -= imm; break;           /* sub */
+			default: return STEP_INVALID;
+			}
+			advance(3);
+			return STEP_CONTINUE;
+		}
 
 	case 0xB8: case 0xB9: case 0xBA: case 0xBB: /* mov r32, imm32 */
 	case 0xBC: case 0xBD: case 0xBE: case 0xBF: {
@@ -644,6 +735,34 @@ static enum step_result step(void)
 		cpu.zf = ((cpu.gpr[R_AX] & 0xFF) == 0);
 		advance(2);
 		return STEP_CONTINUE;
+	}
+
+	case 0x72: { /* jb rel8 (CF=1) */
+		int8_t rel = (int8_t)mem_rd((uint16_t)(cpu.eip + 1));
+
+		if (cpu.cf)
+			cpu.eip = (int32_t)((uint32_t)cpu.eip + 2 + (uint32_t)rel);
+		else
+			advance(2);
+		return STEP_CONTINUE;
+	}
+
+	case 0x77: { /* ja rel8 (CF=0 and ZF=0) */
+		int8_t rel = (int8_t)mem_rd((uint16_t)(cpu.eip + 1));
+
+		if (!cpu.cf && !cpu.zf)
+			cpu.eip = (int32_t)((uint32_t)cpu.eip + 2 + (uint32_t)rel);
+		else
+			advance(2);
+		return STEP_CONTINUE;
+	}
+
+	case 0x7A: { /* jp rel8: not used, but keep the error message honest */
+		return STEP_INVALID;
+	}
+
+	case 0xB6: { /* movzx eax, byte [abs] -- not modelled */
+		return STEP_INVALID;
 	}
 
 	case 0x74: { /* jz rel8 */
@@ -759,6 +878,16 @@ static int fake_run(void)
 			return 0;
 		}
 		if (r == STEP_FAULT) {
+			/* Real KVM only reports a fault to userspace when it cannot
+			 * inject it itself. FAKEKVM_INTERCEPT_FAULTS reproduces that
+			 * case so the VMM's IDT decoding can be exercised. */
+			if (getenv("FAKEKVM_INTERCEPT_FAULTS")) {
+				g_run->exit_reason = KVM_EXIT_EXCEPTION;
+				g_run->ex.exception = g_fault_vec;
+				g_run->ex.error_code = 0;
+				g_fault_vec = -1;
+				return 0;
+			}
 			/* A real CPU transfers control to the IDT gate when one is
 			 * present and triple-faults when there is none. We can do
 			 * the transfer but not the exception frame, so guest
@@ -769,18 +898,15 @@ static int fake_run(void)
 				return 0;
 			}
 			{
-				uint64_t gpa = g_idt_base +
-					       (uint64_t)g_fault_vec * 8;
-				uint32_t off = host_rd16(gpa) |
-					       ((uint32_t)host_rd16(gpa + 6) << 16);
+				uint64_t off = gate_offset((unsigned)g_fault_vec);
 
 				fprintf(stderr,
-					"fakekvm: delivering #%d to 0x%08x "
+					"fakekvm: delivering #%d to 0x%llx "
 					"(no exception frame pushed)\n",
-					g_fault_vec, off);
+					g_fault_vec,
+					(unsigned long long)off);
 				cpu.eip = (int32_t)off;
 				cpu.pm = 1;
-				cpu.db = 1;
 				g_fault_vec = -1;
 				continue;
 			}
@@ -792,9 +918,9 @@ static int fake_run(void)
 
 		fprintf(stderr,
 			"fakekvm: unsupported opcode 0x%02x at %04x:%08x "
-			"(pm=%d db=%d)\n",
+			"(pm=%d db=%d lm=%d paging=%d)\n",
 			mem_rd(at()), g_sregs.cs.selector, (uint32_t)cpu.eip,
-			cpu.pm, cpu.db);
+			cpu.pm, cpu.db, cpu.lm, g_paging);
 		g_run->exit_reason = KVM_EXIT_SHUTDOWN;
 		return 0;
 	}
@@ -936,6 +1062,10 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 		case KVM_GET_VCPU_MMAP_SIZE:
 			return (int)MAX_RUN_PAGE;
 		case KVM_GET_REGS:
+			/* Publish RIP as it stands now: the VMM samples it before each
+			 * entry to report the faulting instruction, so it must not be
+			 * the value the previous KVM_RUN happened to leave behind. */
+			g_regs.rip = (uint64_t)(uint32_t)cpu.eip;
 			memcpy(arg, &g_regs, sizeof(g_regs));
 			return 0;
 		case KVM_SET_REGS:
@@ -956,6 +1086,18 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			memset(&g_sregs, 0, sizeof(g_sregs));
 			return 0;
 		case KVM_GET_SREGS:
+			/* Publish the current mode before the VMM reads it: a fault
+			 * exit is decoded with these, and stale l/db bits would make
+			 * an 8-byte gate look like a 16-byte one. */
+			g_sregs.cs.l = cpu.lm;
+			g_sregs.cs.db = cpu.db;
+			g_sregs.efer = cpu.lm ? (g_sregs.efer | 0x100) : g_sregs.efer;
+			/* The IDT the guest installed via LIDT, so the VMM can decode
+			 * the gate that handled (or failed to handle) the fault. */
+			if (g_idt_valid) {
+				g_sregs.idt.base = g_idt_base;
+				g_sregs.idt.limit = g_idt_limit;
+			}
 			memcpy(arg, &g_sregs, sizeof(g_sregs));
 			return 0;
 		case KVM_SET_SREGS:

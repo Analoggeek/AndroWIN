@@ -269,9 +269,9 @@ int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,
 {
 	struct kvm_sregs sregs;
 	const uint8_t *ram = guest_base;
-	uint64_t entry_gpa, off;
+	uint64_t entry_gpa, table_end;
 	uint8_t d[16];
-	int i;
+	int i, long_mode;
 
 	if (vcpu == NULL || out == NULL || ram == NULL)
 		return -1;
@@ -281,49 +281,65 @@ int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,
 	if (kvm_vcpu_get_sregs(vcpu, &sregs) < 0)
 		return -1;
 
-	/* 32-bit IDT: base + vector*8, and the descriptor is within the limit. */
-	entry_gpa = (uint64_t)sregs.idt.base + (uint64_t)vector * 8;
-	if (entry_gpa + 8 > (uint64_t)sregs.idt.base + sregs.idt.limit + 1)
+	/* The IDT format depends on the mode: 8-byte legacy gates vs 16-byte
+	 * 64-bit gates. Getting this wrong is not cosmetic -- it makes the VMM
+	 * report a "present gate" that the CPU would never use. */
+	long_mode = sregs.cs.l && (sregs.efer & 0x100);
+
+	entry_gpa = (uint64_t)sregs.idt.base +
+		    (uint64_t)vector * (long_mode ? 16u : 8u);
+	table_end = (uint64_t)sregs.idt.base + sregs.idt.limit + 1;
+
+	if (entry_gpa + (long_mode ? 16u : 8u) > table_end)
 		return -1;
 
-	/* 64-bit IDT entries are 16 bytes; read 16 on the 64-bit path but only
-	 * ever consult the first 8 in 32-bit mode (see below). */
-	if ((entry_gpa + 8 < entry_gpa) || entry_gpa + 8 > guest_base_size)
+	if (entry_gpa + (long_mode ? 16u : 8u) < entry_gpa ||
+	    entry_gpa + (long_mode ? 16u : 8u) > guest_base_size)
 		return -1;
-	off = entry_gpa;
-	for (i = 0; i < 8; i++)
-		d[i] = ram[off + (uint64_t)i];
 
-	/* Legacy (32-bit) gate layout:
-	 *   d[0..1] offset 15:0, d[2..3] selector, d[4] zero, d[5] type/attr,
-	 *   d[6..7] offset 31:16
-	 * A 64-bit IDT (L=1) has a different layout, but then the low 8 bytes
-	 * still contain offset 15:0 and the selector, so we report what is
-	 * there and let the caller decide whether to trust the offset.
-	 */
-	out->offset = (uint32_t)d[0] | ((uint32_t)d[1] << 8) |
-		      ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+	for (i = 0; i < (long_mode ? 16 : 8); i++)
+		d[i] = ram[entry_gpa + (uint64_t)i];
+
 	out->selector = (uint16_t)(d[2] | (d[3] << 8));
 	out->present = (d[5] & 0x80) != 0;
 	out->dpl = (d[5] >> 5) & 3;
 	out->type = d[5] & 0x0F;
+
+	if (long_mode) {
+		/* 64-bit gate:
+		 *   d[0..1] offset 15:0   d[2..3] selector   d[4] IST
+		 *   d[5]    type/attr     d[6..7] offset 31:16
+		 *   d[8..11] offset 63:32 d[12..15] reserved
+		 * Only the low 32 bits go into our 32-bit field; a real handler in
+		 * our guests lives below 4 GiB, and truncating silently would be
+		 * worse than reporting the low half and confirming present/type. */
+		out->offset = (uint32_t)d[0] | ((uint32_t)d[1] << 8) |
+			      ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+		out->ist = d[4] & 0x7;
+		out->offset_high = (uint32_t)d[8] | ((uint32_t)d[9] << 8) |
+				   ((uint32_t)d[10] << 16) |
+				   ((uint32_t)d[11] << 24);
+	} else {
+		/* legacy gate:
+		 *   d[0..1] offset 15:0  d[2..3] selector  d[4] zero
+		 *   d[5]    type/attr    d[6..7] offset 31:16 */
+		out->offset = (uint32_t)d[0] | ((uint32_t)d[1] << 8) |
+			      ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+	}
 	return 0;
 }
 
 /*
- * What mode is the vCPU executing in? The answer comes from the guest's own
- * segment state plus the mode-enable bits, which is the same thing a CPU uses:
+ * What mode is the vCPU executing in? Derived from the guest's own segment
+ * state plus the mode-enable bits, exactly like the CPU decides it:
  *
- *   CS.L = 1                 -> 64-bit mode (only legal with CR0.PE and CR4.PAE
- *                               and EFER.LME; the CPU enforces that, so we do
- *                               not re-validate it here)
- *   CS.D = 1, CS.L = 0       -> 32-bit protected mode
- *   CR0.PE = 0               -> real mode
- *   else                     -> 16-bit protected mode
+ *   CS.L = 1 and EFER.LME = 1   -> 64-bit mode
+ *   CS.D = 1, CS.L = 0          -> 32-bit protected mode
+ *   CR0.PE = 0                  -> real mode
+ *   otherwise                   -> 16-bit protected mode
  *
- * This is diagnostic only: the VMM never depends on guest mode for its own
- * correctness, it just reports it, which makes hot-unplugging a wrong guess
- * impossible.
+ * Diagnostic only: nothing in the VMM branches on this, it just turns "the guest
+ * printed nothing" into "the guest never left 32-bit mode".
  */
 const char *kvm_vcpu_mode_name(struct kvm_vcpu *vcpu)
 {
@@ -334,7 +350,7 @@ const char *kvm_vcpu_mode_name(struct kvm_vcpu *vcpu)
 	if (kvm_vcpu_get_sregs(vcpu, &s) < 0)
 		return "unknown";
 
-	if (!(s.cr0 & 1))          /* CR0.PE */
+	if (!(s.cr0 & 1))               /* CR0.PE */
 		return "real mode";
 	if (s.cs.l && (s.efer & 0x100)) /* CS.L + EFER.LME */
 		return "64-bit long mode";
