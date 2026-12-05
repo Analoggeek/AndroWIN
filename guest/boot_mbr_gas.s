@@ -161,8 +161,15 @@ found:
         movl    $LOAD + 4, %eax
         jmp     *%eax                   /* past the 'PAY1' magic */
 
-/* Read one sector (LBA in EBX) to LOAD. Both sectors land at the same address:
- * sector 0 is checked the moment it arrives, then sector 1 overwrites it. */
+/* Read one region (8 sectors, starting at LBA in EBX) to LOAD. Sector 0 and the
+ * payload both land at the same address: sector 0 is checked the moment it
+ * arrives, then the payload read overwrites it.
+ *
+ * The payload is a fixed 4 KiB region, not "one sector": the image is padded to
+ * whole sectors by the Makefile, so the region is always fully backed and the
+ * MBR needs no size field to interpret. A payload that outgrows the region is a
+ * build-time decision (change the constant here and the padding there), not
+ * something a 512-byte loader can discover at run time. */
 read:   movl    %ebx, BLKREQ + 8
         leal    1(%ebx), %eax
         movw    %ax, AVAIL + 2          /* avail.idx = LBA + 1 */
@@ -195,8 +202,8 @@ desc_tmpl:
         .long   BLKREQ, 0               /* [0] request header, readable   */
         .long   16
         .word   0x0001, 0x0001          /*     F_NEXT, next = 1           */
-        .long   LOAD, 0                 /* [1] data sector, writable      */
-        .long   512
+        .long   LOAD, 0                 /* [1] payload region, writable   */
+        .long   4096
         .word   0x0003, 0x0002          /*     F_NEXT|F_WRITE, next = 2   */
         .long   BLKSTAT, 0              /* [2] status byte, writable      */
         .long   1

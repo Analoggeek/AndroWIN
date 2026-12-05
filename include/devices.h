@@ -26,6 +26,14 @@ struct device_ops {
 	uint64_t mmio_base;
 	uint64_t mmio_size;
 
+	/*
+	 * Optional: the address a PCI function's BAR ended up at. The bridge
+	 * calls this before routing an access, so a device that decodes by
+	 * offset always knows where its window starts -- two functions of the
+	 * same type each get their own base, and neither can assume a constant.
+	 */
+	void (*set_bar)(void *dev, uint64_t base);
+
 	/* Called once at setup, in registration order. 0 ok, <0 errno-ish. */
 	int  (*init)(struct vm *vm, void *dev);
 

@@ -66,6 +66,15 @@ struct pci_device {
 
 	uint16_t command;       /* PCI command register, kept for the guest */
 
+	/*
+	 * The BAR address the guest assigned, in bytes, or 0 while unassigned.
+	 * The bridge updates this whenever the guest programs a BAR: a device
+	 * that decodes registers by offset needs to know where its window ended
+	 * up, and with more than one function on the bus "the BAR is at
+	 * 0xFE000000" is no longer a safe assumption.
+	 */
+	uint32_t bar_base[PCI_MAX_BAR];
+
 	/* Config writes the device wants to know about (command register,
 	 * driver-selected BARs, virtio device status). */
 	void (*config_write)(struct pci_device *dev, uint8_t offset,

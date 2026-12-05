@@ -26,6 +26,7 @@
 #include "serial.h"
 #include "vm.h"
 #include "virtio_blk.h"
+#include "virtio_input.h"
 #include "vmmon.h"
 
 static void usage(FILE *out, const char *argv0)
@@ -37,6 +38,7 @@ static void usage(FILE *out, const char *argv0)
 		"  -g, --guest PATH      flat 16-bit guest binary, loaded at 0000:7C00\n"
 		"  -d, --disk PATH       boot image (512-byte MBR + payload) attached\n"
 		"                        as a virtio-blk disk and entered at 0x7C00\n"
+		"  -k, --keys STRING     scripted keystrokes for the virtio keyboard\n"
 		"  -h, --help            show this help and exit\n"
 		"  -V, --version         print version and exit\n"
 		"  -v, --verbose         more logging (repeat: -vv shows I/O exits)\n"
@@ -69,7 +71,8 @@ static int check_boot_image(const char *path, const void *data, size_t len)
 }
 
 /* Returns 0 on success, or an exit code. */
-static int run_guest(const char *path, const char *disk, int verbose)
+static int run_guest(const char *path, const char *disk, int verbose,
+		     const char *keys)
 {
 	struct vm vm;
 	struct serial_dev serial;
@@ -77,6 +80,8 @@ static int run_guest(const char *path, const char *disk, int verbose)
 	struct pci_host pci;
 	struct virtio_blk blk;
 	struct pci_device blk_pci;
+	struct virtio_input kbd;
+	struct pci_device kbd_pci;
 	void *image = NULL;
 	size_t image_len = 0;
 	void *boot = NULL;
@@ -142,6 +147,32 @@ static int run_guest(const char *path, const char *disk, int verbose)
 		vm.pci = &pci;
 	}
 
+	/*
+	 * The keyboard goes in slot 5, next to the disk in slot 4. Two virtio
+	 * functions on one bridge is the point: each has its own BAR, its own
+	 * capability chain and its own ring, and neither may assume the other's
+	 * address.
+	 */
+	virtio_input_init(&kbd);
+	virtio_input_pci_device(&kbd, &kbd_pci);
+	if (pci_host_add(&pci, 5, &kbd_pci) < 0)
+		goto out_vm;
+	if (vm_add_device(&vm, &virtio_input_ops, &kbd) < 0)
+		goto out_vm;
+	kbd_pci.mmio_ops = (struct device_ops *)&virtio_input_ops;
+	kbd_pci.mmio_data = &kbd;
+	kbd_pci.mmio_bar = 0;
+
+	/* Scripted keystrokes: a VMM has no keyboard of its own, so the test
+	 * harness (and `--keys`) is the typist. */
+	if (keys != NULL) {
+		for (const char *k = keys; *k; k++) {
+			if (virtio_input_feed(&kbd, *k) < 0)
+				log_warn("keys: '%c' is not in the key map, "
+					 "ignored", *k);
+		}
+	}
+
 	/* Milestone 7: only the MBR sector is mapped at 0x7C00. The payload is
 	 * not copied here any more -- the MBR reads it off the disk device into
 	 * low memory -- so the first sector is all the loader needs, and the
@@ -187,6 +218,7 @@ int main(int argc, char **argv)
 {
 	const char *guest = NULL;
 	const char *disk = NULL;
+	const char *keys = NULL;
 	int verbose = 0;
 	int quiet = 0;
 
@@ -233,6 +265,18 @@ int main(int argc, char **argv)
 			disk = arg + 7;
 			continue;
 		}
+		if (strcmp(arg, "-k") == 0 || strcmp(arg, "--keys") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a string of keys", arg);
+				return VMMON_EUSAGE;
+			}
+			keys = argv[++i];
+			continue;
+		}
+		if (strncmp(arg, "--keys=", 7) == 0) {
+			keys = arg + 7;
+			continue;
+		}
 		if (arg[0] == '-' && arg[1] == 'v') {
 			int ok = 1;
 			for (const char *p = arg + 1; *p; p++)
@@ -267,5 +311,5 @@ int main(int argc, char **argv)
 		return VMMON_OK;
 	}
 
-	return run_guest(guest, disk, verbose);
+	return run_guest(guest, disk, verbose, keys);
 }

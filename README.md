@@ -38,7 +38,7 @@ Rules the code follows:
 * **Warnings are errors** (`-Werror`), and every ioctl failure carries a
   readable message via `kvm_last_error()`.
 
-## Milestones 1-7: what the run actually looks like
+## Milestones 1-8: what the run actually looks like
 
 ```sh
 make                                        # vmmon + both guest payloads
@@ -56,13 +56,17 @@ done
 e820: map ok (3 entries)
 #UD in 64-bit
 done
-./build/vmmon -d build/guest/boot.img
+./build/vmmon -d build/guest/boot.img -k am
 boot: read sector 0 from disk
 boot: disk signature ok
 boot: payload found on disk
 boot: payload running
 boot: image GPA 0x100000 matches bootinfo
 boot: staged MBR signature is 0xAA55
+boot: keyboard found at 0xFE004000 (1af4:1041)
+boot: key events from the device
+boot: key code 0x001e down
+boot: key code 0x001e up
 boot: done
 ./build/vmmon -vv -g build/guest/pm.bin     # + one line per KVM exit
 ```
@@ -170,6 +174,46 @@ reading memory the guest did not offer.
 The `0xFE000000` BAR is deliberately outside the 2 MiB RAM region, so every BAR
 access is a genuine `KVM_EXIT_MMIO` the host must decode -- a shared memory
 window would make the "device" a pointer dereference.
+
+### Milestone 8: the keyboard pushes events into the guest
+
+Every device so far has been request/response: the guest hands over a buffer and
+the device fills it because the guest asked. An input device inverts that. The
+driver queues empty buffers and gets on with its life; the device fills them
+when a key is pressed, possibly much later. Milestone 8 adds that second virtio
+function and, with it, the guest-ward direction:
+
+1. **A second function, discovered not assumed.** Slot 5 advertises
+   `1af4:1041`, class `09:00` (input/keyboard). The payload runs the same PCI
+   handshake the MBR runs for the disk -- size BAR0, assign `0xFE004000`, turn
+   on memory space -- which is the point: nothing about the second device is a
+   special case in either the guest or the host bridge.
+2. **Device config is a real region.** `virtio_input_config` is
+   `select`/`subsel`/`size` at 0x00..0x02, five reserved bytes, then a data
+   window at **0x08**. The guest selects `VIRTIO_INPUT_CFG_ID`, reads the 16-byte
+   ID block out of that window and checks bustype 3 (USB) and vendor `0x1AF4`.
+   Both fields are served one byte at a time by the device and assembled at
+   whatever width the guest reads, so a 16-bit read and two 8-bit reads return
+   the same value -- which is what the spec says and what drivers actually do.
+3. **Events flow guest-ward.** Four descriptors of one 8-byte
+   `virtio_input_event` each (`u16 type`, `u16 code`, `u32 value`). One keypress
+   is four events -- press, `SYN_REPORT`, release, `SYN_REPORT` -- so the device
+   fills exactly one buffer per chain and keeps the rest of the sequence in a
+   FIFO until the driver offers the next buffer. The guest rings the doorbell
+   once per poll and prints the code and the value it found in its own memory:
+   `0x001e` is `KEY_A`, first with value 1, then 0.
+4. **A device with nothing to say says nothing.** When no key is pending the
+   device returns `VIRTIO_CHAIN_RETAIN` and the transport leaves the chain
+   untouched: no used-ring entry, no `last_avail` advance. Completing the buffers
+   empty instead would be indistinguishable, to the driver, from four events that
+   all read zero -- and a test that cannot tell "no key" from "key code 0" is
+   not testing anything. The negative control in `make test` boots the same
+   image with no `-k` and requires `boot: keyboard sent no events`.
+
+`-k/--keys` is the host side: each character becomes one keypress (press, SYN,
+release, SYN) fed to the device before the vCPU starts, so the payload's poll loop
+has something to find. `a`, `d`, `m`, `x` and Enter are mapped; a character the
+map does not know is refused with a message rather than silently dropped.
 
 Guests can also use the debug port (0xE9): bytes written there appear in the
 host log as `dbgport: ...`, independent of the serial console.

@@ -136,9 +136,26 @@ $(BOOT_PAY): guest/boot_payload.asm
 	@echo "  NASM    $@ ($$(wc -c < $@) bytes)"
 endif
 
+# The payload half is padded to a whole 4 KiB region, because that is what the
+# MBR reads: it asks for 8 sectors, so anything shorter would make the device
+# zero-pad past the end of the image and the guest would run on zeros it invented.
+# Padding here means the region on disk always matches the region in memory.
+BOOT_PAY_REGION := 4096
+
 $(GUEST_BOOT): $(BOOT_MBR) $(BOOT_PAY)
-	@cat $(BOOT_MBR) $(BOOT_PAY) > $@
-	@echo "  IMG     $@ ($$(wc -c < $@) bytes: 512-byte MBR + payload)"
+	@mkdir -p $(dir $@)
+	@cat $(BOOT_MBR) > $@
+	@dd if=$(BOOT_PAY) of=$@ bs=1 seek=512 conv=notrunc,sparse \
+		status=none 2>/dev/null
+	@sz=$$(wc -c < $(BOOT_PAY)); \
+	 if [ $$sz -gt $(BOOT_PAY_REGION) ]; then \
+		echo "Payload is $$sz bytes, region is $(BOOT_PAY_REGION):" >&2; \
+		echo "raise BOOT_PAY_REGION here and the length in the MBR." >&2; \
+		exit 1; \
+	 fi; \
+	 dd if=/dev/zero bs=$(BOOT_PAY_REGION) count=1 status=none >> $@
+	@echo "  IMG     $@ ($$(wc -c < $@) bytes: 512-byte MBR + pad + " \
+		"$(BOOT_PAY_REGION)-byte payload region)"
 
 # /dev/kvm sanity check. Delegates to tools/kvmcheck so a host that cannot run
 # the VMM can still run the check, then additionally opens the device from the

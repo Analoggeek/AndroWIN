@@ -171,8 +171,15 @@ pm32:
     mov eax, LOAD + 4
     jmp eax                         ; past the 'PAY1' magic
 
-; Read one sector (LBA in EBX) to LOAD. Both sectors land at the same address:
-; sector 0 is checked the moment it arrives, then sector 1 overwrites it.
+; Read one region (8 sectors, starting at LBA in EBX) to LOAD. Sector 0 and the
+; payload both land at the same address: sector 0 is checked the moment it
+; arrives, then the payload read overwrites it.
+;
+; The payload is a fixed 4 KiB region, not "one sector": the image is padded to
+; whole sectors by the Makefile, so the region is always fully backed and the MBR
+; needs no size field to interpret. A payload that outgrows the region is a
+; build-time decision (change the constant here and the padding there), not
+; something a 512-byte loader can discover at run time.
 read:
     mov [BLKREQ + 8], ebx
     lea eax, [ebx + 1]
@@ -208,8 +215,8 @@ desc_tmpl:
     dq  BLKREQ                      ; [0] request header, readable
     dd  16
     dw  0x0001, 0x0001              ;     F_NEXT, next = 1
-    dq  LOAD                        ; [1] data sector, writable
-    dd  512
+    dq  LOAD                        ; [1] payload region, writable
+    dd  4096                        ; 8 sectors: a fixed, zero-padded region
     dw  0x0003, 0x0002              ;     F_NEXT|F_WRITE, next = 2
     dq  BLKSTAT                     ; [2] status byte, writable
     dd  1

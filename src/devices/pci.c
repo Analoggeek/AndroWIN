@@ -114,6 +114,10 @@ static void bar_write(struct pci_device *dev, int i, uint32_t value)
 		b->base = 0;            /* guest disabled the mapping */
 	else
 		b->base = value & BAR_ALIGN_MASK;
+	/* Publish it for the device, which decodes register offsets from it. A
+	 * probing (all ones) or disabled (zero) BAR is not an address. */
+	dev->bar_base[i] = (b->base == 0xFFFFFFF0u || b->base == 0) ?
+			   0 : b->base;
 	log_debug("pci: BAR%d write 0x%08x -> base 0x%08x (size 0x%x)",
 		  i, value, b->base, b->size);
 }
@@ -320,6 +324,15 @@ int pci_host_mmio(struct vm *vm, struct pci_host *host, uint64_t addr,
 			continue;               /* not assigned by the guest */
 		if (addr < base || addr >= base + b->size)
 			continue;
+
+		/*
+		 * Tell the device where its window is before routing to it: the
+		 * transport decodes register offsets from the address, and with
+		 * two virtio functions on the bus each has its own base. Cheap
+		 * enough to do per access, and impossible to go stale.
+		 */
+		if (d->mmio_ops->set_bar != NULL)
+			d->mmio_ops->set_bar(d->mmio_data, base);
 
 		if (is_write) {
 			if (d->mmio_ops->mmio_write != NULL)

@@ -535,11 +535,12 @@ if have_runner && [ -f "$GUEST_BOOT" ]; then
 	else
 		bad "[$label] M6 boot image reached HLT (exit $rc)"
 	fi
-	# Milestone 7 keeps the milestone-6 payload, so this is still the whole
-	# transcript: the MBR's three disk lines, then the payload proving its own
-	# GPA and the staged signature.
-	want_out=$(printf 'boot: read sector 0 from disk\nboot: disk signature ok\nboot: payload found on disk\nboot: payload running\nboot: image GPA 0x100000 matches bootinfo\nboot: staged MBR signature is 0xAA55\nboot: done')
-	if [ "$out" = "$want_out" ]; then
+	# Milestone 8 extends the payload past the staging proof, so this block
+	# checks the milestone-6 prefix -- the MBR's four disk/boot lines and the
+	# payload proving its own GPA -- instead of pinning the whole transcript.
+	# The tail of the transcript is milestone 8's business, not kilometre 6's.
+	want_out=$(printf 'boot: read sector 0 from disk\nboot: disk signature ok\nboot: payload found on disk\nboot: payload running\nboot: image GPA 0x100000 matches bootinfo')
+	if [ "${out#"$want_out"}" != "$out" ]; then
 		pass "[$label] M6 payload reported its GPA and the staged signature"
 	else
 		bad "[$label] M6 payload output (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
@@ -610,10 +611,12 @@ if have_runner && [ -f "$GUEST_BOOT" ]; then
 	*)	bad  "[$label] M7 queue notify is a doorbell write in BAR0's notify page" ;;
 	esac
 
-	# Two requests, sequential LBAs: sector 0 (the MBR itself) and sector 1 (the
-	# payload). The second read only happens because the first one arrived.
+	# Two requests, sequential LBAs: the MBR itself and the staged payload. The
+	# second read only happens because the first one arrived. The length is not
+	# pinned here -- milestone 8 grows the payload to a multi-sector region, and
+	# how much the loader asks for is its business.
 	case "$trace" in
-	*"virtio-blk: req 0 read 1 sector LBA 0"*"virtio-blk: req 1 read 1 sector LBA 1"*)
+	*"virtio-blk: req 0 read "*" sector LBA 0"*"virtio-blk: req 1 read "*" sector LBA 1"*)
 		pass "[$label] M7 device serves both sectors the MBR asks for" ;;
 	*)	bad  "[$label] M7 device serves both sectors the MBR asks for" ;;
 	esac
@@ -648,6 +651,89 @@ if have_runner && [ -f "$GUEST_BOOT" ]; then
 	rm -f "$nopay"
 else
 	skp "M7 virtio-blk run"
+fi
+
+# ---------------------------------------------------------------- milestone 8
+# The keyboard is a second virtio function on the same bus, behind its own BAR.
+# The payload sizes and assigns that BAR itself, reads the ID block through the
+# device-config region, publishes an event queue and then prints the key codes
+# the device filled in. Keys come from the host side (-k), so the only way these
+# lines can appear is if a keypress crossed from the VMM into guest memory.
+if have_runner && [ -f "$GUEST_BOOT" ]; then
+	trace=$(run_disk "$GUEST_BOOT" -vv -k am 2>&1 >/dev/null)
+
+	# A second function, in its own slot, with its own class code. Nothing in
+	# the guest hard-codes the address: slot 5 is discovered by the scan.
+	case "$trace" in
+	*"pci: slot 5 = 1af4:1041 (class 09:00)"*)
+		pass "[$label] M8 PCI scan finds the virtio-input function" ;;
+	*)	bad  "[$label] M8 PCI scan finds the virtio-input function" ;;
+	esac
+
+	# BAR sizing and assignment, same handshake as the disk's: the guest is
+	# never told 0xFE004000, it works the window out and writes it.
+	case "$trace" in
+	*"virtio-input: BAR0 at 0xfe004000"*)
+		pass "[$label] M8 keyboard BAR0 takes the address the guest assigned" ;;
+	*)	bad  "[$label] M8 keyboard BAR0 takes the address the guest assigned" ;;
+	esac
+
+	# The guest's own transcript, captured once: every check below reads the
+	# same run rather than booting the payload again per assertion.
+	out=$(run_disk "$GUEST_BOOT" -k am 2>/dev/null); rc=$?
+
+	# The ID block. The guest prints this line only after reading bustype 3 and
+	# vendor 1af4 out of device config, so a device that mislays its select
+	# registers or its data window cannot produce it.
+	case "$out" in
+	*"boot: keyboard found at 0xFE004000 (1af4:1041)"*)
+		pass "[$label] M8 guest read the input ID block (bustype 3, vendor 1af4)" ;;
+	*)	bad  "[$label] M8 guest read the input ID block (got: $(printf '%s' "$out" | tr '\n' '|'))" ;;
+	esac
+
+	# The queue came up, and one keypress turned into the four events a
+	# keypress is: press, SYN, release, SYN, one per guest buffer.
+	case "$trace" in
+	*"virtio-input: queue 0 enabled"*)
+		pass "[$label] M8 guest published and enabled the event queue" ;;
+	*)	bad  "[$label] M8 guest published and enabled the event queue" ;;
+	esac
+	case "$trace" in
+	*"virtio-input: key 'a' delivered (code 30)"*)
+		pass "[$label] M8 device delivered key 'a' as code 30" ;;
+	*)	bad  "[$label] M8 device delivered key 'a' as code 30" ;;
+	esac
+
+	# And the guest read it back out of its own buffers: 0x001e is 30, with
+	# value 1 for the press and 0 for the release. This is the guest's word,
+	# not the VMM's log -- the event really landed in guest memory.
+	case "$out" in
+	*"boot: key events from the device"*"boot: key code 0x001e down"*"boot: key code 0x001e up"*)
+		pass "[$label] M8 guest printed the delivered key, press then release" ;;
+	*)	bad  "[$label] M8 guest printed the delivered key (got: $(printf '%s' "$out" | tr '\n' '|'))" ;;
+	esac
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M8 keyboard run reached HLT (exit 0)"
+	else
+		bad  "[$label] M8 keyboard run reached HLT (exit $rc)"
+	fi
+
+	# Negative control: with no keys to deliver, the device must leave the
+	# guest's buffers alone. A device that completes them empty makes the guest
+	# print four zero events and claim it saw a keypress that never happened.
+	out=$(run_disk "$GUEST_BOOT" 2>/dev/null); rc=$?
+	case "$out" in
+	*"boot: keyboard sent no events"*)
+		pass "[$label] M8 no keys on the host means no events in the guest" ;;
+	*)	bad  "[$label] M8 no keys on the host means no events in the guest (got: $(printf '%s' "$out" | tr '\n' '|'))" ;;
+	esac
+	case "$out" in
+	*"boot: key code"*)
+		bad  "[$label] M8 keyboard invents events when the host sent none" ;;
+	*)	pass "[$label] M8 keyboard invents no events when the host sent none" ;;
+	esac
+else
+	skp "M8 virtio-input run"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

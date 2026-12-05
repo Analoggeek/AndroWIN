@@ -20,8 +20,15 @@
  *   real mode:   mov r16,imm16   mov cr0,r32   lgdt [abs]   ljmp ptr16:32
  *                or eax,imm8     lodsb  test al,al  jz/jmp rel8  out  hlt  cli
  *   32-bit:      mov r16,r32     mov Sreg,r16  mov dx,imm16  mov esi/esp,imm32
- *                lgdt/lidt [abs] call rel32  ret  push/pop eax/edx
- *                lodsb  test al,al  jz/jmp rel8  out  hlt
+ *                lgdt/lidt [abs] call rel32  ret  push/pop r32
+ *                movzx r32,r/m8|r/m16   cmp/and/or/add/sub/xor r32,imm8
+ *                cmp al,imm8   cmp eax,imm32   rol/ror/shl r32,imm8
+ *                inc/dec r32   loop rel8   jcc rel8 (jz/jnz/jb/jae/ja/jbe)
+ *                lodsb/stosb  test al,al  out  hlt
+ *
+ *   Memory operands are decoded from the real instruction stream, SIB byte
+ *   included: the payload's own stack reads (`movzwl 2(%esp)`) are SIB-encoded,
+ *   and a decoder that rejects SIB cannot debug anything that uses the stack.
  *
  * Build/run:
  *   gcc -shared -fPIC -D_GNU_SOURCE -o build/tests/fakekvm.so tests/fakekvm.c -ldl
@@ -412,42 +419,70 @@ static int in_ram(uint64_t addr, unsigned len)
  * legal but no payload needs them, and guessing there would be worse than
  * stopping).
  */
+/*
+ * pc points at the opcode byte that owns the ModRM, so the ModRM is at pc + 1
+ * and *len is the instruction length counted from pc.
+ *
+ * SIB bytes are decoded rather than rejected. The payload's own stack reads --
+ * `movzwl 2(%esp)`, `movl (%esp)` -- are SIB-encoded (ModRM rm = 4, SIB base =
+ * esp), and a decoder that bails on them cannot print a single event.
+ */
 static int decode_mem_operand(uint32_t pc, uint32_t *addr, int *reg,
 			      int *len)
 {
 	uint8_t modrm = mem_rd((uint32_t)(pc + 1));
 	int mod = modrm >> 6;
 	int rm = modrm & 7;
+	uint32_t pos = (uint32_t)(pc + 2);      /* first byte after ModRM */
 
 	*reg = (modrm >> 3) & 7;
 	if (mod == 3)
-		return -1;
-	if (rm == 4) {                          /* SIB follows */
-		uint8_t sib = mem_rd((uint32_t)(pc + 2));
+		return -1;                      /* register form, not memory */
 
-		if (mod == 0 && (sib & 7) == 5 && ((sib >> 3) & 7) == 4) {
-			*addr = host_rd32(g_region_gpa +
-					  (uint32_t)(pc + 3));
-			*len = 7;
-			return 0;
+	if (rm == 4) {                          /* SIB follows */
+		uint8_t sib = mem_rd(pos);
+		int base = sib & 7;
+		int index = (sib >> 3) & 7;
+		int scale = sib >> 6;
+		int32_t disp = 0;
+		uint32_t v;
+
+		pos++;
+		if (mod == 0 && base == 5) {
+			disp = (int32_t)host_rd32(g_region_gpa + pos);
+			pos += 4;               /* [index*scale + disp32] */
+			v = 0;
+		} else {
+			v = cpu.gpr[base];
 		}
-		return -1;
+		if (index != 4)                 /* 4 is the "no index" encoding */
+			v += cpu.gpr[index] << scale;
+		if (mod == 1) {
+			disp += (int32_t)(int8_t)mem_rd(pos);
+			pos += 1;
+		} else if (mod == 2) {
+			disp += (int32_t)host_rd32(g_region_gpa + pos);
+			pos += 4;
+		}
+		*addr = v + (uint32_t)disp;
+		*len = (int)(pos - (uint32_t)pc);
+		return 0;
 	}
+
 	if (mod == 0) {
 		if (rm != 5)
 			return -1;              /* [reg] with no displacement */
-		*addr = host_rd32(g_region_gpa + (uint32_t)(pc + 2));
+		*addr = host_rd32(g_region_gpa + pos);
 		*len = 6;
 		return 0;
 	}
 	if (mod == 1) {
 		*addr = (uint32_t)cpu.gpr[rm] +
-			(uint32_t)(int32_t)(int8_t)mem_rd((uint32_t)(pc + 2));
+			(uint32_t)(int32_t)(int8_t)mem_rd(pos);
 		*len = 3;
 		return 0;
 	}
-	*addr = (uint32_t)cpu.gpr[rm] +
-		host_rd32(g_region_gpa + (uint32_t)(pc + 2));
+	*addr = (uint32_t)cpu.gpr[rm] + host_rd32(g_region_gpa + pos);
 	*len = 6;
 	return 0;
 }
@@ -460,7 +495,10 @@ static uint32_t load32(uint32_t addr)
 	return host_rd32(addr);         /* only called when in_ram() said so */
 }
 
-/* Enough flags for the compare-and-branch pairs our payloads use (jb/ja). */
+/* Enough flags for the compare-and-branch pairs our payloads use (jb/ja/jae).
+ * The operands are the *truncated* widths, so an 8-bit compare must call this
+ * with values already masked to 8 bits -- otherwise `cmp al, imm8` sees a stale
+ * high half and branches the wrong way. */
 static void cpu_cmp(uint32_t a, uint32_t b)
 {
 	cpu.zf = (a == b);
@@ -783,8 +821,11 @@ shared:
 		return STEP_CONTINUE;
 
 	case 0x0F: {
-		uint8_t op2 = mem_rd((uint32_t)(at() + 1));
-		uint8_t modrm = mem_rd((uint32_t)(at() + 2));
+		/* eip still points at the 0F byte here, so the escape opcode is at
+		 * eip + 1 -- not at() + 1, which would skip a byte and turn every
+		 * 0F 85 into a search for the rel32 one byte late. */
+		uint8_t op2 = mem_rd((uint32_t)(cpu.eip + 1));
+		uint8_t modrm = mem_rd((uint32_t)(cpu.eip + 2));
 
 		if (op2 == 0x0B) { /* UD2 -> #UD(6) */
 			advance(2);
@@ -816,6 +857,9 @@ shared:
 				advance(3);
 				return STEP_CONTINUE;
 			}
+			/* For 0F B6/B7 the ModRM is at at()+2, so the
+			 * decoder is handed at()+1 and its length is
+			 * measured from there. */
 			if (decode_mem_operand((uint32_t)(at() + 1), &addr, &reg,
 					       &len) < 0)
 				return STEP_INVALID;
@@ -901,6 +945,7 @@ shared:
 		 * CR0 write, is what actually puts the CPU in 64-bit mode. */
 		if (op2 >= 0x80 && op2 <= 0x8F) { /* jcc rel32 */
 			uint32_t pc = at();
+			(void)0;
 			int32_t rel = (int32_t)host_rd32(g_region_gpa +
 							 (uint32_t)(pc + 2));
 			int taken;
@@ -1040,7 +1085,7 @@ shared:
 		advance(5);
 		return STEP_CONTINUE;
 
-	case 0x83: /* group 1 with imm8: or/add/sub in 32-bit, cmp in long mode */
+	case 0x83: /* group 1 with imm8: and/or/add/sub/xor/cmp r32, imm8 */
 		if (!cpu.pm)
 			return STEP_INVALID;
 		{
@@ -1056,11 +1101,25 @@ shared:
 			case 1: cpu.gpr[reg] |= imm; break;           /* or  */
 			case 0: cpu.gpr[reg] += imm; break;           /* add */
 			case 5: cpu.gpr[reg] -= imm; break;           /* sub */
+			case 4: cpu.gpr[reg] &= imm; break;           /* and */
+			case 6: cpu.gpr[reg] ^= imm; break;           /* xor */
 			default: return STEP_INVALID;
 			}
 			advance(3);
 			return STEP_CONTINUE;
 		}
+
+	case 0x3C: { /* cmp al, imm8: the byte half of the group-1 family. A hex
+		     * printer compares a digit against 10 before turning it into
+		     * 'a'..'f', so the flags must come from the low byte only. */
+		uint32_t imm = mem_rd((uint32_t)(cpu.eip + 1));
+
+		if (!cpu.pm)
+			return STEP_INVALID;
+		cpu_cmp(cpu.gpr[R_AX] & 0xFF, imm);
+		advance(2);
+		return STEP_CONTINUE;
+	}
 
 	case 0xB8: case 0xB9: case 0xBA: case 0xBB: /* mov r32, imm32 */
 	case 0xBC: case 0xBD: case 0xBE: case 0xBF: {
@@ -1109,10 +1168,13 @@ shared:
 			advance(2);
 			return STEP_IO_OUT;
 		}
-		if (op2 != 0x0F && op2 != 0xEA && op2 != 0x83) {
+		if (op2 != 0x0F && op2 != 0xEA && op2 != 0x83 &&
+		    !(op2 >= 0xB8 && op2 <= 0xBF)) {
 			/* 66 with any other opcode: let the prefix be applied by
 			 * the next step(), which is where the operand width is
-			 * folded in. */
+			 * folded in. B8-BF and 83 have their own handlers below
+			 * (the immediate is 16 bits, so the prefix cannot simply
+			 * be handed to the next instruction). */
 			g_prefix16 = 1;
 			advance(1);
 			return STEP_CONTINUE;
@@ -1144,14 +1206,13 @@ shared:
 			advance(4);
 			return STEP_CONTINUE;
 		}
-		if (op2 == 0x83 && g_opsize16) { /* 66 83 /x ib: 16-bit group 1 */
+		if (op2 == 0x83) { /* 66 83 /x ib: 16-bit group 1 */
 			uint8_t modrm = mem_rd((uint32_t)(pc + 2));
 			uint8_t imm = mem_rd((uint32_t)(pc + 3));
 			int reg = modrm & 7;
 
 			if ((modrm & 0xC0) != 0xC0)
 				return STEP_INVALID;
-			g_opsize16 = 0;
 			switch ((modrm >> 3) & 7) {
 			case 7: cpu_cmp(cpu.gpr[reg] & 0xFFFFu, imm); break;
 			case 1: gpr_set16(reg, (uint16_t)(gpr_get16(reg) | imm)); break;
@@ -1293,6 +1354,27 @@ shared:
 		return STEP_CONTINUE;
 	}
 
+	case 0xE2: { /* loop rel8: dec ecx, branch while nonzero */
+		int8_t rel = (int8_t)mem_rd((uint32_t)(cpu.eip + 1));
+
+		cpu.gpr[R_CX]--;
+		if (cpu.gpr[R_CX] != 0)
+			cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+		else
+			advance(2);
+		return STEP_CONTINUE;
+	}
+
+	case 0x73: { /* jae rel8 (CF=0): the unsigned >= branch */
+		int8_t rel = (int8_t)mem_rd((uint32_t)(cpu.eip + 1));
+
+		if (!cpu.cf)
+			cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+		else
+			advance(2);
+		return STEP_CONTINUE;
+	}
+
 	case 0x72: { /* jb rel8 (CF=1) */
 		int8_t rel = (int8_t)mem_rd((uint32_t)(cpu.eip + 1));
 
@@ -1341,28 +1423,20 @@ shared:
 		return STEP_CONTINUE;
 	}
 
-	case 0x50: /* push eax */
+	/* push/pop r32: all eight registers, because a real routine saves
+	 * whatever it clobbers and the payload uses ebx/edi as well as eax/edx. */
+	case 0x50: case 0x51: case 0x52: case 0x53:
+	case 0x54: case 0x55: case 0x56: case 0x57:
 		if (!cpu.pm)
 			return STEP_INVALID;
-		push32(cpu.gpr[R_AX]);
+		push32(cpu.gpr[op - 0x50]);
 		advance(1);
 		return STEP_CONTINUE;
-	case 0x52: /* push edx */
+	case 0x58: case 0x59: case 0x5A: case 0x5B:
+	case 0x5C: case 0x5D: case 0x5E: case 0x5F:
 		if (!cpu.pm)
 			return STEP_INVALID;
-		push32(cpu.gpr[R_DX]);
-		advance(1);
-		return STEP_CONTINUE;
-	case 0x58: /* pop eax */
-		if (!cpu.pm)
-			return STEP_INVALID;
-		cpu.gpr[R_AX] = pop32();
-		advance(1);
-		return STEP_CONTINUE;
-	case 0x5A: /* pop edx */
-		if (!cpu.pm)
-			return STEP_INVALID;
-		cpu.gpr[R_DX] = pop32();
+		cpu.gpr[op - 0x58] = pop32();
 		advance(1);
 		return STEP_CONTINUE;
 
@@ -1575,6 +1649,15 @@ shared:
 		if (!cpu.pm)
 			return STEP_INVALID;
 		cpu.gpr[op - 0x40]++;
+		cpu.zf = (cpu.gpr[op - 0x40] == 0);  /* `inc ecx; jnz` style loops */
+		advance(1);
+		return STEP_CONTINUE;
+	case 0x48: case 0x49: case 0x4A: case 0x4B: /* dec r32 */
+	case 0x4C: case 0x4D: case 0x4E: case 0x4F:
+		if (!cpu.pm)
+			return STEP_INVALID;
+		cpu.gpr[op - 0x48]--;
+		cpu.zf = (cpu.gpr[op - 0x48] == 0);  /* the key poll loop's exit */
 		advance(1);
 		return STEP_CONTINUE;
 
@@ -1754,7 +1837,7 @@ shared:
 		return STEP_CONTINUE;
 	}
 
-	case 0xC1: { /* group 2, imm8: shl/shr/sar r32, imm8 */
+	case 0xC1: { /* group 2, imm8: rol/ror/shl/shr/sar r32, imm8 */
 		uint8_t modrm = mem_rd((uint32_t)(cpu.eip + 1));
 		uint8_t imm = mem_rd((uint32_t)(cpu.eip + 2));
 		uint32_t *dst = &cpu.gpr[modrm & 7];
@@ -1762,6 +1845,18 @@ shared:
 		if ((modrm & 0xC0) != 0xC0)
 			return STEP_INVALID;
 		switch ((modrm >> 3) & 7) {
+		case 0: { /* rol */
+			unsigned n = imm & 31;
+
+			*dst = n ? (*dst << n) | (*dst >> (32 - n)) : *dst;
+			break;
+		}
+		case 1: { /* ror */
+			unsigned n = imm & 31;
+
+			*dst = n ? (*dst >> n) | (*dst << (32 - n)) : *dst;
+			break;
+		}
 		case 4: *dst = (imm >= 32) ? 0 : (*dst << imm); break;
 		case 5: *dst = (imm >= 32) ? 0 : (*dst >> imm); break;
 		case 7: *dst = (uint32_t)((int32_t)*dst >> (imm & 31)); break;
