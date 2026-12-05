@@ -1177,6 +1177,91 @@ else
 	skp "M11 initramfs boot (needs a bzImage: set VMMON_KERNEL=/path/to/bzImage)"
 fi
 
+# --------------------------------------------------------------- milestone 12
+# The QEMU/OVMF debug console on port 0x402. OVMF has no console at all until its
+# own serial driver is dispatched, so this port is the only channel on which a
+# firmware boot can be observed. The payload writes three lines (one 600 bytes
+# long, longer than the device's buffer), reads the write-only port back, and
+# reports its verdict on COM1.
+DEBUGCON_GUEST=${14:-build/guest/debugcon.bin}
+DEBUGCON_UNIT=${15:-build/tests/debugcon_test}
+
+if [ -f "$DEBUGCON_GUEST" ]; then
+	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
+	# Guards against the payload silently losing its long line: 600 separate
+	# `outb` plus the shorter lines, so an image that shrank is a payload bug.
+	dcsize=$(wc -c < "$DEBUGCON_GUEST")
+	if [ "$dcsize" -ge 700 ]; then
+		pass "M12 debugcon payload carries its 600-byte line ($dcsize bytes)"
+	else
+		bad "M12 debugcon payload carries its 600-byte line ($dcsize bytes)"
+	fi
+fi
+
+# The device's unit test, which covers what the guest payload cannot: the fake
+# KVM shim does not decode the 0x66 prefix, so wide stores to the port are only
+# testable by calling the handler directly.
+if [ -f "$DEBUGCON_UNIT" ]; then
+	if out=$("$DEBUGCON_UNIT" 2>/dev/null); then
+		pass "M12 debugcon unit test ($out)"
+	else
+		bad "M12 debugcon unit test (got: $(printf '%s' "$out" | grep FAIL | head -1))"
+	fi
+else
+	skp "M12 debugcon unit test (build/tests/debugcon_test not built)"
+fi
+
+if have_runner && [ -f "$DEBUGCON_GUEST" ]; then
+	out=$(run_guest "$DEBUGCON_GUEST" 2>/dev/null); rc=$?
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M12 debugcon payload HLTed (exit 0)"
+	else
+		bad "[$label] M12 debugcon payload HLTed (exit $rc)"
+	fi
+	# The verdict is on stdout (COM1), proving the write-only port returned
+	# 0xFF rather than some other device's answer.
+	if [ "$out" = "OK" ]; then
+		pass "[$label] M12 0x402 read back as 0xFF (write-only)"
+	else
+		bad "[$label] M12 0x402 read back as 0xFF (got: $out)"
+	fi
+
+	trace=$(run_guest "$DEBUGCON_GUEST" -vv 2>&1 >/dev/null)
+	case "$trace" in
+	*"uefi-dbg: vmmon uefi-dbg test"*)
+		pass "[$label] M12 debugcon line 1 reached the log" ;;
+	*)
+		bad "[$label] M12 debugcon line 1 reached the log (got: $(printf '%s' "$trace" | grep 'uefi-dbg' | head -1))" ;;
+	esac
+	case "$trace" in
+	*"uefi-dbg: FATAL assert!"*)
+		pass "[$label] M12 debugcon ASSERT-shaped line reached the log" ;;
+	*)	bad "[$label] M12 debugcon ASSERT-shaped line reached the log" ;;
+	esac
+	# The over-long line must arrive in fragments rather than be dropped: a
+	# device that discarded it would print nothing at all for line 3.
+	case "$trace" in
+	*"[+]"*) pass "[$label] M12 over-long line flushed as a fragment, not dropped" ;;
+	*)	 bad  "[$label] M12 over-long line flushed as a fragment, not dropped" ;;
+	esac
+	# 0x402 is claimed by exactly one device; the port must never fall through
+	# to the "unhandled I/O" path, which would mean the device did not answer.
+	case "$trace" in
+	*"unhandled I/O"*0x402*|*0x402*"unhandled I/O"*)
+		bad "[$label] M12 port 0x402 was left unhandled" ;;
+	*)	pass "[$label] M12 port 0x402 was answered by the device" ;;
+	esac
+	# Byte accounting: 20 + 14 + 600 + 4 CRLF bytes = 638, and the device has
+	# to have seen every one of them.
+	case "$trace" in
+	*"uefi-dbg: 638 byte(s)"*)
+		pass "[$label] M12 debugcon accounted for all 638 guest bytes" ;;
+	*)	bad "[$label] M12 debugcon accounted for all 638 guest bytes (got: $(printf '%s' "$trace" | grep -o 'uefi-dbg: [0-9]* byte(s)' | head -1))" ;;
+	esac
+elif [ -f "$DEBUGCON_GUEST" ]; then
+	skp "M12 debugcon run (no KVM and no fake shim)"
+fi
+
 if [ "$real_kvm" -eq 0 ] && have_runner; then
 	echo "NOTE  run results above came from $label, not from hardware."
 fi

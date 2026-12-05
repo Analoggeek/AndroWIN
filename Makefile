@@ -42,7 +42,7 @@ GUESTS      := hello pm idt crash serial16
 NASM        := $(shell command -v nasm 2>/dev/null)
 
 .PHONY: all clean test test-fake guest run check-kvm install fmt help linuxboot-test \
-        initramfs
+        initramfs debugcon-test
 
 all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
      $(GUEST_LM) $(GUEST_E820) $(GUEST_S16) $(GUEST_BOOT)
@@ -77,6 +77,18 @@ endif
 endef
 
 $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
+
+# M12 debug console payload. No NASM twin: it is a test payload and its only job
+# is to exercise port 0x402 under both KVM and the fakekvm shim, which is a
+# different requirement from the shipped guests' byte-identical twins.
+GUEST_DEBUGCON := $(BUILD)/guest/debugcon.bin
+
+$(GUEST_DEBUGCON): guest/debugcon_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/debugcon.o guest/debugcon_gas.s
+	ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/debugcon.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
 
 # Payloads whose page tables must land at fixed physical addresses. The NASM
 # sources pad themselves (`times (0x400 - ($ - $$))`), so they need no linker
@@ -140,6 +152,19 @@ initramfs: $(INITRAMFS)
 $(LINUXBOOT_TEST): tests/linuxboot_test.c src/linuxboot.c include/linuxboot.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/linuxboot_test.c src/linuxboot.c
+	@echo "  CC      $@"
+
+# Unit test for the 0x402 debug console. Runs without KVM: the point is the
+# device's own behaviour (wide stores, over-long lines, the write-only read),
+# which the guest-level test cannot reach because the fake KVM shim does not
+# model the 0x66 prefix.
+DEBUGCON_TEST := $(BUILD)/tests/debugcon_test
+
+$(DEBUGCON_TEST): tests/debugcon_test.c src/devices/debugcon.c \
+                  include/debugcon.h include/devices.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/debugcon_test.c \
+		src/devices/debugcon.c src/log.c
 	@echo "  CC      $@"
 
 # The boot image is two separately assembled halves (see guest/boot_mbr.asm for
@@ -212,20 +237,26 @@ check-kvm:
 
 # Acceptance test for the current milestone.
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
-      $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST)
+      $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
+      $(GUEST_DEBUGCON) $(DEBUGCON_TEST)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
-		$(INITRAMFS)
+		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)
 	@$(LINUXBOOT_TEST)
 
+# The debug console unit test on its own.
+debugcon-test: $(DEBUGCON_TEST)
+	@$(DEBUGCON_TEST)
+
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_BIN)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_PM)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_DEBUGCON)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_IDT)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_LM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)

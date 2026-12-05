@@ -20,6 +20,7 @@
 #include "bootimage.h"
 #include "bootinfo.h"
 #include "pci.h"
+#include "debugcon.h"
 #include "debugport.h"
 #include "image.h"
 #include "linuxboot.h"
@@ -116,6 +117,7 @@ static int run_linux(const char *kernel_path, const char *initrd_path,
 	struct vm vm;
 	struct serial_dev serial;
 	struct debugport_dev debugport;
+	struct debugcon_dev debugcon;
 	struct pci_host pci;
 	struct linux_kernel k;
 	struct linux_initrd initrd;
@@ -307,6 +309,14 @@ static int run_linux(const char *kernel_path, const char *initrd_path,
 	serial_set_baud(&serial, 0);
 	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
 		goto out_image;
+	/*
+	 * QEMU's debug console, distinct from the 0xE9 convention above. OVMF
+	 * writes its DEBUG output here and has no other console until its own
+	 * serial driver is dispatched, so this port is the only evidence that
+	 * a firmware boot is making progress.
+	 */
+	if (vm_add_device(&vm, &debugcon_ops, &debugcon) < 0)
+		goto out_image;
 
 	/*
 	 * The firmware we are not running would have left a PCI bus behind.
@@ -380,6 +390,7 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	struct vm vm;
 	struct serial_dev serial;
 	struct debugport_dev debugport;
+	struct debugcon_dev debugcon;
 	struct pci_host pci;
 	struct virtio_blk blk;
 	struct pci_device blk_pci;
@@ -426,6 +437,8 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	 */
 	serial_set_baud(&serial, baud);
 	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
+		goto out_vm;
+	if (vm_add_device(&vm, &debugcon_ops, &debugcon) < 0)
 		goto out_vm;
 
 	/*
