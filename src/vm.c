@@ -261,6 +261,42 @@ int vm_allocate_ram(struct vm *vm)
 		vm->ram = NULL;
 		return -1;
 	}
+
+	/*
+	 * RAM above 4 GiB, always present.
+	 *
+	 * A PC with 4 GiB of usable RAM has it split, because the firmware ROM,
+	 * the MMIO apertures and the PCI windows occupy the top of the 32-bit
+	 * address space. OVMF's DXE core is relocated above 4 GiB during PEI,
+	 * so a machine without memory there executes zeroes and takes a triple
+	 * fault -- which is exactly what happened before this window existed
+	 * (a fetch at 0x10090fef2, sixteen bytes into a region nobody had
+	 * registered).
+	 *
+	 * It is allocated even when the guest is not a firmware image: the cost
+	 * is one anonymous mapping that is never touched, and making it
+	 * conditional is how "it works on my machine" gets into a VMM.
+	 */
+	vm->high_ram = mmap(NULL, VM_HIGH_RAM_SIZE, PROT_READ | PROT_WRITE,
+			    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (vm->high_ram == MAP_FAILED) {
+		vm->high_ram = NULL;
+		log_error("mmap high RAM (%u bytes): %s", VM_HIGH_RAM_SIZE,
+			  strerror(errno));
+		munmap(vm->ram, vm->ram_size);
+		vm->ram = NULL;
+		return -1;
+	}
+	memset(vm->high_ram, 0, VM_HIGH_RAM_SIZE);
+	if (kvm_vm_set_memory(&vm->kvmvm, VM_HIGH_RAM_SLOT, 0x100000000ull,
+			      (kvm_userspace_mem_t)vm->high_ram,
+			      (uint64_t)VM_HIGH_RAM_SIZE, 0) < 0) {
+		log_error("%s", kvm_last_error());
+		munmap(vm->high_ram, VM_HIGH_RAM_SIZE);
+		vm->high_ram = NULL;
+		return -1;
+	}
+	log_info("vm: high RAM %u MiB at 0x100000000", VM_HIGH_RAM_SIZE / (1024 * 1024));
 	return 0;
 }
 

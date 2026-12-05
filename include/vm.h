@@ -44,14 +44,39 @@
 #define VM_FW_CODE_SLOT 2
 /** Device MMIO windows (PCI BARs, the IOAPIC, the LAPIC) take slots above. */
 #define VM_MMIO_SLOT_MIN 3
+/**
+ * The high-memory window, for firmware.
+ *
+ * A PC with 4 GiB of RAM does not have 4 GiB contiguous from address 0: the
+ * firmware, the MMIO apertures and the PCI windows sit just below 4 GiB, so the
+ * usable RAM continues *above* 4 GiB. KVM expresses that as a second region,
+ * because one slot cannot describe a gap.
+ *
+ * OVMF's PEI phase does not merely tolerate this -- it relies on it. After
+ * TemporaryRamMigration the DXE core runs from a buffer it allocates above
+ * 4 GiB, so a machine with no memory there either executes zeroes (the symptom
+ * seen on 2026-12-05: a fetch at 0x10090fef2) or, worse, silently aliases.
+ *
+ * This window is RAM, not a mirror: writes stay, and the E820 map advertises it
+ * so a guest that does not probe for it still finds it.
+ */
+#define VM_HIGH_RAM_SLOT 7
+#define VM_HIGH_RAM_SIZE (64u * 1024u * 1024u)   /* 64 MiB above 4 GiB     */
 
 struct vm {
 	struct kvm_system kvm;
 	struct kvm_vm kvmvm;
 	struct kvm_vcpu vcpu;
 
-	void *ram;             /* host pointer to the 64 KiB guest RAM        */
+	void *ram;             /* host pointer to the low guest RAM           */
 	size_t ram_size;
+	/*
+	 * RAM above 4 GiB. Separate from `ram` because a memory slot describes
+	 * one contiguous range and the low RAM ends at the 4 GiB boundary, not
+	 * at the end of RAM. See VM_HIGH_RAM_SIZE.
+	 */
+	void *high_ram;
+	size_t high_ram_size;
 
 	struct device_ops *devs[VM_MAX_DEVICES];
 	void *dev_data[VM_MAX_DEVICES];

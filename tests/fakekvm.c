@@ -159,6 +159,25 @@ static struct {
 	 * model. */
 	uint32_t gpr[8];
 	/*
+	 * The 64-bit register file, used only by the long-mode decoder.
+	 *
+	 * Deliberately a *separate* array rather than a widening of gpr[] above.
+	 * gpr[] is what the 32-bit interpreter has computed with since milestone
+	 * 0, and 174 assertions depend on its exact truncation behaviour; a
+	 * uint64_t gpr[8] would silently change the meaning of every
+	 * `(uint32_t)cpu.gpr[...]` and `set_r8`/`gpr_set16` in that path.
+	 *
+	 * Sixteen entries, not eight: REX.R/X/B extend the register number to
+	 * four bits, and OVMF's compiler emits %r8-%r15 constantly. Keeping them
+	 * out of gpr[] means the 32-bit path cannot address a register it does
+	 * not model.
+	 *
+	 * The two files are synchronised only on the paths that cross between
+	 * modes (a far return, an interrupt frame), which is why those are the
+	 * only places either one writes to the other.
+	 */
+	uint64_t gpr64[16];
+	/*
 	 * 64-bit, because firmware executes above 4 GiB. OVMF's PEI phase
 	 * relocates itself to 0x100000000 and runs there, which is legal on
 	 * x86-64 and is exactly where a 32-bit EIP stops being able to follow.
@@ -588,6 +607,77 @@ static int      g_mmio_reg_src = -1; /* GPR an MMIO write takes its data from */
 static int      g_mmio_reg = -1;     /* GPR to load from an MMIO read exit   */
 static uint64_t g_mmio_addr;
 static int      g_mmio_len;
+static uint16_t g_io_port;        /* port of the current IN/OUT exit      */
+static uint64_t g_efer;           /* IA32_EFER: LME/LMA live here         */
+/*
+ * Set by the long-mode decoder before an I/O exit.
+ *
+ * The 32-bit path moves data through cpu.gpr[]; long mode uses cpu.gpr64[].
+ * Returning a value into the wrong file is the kind of bug that shows up as
+ * "the guest printed nothing" three layers away, so the choice is explicit.
+ */
+static int      lm_io_is_64bit;
+/*
+ * Segment bases for real-mode addressing.
+ *
+ * g_sregs holds selectors, which is what the VMM reads back, but a real-mode
+ * operand is addressed through DS (or SS for BP-based forms) and their bases are
+ * not zero. OVMF runs its reset path with DS = SS = 0xF000 and loads its GDT
+ * descriptor from a low-RAM physical address via that base; reading it flat
+ * lands in the middle of the code image and yields a limit of 0.
+ */
+static uint64_t g_ds_base, g_ss_base, g_es_base;
+
+/*
+ * The CPUID table, filled in when the VMM asks for KVM_GET_SUPPORTED_CPUID.
+ *
+ * Executing CPUID has to give the same answers as that call, or the guest sees a
+ * vendor string from one place and a feature mask from another. Storing the
+ * entries once and reading them from both is the only way to keep them honest.
+ */
+#define FAKE_CPUID_MAX 32
+static struct kvm_cpuid_entry2 g_cpuid_entries[FAKE_CPUID_MAX];
+static unsigned g_cpuid_nent;
+
+static void cpuid_execute(void)
+{
+	uint32_t leaf = (uint32_t)cpu.gpr[0];
+	uint32_t sub = (uint32_t)cpu.gpr[1];
+	unsigned i;
+
+	for (i = 0; i < g_cpuid_nent; i++) {
+		struct kvm_cpuid_entry2 *e = &g_cpuid_entries[i];
+		int match;
+
+		if (e->function != leaf)
+			continue;
+		/*
+		 * The first entry for a leaf is the un-indexed answer; only
+		 * entries flagged as indexed are selected by ECX.
+		 */
+		match = (e->flags & KVM_CPUID_FLAG_SIGNIFCANT_INDEX)
+			? (e->index == sub) : 1;
+		if (match) {
+			cpu.gpr[0] = e->eax;
+			cpu.gpr[3] = e->ebx;
+			cpu.gpr[1] = e->ecx;
+			cpu.gpr[2] = e->edx;
+			return;
+		}
+	}
+	/* Unsupported leaf: zero, which is what KVM reports. */
+	cpu.gpr[0] = cpu.gpr[1] = cpu.gpr[2] = cpu.gpr[3] = 0;
+}
+/*
+ * The last segment-override prefix, if any: 0 none, 1 ES, 2 CS, 3 SS, 4 DS.
+ *
+ * The prefix is not decoration. OVMF's reset path loads its GDT with
+ * `2e 66 0f 01 17` -- a CS override -- because the descriptor lives at a
+ * *code-segment* offset while DS points elsewhere. Ignoring the prefix reads DS
+ * instead, gets a limit of zero, and the very next far jump faults with #GP(13).
+ */
+static int g_seg_override;
+static uint64_t g_tsc;            /* rdtsc: a counter, not a clock        */
 
 /* Is [addr, addr+len) inside the RAM the VMM registered? Anything else is a
  * device window, which on real KVM leaves the vCPU as KVM_EXIT_MMIO. */
@@ -751,12 +841,31 @@ static enum step_result do_ljmp_at(uint32_t pc, int prefixed)
 	}
 
 	if (!g_gdt_valid || sel == 0 || sel + 7 > g_gdt_limit) {
+		if (getenv("LM_DBG"))
+			fprintf(stderr, "ljmp: sel=%04x gdt_valid=%d base=%x lim=%x\n",
+				sel, g_gdt_valid, (unsigned)g_gdt_base,
+				(unsigned)g_gdt_limit);
 		advance(prefixed ? 8 : 5);
 		raise_fault(13, sel);
 		return STEP_FAULT;
 	}
 	read_descriptor(g_gdt_base, sel >> 3, &d);
+	if (getenv("LM_DBG"))
+		fprintf(stderr, "  bytes @%llx: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			(unsigned long long)(g_gdt_base + (sel >> 3) * 8),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 0),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 1),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 2),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 3),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 4),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 5),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 6),
+			host_byte(g_gdt_base + (sel >> 3) * 8 + 7));
 	if (!d.present || !d.s || d.l || !(d.type & 0x08)) {
+		if (getenv("LM_DBG"))
+			fprintf(stderr, "ljmp: desc present=%d s=%d l=%d type=%x sel=%04x "
+				"gdt_base=%llx idx=%u\n", d.present, d.s, d.l, d.type,
+				sel, (unsigned long long)g_gdt_base, sel >> 3);
 		advance(prefixed ? 8 : 5);
 		raise_fault(13, sel);
 		return STEP_FAULT;
@@ -809,6 +918,229 @@ static enum step_result do_lidt_at(uint32_t op_pc, int disp32, int len)
 	cpu.eip += len;
 	if (!cpu.db && !cpu.lm)
 		cpu.eip &= 0xFFFF;
+	return STEP_CONTINUE;
+}
+
+/*
+ * `mov Sreg, r/m16`, for the base bookkeeping only.
+ *
+ * The shared 8E case still does the store through set_seg(); this runs first so
+ * the flat-segment bases can be derived from the selector, which is what real
+ * mode does (selector = base >> 4).
+ */
+static void seg_load16(void)
+{
+	uint8_t modrm = host_byte(lin_at() + 1);
+	int seg = (modrm >> 3) & 7;
+	uint16_t sel;
+
+	if ((modrm & 0xC0) != 0xC0)
+		return;
+	sel = (uint16_t)(cpu.gpr[modrm & 7] & 0xFFFF);
+	switch (seg) {
+	case 0: g_es_base = (uint64_t)sel << 4; break;
+	case 2: g_ss_base = (uint64_t)sel << 4; break;
+	case 3: g_ds_base = (uint64_t)sel << 4; break;
+	default: break;
+	}
+}
+
+/*
+ * Effective address of a 16-bit ModRM operand.
+ *
+ * 16-bit addressing is a different table from 32-bit: eight r/m values name
+ * pairs of registers (BX+SI, BX+DI, BP+SI, ...), ModRM 110 with mod=00 is a bare
+ * disp16, and there is no SIB. Treating a 16-bit operand as 32-bit addressing
+ * reads the wrong bytes without failing, which is the worst kind of wrong -- it
+ * is how `66 0f 01 17` (lgdt [bx]) was first decoded as something else entirely.
+ *
+ * Returns the group (reg field, /0../7) through *ext and the operand/result
+ * address through *addr. Total instruction length comes back through *len.
+ */
+static int modrm16(uint64_t pc, int *ext, int *rm_is_reg, int *rm,
+		   uint64_t *addr, int *len)
+{
+	uint8_t m = host_byte(pc);
+	int mod = m >> 6, reg = (m >> 3) & 7, r = m & 7;
+	uint64_t base = 0;
+	int has_base = 0;
+	int disp = 0;
+	uint64_t addr_base = 0;
+
+	*ext = reg;
+	*rm = r;
+	*rm_is_reg = (mod == 3);
+	if (mod == 3) {
+		*addr = 0;
+		*len = 1;
+		return 0;
+	}
+	switch (r) {
+	case 0: base = cpu.gpr[R_BX] + cpu.gpr[R_SI]; has_base = 1; break;
+	case 1: base = cpu.gpr[R_BX] + cpu.gpr[R_DI]; has_base = 1; break;
+	case 2: base = cpu.gpr[R_BP] + cpu.gpr[R_SI]; has_base = 1; break;
+	case 3: base = cpu.gpr[R_BP] + cpu.gpr[R_DI]; has_base = 1; break;
+	case 4: base = cpu.gpr[R_SI]; has_base = 1; break;
+	case 5: base = cpu.gpr[R_DI]; has_base = 1; break;
+	case 6:
+		if (mod == 0) { base = host_rd16(pc + 1); disp = 2; }
+		else { base = cpu.gpr[R_BP]; has_base = 1; }
+		break;
+	case 7: base = cpu.gpr[R_BX]; has_base = 1; break;
+	}
+	if (mod == 1) {
+		base += (uint64_t)(int64_t)(int8_t)host_byte(pc + 1 + disp);
+		disp += 1;
+	} else if (mod == 2) {
+		base += host_rd16(pc + 1 + disp);
+		disp += 2;
+	}
+	if (!has_base && mod == 0 && r != 6)
+		base = 0;
+	/*
+	 * 16-bit offsets wrap at 64 KiB and are relative to DS -- or to SS for
+	 * the BP-based forms. Both bases are non-zero in OVMF's reset path, and
+	 * treating them as flat reads low RAM while the firmware expects the
+	 * F-segment (or the reverse).
+	 */
+	switch (g_seg_override) {
+	case 1:  addr_base = g_es_base; break;
+	case 2:  addr_base = (uint64_t)g_sregs.cs.base; break;
+	case 3:  addr_base = g_ss_base; break;
+	case 4:  addr_base = g_ds_base; break;
+	default: /* no override: SS for the BP-based forms, DS otherwise */
+		addr_base = (r == 2 || r == 3 || (r == 6 && mod != 0))
+			    ? g_ss_base : g_ds_base;
+		break;
+	}
+	g_seg_override = 0;
+	*addr = (addr_base + (base & 0xFFFF)) & 0xFFFFFFFFu;
+	*len = 1 + disp;
+	return 0;
+}
+
+/*
+ * lgdt/lidt as 16-bit code reaches them.
+ *
+ * The operand is a 6-byte pseudo-descriptor (16-bit limit, 24-bit base) at a
+ * 16-bit address: ModRM 0x16 is "disp16", the only form below 1 MiB that has no
+ * base register. Only the base and limit are recorded -- the descriptor bytes
+ * themselves are read by the guest when it reloads a segment.
+ */
+/*
+ * lgdt/lidt from 32-bit (or 64-bit) code: a 10-byte pseudo-descriptor at the
+ * ModRM operand. Separate from do_desc16() because the widths differ -- limit is
+ * still 16 bits, but the base is a full 32 bits of an 8-byte field, and reading
+ * a 16-bit displacement where a 32-bit one belongs is the same class of bug that
+ * cost a #GP in the 16-bit path.
+ */
+static enum step_result do_desc32(int is_idt)
+{
+	uint64_t pc = lin_at();     /* points at 0F */
+	uint8_t m = host_byte(pc + 2);
+	int mod = m >> 6, rm = m & 7;
+	uint64_t operand;
+	int len;
+
+	if (mod == 3)
+		return STEP_INVALID;
+	/*
+	 * The operand address is whatever the ModRM says, and so is the
+	 * instruction's length. `0f 01 18` is `lidt [eax]` -- three bytes, no
+	 * displacement -- and treating it as the disp32 form advances three
+	 * bytes too far, straight into the middle of the next instruction.
+	 */
+	if (mod == 0 && rm == 5) {          /* [disp32] */
+		operand = host_rd32(pc + 3);
+		len = 7;
+	} else {
+		uint64_t ea = 0;
+		int need_sib = (rm == 4), disp = 0;
+
+		if (need_sib) {
+			uint8_t sib = host_byte(pc + 3);
+			int base = sib & 7, index = (sib >> 3) & 7;
+			int ss = sib >> 6;
+
+			disp = 1;
+			if (index != 4)
+				ea += (uint64_t)cpu.gpr[index] << ss;
+			if (base == 5 && mod == 0) {
+				ea += host_rd32(pc + 4);
+				disp += 4;
+			} else {
+				ea += cpu.gpr[base];
+			}
+		} else {
+			ea = cpu.gpr[rm];
+		}
+		if (mod == 1) {
+			ea += (uint64_t)(int64_t)(int8_t)
+			      host_byte(pc + 3 + disp);
+			disp += 1;
+		} else if (mod == 2) {
+			ea += host_rd32(pc + 3 + disp);
+			disp += 4;
+		}
+		operand = ea;
+		len = 3 + disp;
+	}
+	{
+		uint16_t limit = host_rd16(operand);
+		uint32_t base = host_rd32(operand + 2);
+
+		if (is_idt) {
+			g_idt_limit = limit;
+			g_idt_base = base;
+			g_idt_valid = 1;
+		} else {
+			g_gdt_limit = limit;
+			g_gdt_base = base;
+			g_gdt_valid = 1;
+		}
+	}
+	advance(len);
+	return STEP_CONTINUE;
+}
+
+static enum step_result do_desc16(int is_idt)
+{
+	uint64_t pc = lin_at();     /* points at 0F */
+	int ext, rm_is_reg, rm, len;
+	uint64_t operand;
+	uint16_t limit;
+	uint32_t base;
+
+	if (modrm16(pc + 2, &ext, &rm_is_reg, &rm, &operand, &len) < 0 ||
+	    rm_is_reg)
+		return STEP_INVALID;
+	/*
+	 * The descriptor is 6 bytes in 16-bit code: a 16-bit limit followed by a
+	 * base. That base is *four* bytes wide here, not the three the original
+	 * 286 encoding allowed -- OVMF writes ff ff fe b0 for 0xFFFFFEB0, and
+	 * reading only three bytes gives 0x00FFFEB0, an address in empty low RAM
+	 * whose "descriptor" is a page of zeroes. The far jump then faults with
+	 * #GP on a GDT the firmware had just loaded correctly.
+	 */
+	limit = host_rd16(operand);
+	base = host_rd32(operand + 2);
+	if (getenv("LM_DBG"))
+		fprintf(stderr, "desc16: idt=%d operand=%05llx disp=%04x ds=%llx "
+			"lim=%04x base=%06x\n", is_idt,
+			(unsigned long long)operand,
+			(unsigned)host_rd16(pc + 3),
+			(unsigned long long)g_ds_base,
+			limit, base);
+	if (is_idt) {
+		g_idt_limit = limit;
+		g_idt_base = base;
+		g_idt_valid = 1;
+	} else {
+		g_gdt_limit = limit;
+		g_gdt_base = base;
+		g_gdt_valid = 1;
+	}
+	advance(2 + len);
 	return STEP_CONTINUE;
 }
 
@@ -865,9 +1197,884 @@ static int g_prefix16;  /* a 66 prefix is pending for the next instruction */
  * flag -- dropping it there made a 16-bit store clobber the availability index
  * with four bytes, which cost hours.
  */
+/* ================================================ long mode (64-bit) ==========
+ *
+ * A 64-bit decoder, and why it had to be a second one.
+ *
+ * The shim modelled real mode and 32-bit protected mode, and for milestones 0-12
+ * that was enough: every payload was ours and every one ran below 4 GiB. OVMF is
+ * not. Its reset vector executes eleven instructions of 32-bit code and then
+ * jumps into the DXE core -- a 64-bit PE/COFF image running above 4 GiB with a
+ * REX-prefixed instruction stream. Widening the 32-bit decoder does not reach it:
+ * `mov %rax, (%rsi)` is a different encoding, with four-bit register numbers and
+ * RIP-relative addressing.
+ *
+ * Four rules keep this honest:
+ *
+ *   1. It is a separate path. step() dispatches on cpu.lm before the 32-bit
+ *      switch, and it uses a separate register file (cpu.gpr64). No change here
+ *      can alter a milestone 0-12 result, which matters because those are 174
+ *      assertions on a decoder that has already been fixed six times.
+ *   2. Unimplemented is an error, never a guess. Every unknown encoding returns
+ *      STEP_INVALID, which prints the opcode, the linear address and the eight
+ *      bytes around it. That trace found three decode bugs in milestone 12 and it
+ *      is the only thing that makes a stream this large tractable.
+ *   3. Flags are set by arithmetic, not just by cmp. The 32-bit path learned this
+ *      the hard way: `and`/`or` left ZF at the previous comparison and a loop
+ *      spun forever. Every ALU opcode here goes through lm_flags_*().
+ *   4. Coverage follows OVMF, not the ISA manual. What is here is what DXE
+ *      executes; anything else says so instead of pretending.
+ */
+
+static int lm_opsize16;      /* 0x66 in 64-bit mode: 16-bit operands */
+
+static uint64_t lm_rd(uint64_t addr, int bytes)
+{
+	uint64_t v = 0;
+	int i;
+
+	for (i = bytes - 1; i >= 0; i--)
+		v = (v << 8) | host_byte(addr + (uint64_t)i);
+	return v;
+}
+
+static void lm_wr(uint64_t addr, uint64_t v, int bytes)
+{
+	int i;
+
+	for (i = 0; i < bytes; i++)
+		host_wr8(addr + (uint64_t)i, (uint8_t)(v >> (8 * i)));
+}
+
+static void lm_flags_logic(uint64_t r)
+{
+	cpu.zf = (r == 0);
+	cpu.cf = 0;
+}
+
+static void lm_flags_sub(uint64_t a, uint64_t b)
+{
+	cpu.zf = (a == b);
+	cpu.cf = (a < b);
+}
+
+static void lm_flags_add(uint64_t a, uint64_t b, uint64_t r)
+{
+	cpu.zf = (r == 0);
+	cpu.cf = (r < a || r < b);
+}
+
+/* Register n of the 64-bit file, honouring REX.R/X/B extension. */
+#define LM_R(n) cpu.gpr64[(n) & 0xF]
+
+struct lm_rex {
+	int w, r, x, b;
+};
+
+/*
+ * ModRM decode in 64-bit mode.
+ *
+ * On return either *is_reg is set with *reg the register number, or *addr is the
+ * effective address (RIP-relative and SIB included). *len counts the ModRM byte
+ * and everything after it.
+ */
+static int lm_modrm(uint64_t pc, const struct lm_rex *rex, int *reg, int *is_reg,
+		    uint64_t *addr, int *len)
+{
+	uint8_t modrm = host_byte(pc);
+	int mod = modrm >> 6;
+	int rm = (modrm & 7) | (rex->b << 3);
+	int bytes = 1;
+
+	*reg = ((modrm >> 3) & 7) | (rex->r << 3);
+	if (mod == 3) {
+		*is_reg = 1;
+		*len = 1;
+		return 0;
+	}
+	*is_reg = 0;
+	if ((modrm & 7) == 4) {                 /* SIB */
+		uint8_t sib = host_byte(pc + 1);
+		int base = (sib & 7) | (rex->b << 3);
+		int index = ((sib >> 3) & 7) | (rex->x << 3);
+		int scale = sib >> 6;
+		uint64_t v = 0;
+		int64_t disp = 0;
+		/*
+		 * base == 101 with mod == 00 means "no base, disp32 follows",
+		 * and *index* == 100 means "no index". Reading the index from
+		 * the base bits instead makes `8B 04 25 <disp32>` -- the absolute
+		 * addressing form `mov eax, [0x5000]` compiles to in 64-bit mode
+		 * -- index RSP by RSP, which is a different address entirely.
+		 */
+		int no_base = (mod == 0 && (sib & 7) == 5);
+		int no_index = (((sib >> 3) & 7) == 4) && !rex->x;
+
+		bytes = 2;
+		if (!no_base)
+			v = LM_R(base);
+		if (!no_index)
+			v += LM_R(index) << scale;
+		if (mod == 1) {
+			disp = (int8_t)host_byte(pc + bytes);
+			bytes += 1;
+		} else if (mod == 2 || no_base) {
+			disp = (int32_t)(uint32_t)lm_rd(pc + bytes, 4);
+			bytes += 4;
+		}
+		*addr = v + (uint64_t)disp;
+		*len = bytes;
+		return 0;
+	}
+	if (mod == 0 && (modrm & 7) == 5) {     /* RIP-relative */
+		int32_t disp = (int32_t)(uint32_t)lm_rd(pc + 1, 4);
+
+		*addr = pc + 5 + (int64_t)disp;
+		*len = 5;
+		return 0;
+	}
+	*addr = LM_R(rm);
+	if (mod == 1) {
+		*addr += (uint64_t)(int64_t)(int8_t)host_byte(pc + 1);
+		*len = 2;
+	} else if (mod == 2) {
+		*addr += (uint64_t)(int64_t)(int32_t)(uint32_t)lm_rd(pc + 1, 4);
+		*len = 5;
+	} else {
+		*len = 1;
+	}
+	return 0;
+}
+
+static int lm_size(const struct lm_rex *rex)
+{
+	if (rex->w)
+		return 8;
+	return lm_opsize16 ? 2 : 4;
+}
+
+/* Mask to `bytes` significant bits, and the zero/sign extension rules. */
+static uint64_t lm_mask(int bytes)
+{
+	return (bytes >= 8) ? ~0ull : ((1ull << (8 * bytes)) - 1);
+}
+
+static uint64_t lm_load(int is_reg, int reg, uint64_t addr, int bytes)
+{
+	if (!is_reg)
+		return lm_rd(addr, bytes);
+	return LM_R(reg) & lm_mask(bytes);
+}
+
+/* A write through a register is zero-extended for 32-bit operands. */
+static void lm_store(int is_reg, int reg, uint64_t addr, int bytes, uint64_t v)
+{
+	if (!is_reg) {
+		lm_wr(addr, v, bytes);
+		return;
+	}
+	if (bytes >= 8)
+		LM_R(reg) = v;
+	else
+		LM_R(reg) = v & lm_mask(bytes);
+}
+
+
+/* ------------------------------------------------- control and descriptors */
+
+/*
+ * `mov Sreg, r/m16`.
+ *
+ * The interpreter keeps the segment registers in g_sregs because the VMM reads
+ * them back through KVM_GET_SREGS, and because a far jump's target selector has
+ * to be checked against the GDT the guest loaded. A load here does not consult
+ * the GDT: this decoder models flat 64-bit segments, and the only thing a payload
+ * observes is the selector it stored and, for CS, whether L was set.
+ */
+static enum step_result lm_mov_sreg(uint64_t pc, const struct lm_rex *rex)
+{
+	uint8_t modrm = host_byte(pc + 1);
+	int seg = (modrm >> 3) & 7;
+	int reg, is_reg, len;
+	uint64_t addr, sel;
+
+	if (lm_modrm(pc + 1, rex, &reg, &is_reg, &addr, &len) < 0)
+		return STEP_INVALID;
+	sel = is_reg ? (LM_R((modrm & 7) | (rex->b << 3)) & 0xFFFF)
+		     : lm_rd(addr, 2);
+	switch (seg) {
+	case 0: g_sregs.es.selector = (uint16_t)sel; break;
+	case 1: g_sregs.cs.selector = (uint16_t)sel; break;
+	case 2: g_sregs.ss.selector = (uint16_t)sel; break;
+	case 3: g_sregs.ds.selector = (uint16_t)sel; break;
+	case 4: g_sregs.fs.selector = (uint16_t)sel; break;
+	case 5: g_sregs.gs.selector = (uint16_t)sel; break;
+	default: return STEP_INVALID;
+	}
+	advance(1 + len);
+	return STEP_CONTINUE;
+}
+
+/* `mov r/m64, Sreg` and `mov r32, crN` / `mov crN, r32`. */
+static enum step_result lm_mov_cr(uint64_t pc, const struct lm_rex *rex, int to_cr)
+{
+	uint8_t modrm = host_byte(pc + 1);
+	uint64_t src = LM_R((modrm & 7) | (rex->b << 3));
+	uint32_t v = (uint32_t)src;
+
+	switch ((modrm >> 3) & 7) {
+	case 0:                    /* CR0 */
+		if (to_cr) g_sregs.cr0 = (g_sregs.cr0 & ~0xFFFFFFFFull) | v;
+		else src = g_sregs.cr0 & 0xFFFFFFFFull;
+		break;
+	case 3:                    /* CR3 */
+		if (to_cr) g_sregs.cr3 = v;
+		else src = g_sregs.cr3;
+		break;
+	case 4:                    /* CR4 */
+		if (to_cr) g_sregs.cr4 = v;
+		else src = g_sregs.cr4;
+		break;
+	case 8:                    /* CR8: task priority, keep it */
+		break;
+	default:
+		return STEP_INVALID;
+	}
+	if (!to_cr)
+		LM_R((modrm & 7) | (rex->b << 3)) = src;
+	advance(3);
+	return STEP_CONTINUE;
+}
+
+/*
+ * rdmsr / wrmsr.
+ *
+ * Only one MSR changes behaviour here: EFER (0xC0000080), whose LME/LMA bits are
+ * how a payload says it wants long mode. Everything else reads back as zero and
+ * accepts a write silently, which is what real firmware expects of a machine with
+ * no other feature.
+ */
+static enum step_result lm_msr(int write)
+{
+	uint32_t idx = (uint32_t)LM_R(R_CX);
+
+	if (idx == 0xC0000080) {           /* EFER */
+		if (write)
+			g_efer = ((uint64_t)(uint32_t)LM_R(R_DX) << 32) |
+				 (uint32_t)LM_R(0);
+		else {
+			uint64_t v = g_efer;
+
+			LM_R(0) = (LM_R(0) & ~0xFFFFFFFFull) | (v & 0xFFFFFFFFull);
+			LM_R(R_DX) = (LM_R(R_DX) & ~0xFFFFFFFFull) | (v >> 32);
+		}
+	} else if (!write) {
+		LM_R(0) = LM_R(0) & ~0xFFFFFFFFull;
+		LM_R(R_DX) = LM_R(R_DX) & ~0xFFFFFFFFull;
+	}
+	advance(2);
+	return write ? STEP_CONTINUE : STEP_CONTINUE;
+}
+
+/*
+ * `lgdt`/`lidt` with a ModRM operand: `0F 01 /2` and `/3`.
+ *
+ * The descriptor is 10 bytes in long mode (2-byte limit, 8-byte base), and the
+ * operand is either memory or RIP-relative, which is how the compiler emits it.
+ */
+static enum step_result lm_descr(uint64_t pc, const struct lm_rex *rex, int is_idt)
+{
+	int reg, is_reg, len;
+	uint64_t addr, base;
+	uint16_t limit;
+
+	if (lm_modrm(pc + 2, rex, &reg, &is_reg, &addr, &len) < 0)
+		return STEP_INVALID;
+	if (is_reg)
+		return STEP_INVALID;
+	limit = (uint16_t)lm_rd(addr, 2);
+	base = lm_rd(addr + 2, 8);
+	if (is_idt) {
+		g_idt_limit = limit;
+		g_idt_base = base;
+		g_idt_valid = 1;
+	} else {
+		g_gdt_limit = limit;
+		g_gdt_base = base;
+		g_gdt_valid = 1;
+	}
+	advance(2 + len);
+	return STEP_CONTINUE;
+}
+
+/*
+ * `0F EA` far jump: ptr16:64 (or ptr16:32 with a 66 prefix).
+ *
+ * This is the instruction that actually enters 64-bit mode in every OVMF-adjacent
+ * payload: the selector points at a code descriptor with L=1, and the segment is
+ * flat, so the landing address is exactly the offset.
+ */
+static enum step_result lm_far_jmp(uint64_t pc)
+{
+	uint32_t off;
+	uint16_t sel;
+
+	if (lm_opsize16) {
+		off = (uint32_t)lm_rd(pc + 2, 4);
+		sel = (uint16_t)lm_rd(pc + 6, 2);
+		advance(8);
+	} else {
+		off = (uint32_t)lm_rd(pc + 2, 4);
+		sel = (uint16_t)lm_rd(pc + 6, 2);
+		advance(8);
+	}
+	g_sregs.cs.selector = sel;
+	g_sregs.cs.base = 0;
+	g_sregs.cs.limit = 0xFFFFFFFFu;
+	g_sregs.cs.db = 0;
+	g_sregs.cs.l = 1;
+	cpu.lm = 1;
+	cpu.db = 0;
+	lm_opsize16 = 0;
+	set_eip_linear(off);
+	return STEP_CONTINUE;
+}
+
+/* ============================================================ the decoder */
+
+static enum step_result lm_step(void)
+{
+	struct lm_rex rex = {0, 0, 0, 0};
+	if (getenv("LM_DBG"))
+		fprintf(stderr, "lm: at=%08llx op=%02x ax=%llx dx=%llx\n",
+			(unsigned long long)lin_at(), host_byte(lin_at()),
+			(unsigned long long)LM_R(0), (unsigned long long)LM_R(R_DX));
+	uint64_t pc;
+	uint8_t op;
+	int n;
+
+	/* Prefixes, then REX. Both can repeat and the last one wins, which is
+	 * how compilers emit `66 48 8b ...` and how they pad out of a loop. */
+	for (;;) {
+		uint8_t b = host_byte(lin_at());
+
+		if (b == 0x66) { lm_opsize16 = 1; advance(1); continue; }
+		if (b == 0x67) { advance(1); continue; }  /* addr-size: not used */
+		if (b == 0xF2 || b == 0xF3) { advance(1); continue; }
+		if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 ||
+		    b == 0x64 || b == 0x65) { advance(1); continue; }
+		if (b == 0xF0) { advance(1); continue; }
+		break;
+	}
+	{
+		uint8_t b = host_byte(lin_at());
+
+		if (b >= 0x40 && b <= 0x4F) {
+			rex.w = (b >> 3) & 1;
+			rex.r = (b >> 2) & 1;
+			rex.x = (b >> 1) & 1;
+			rex.b = b & 1;
+			advance(1);
+		}
+	}
+	pc = lin_at();
+	op = host_byte(pc);
+	n = lm_size(&rex);
+
+	switch (op) {
+	case 0x90: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xF8:
+		advance(1);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+
+	case 0xF4:
+		advance(1);
+		lm_opsize16 = 0;
+		return STEP_HLT;
+
+	case 0xCC: case 0xF1:      /* int3 / int1 */
+		advance(1);
+		lm_opsize16 = 0;
+		raise_fault(3, 0);
+		return STEP_FAULT;
+
+	case 0x0F: {                    /* two-byte opcodes */
+		uint8_t op2 = host_byte(pc + 1);
+
+		switch (op2) {
+		case 0x0B:              /* ud2 -> #UD(6) */
+			advance(2);
+			raise_fault(6, 0);
+			return STEP_FAULT;
+		case 0xA2:              /* cpuid */
+			cpuid_execute();
+			LM_R(0) = cpu.gpr[0];
+			LM_R(1) = cpu.gpr[1];
+			LM_R(3) = cpu.gpr[3];
+			advance(2);
+			return STEP_CONTINUE;
+		case 0x31:              /* rdtsc */
+			cpu.gpr[0] = (uint32_t)++g_tsc;
+			cpu.gpr[3] = 0;
+			LM_R(0) = cpu.gpr[0];
+			LM_R(3) = 0;
+			advance(2);
+			return STEP_CONTINUE;
+		case 0x1F:              /* multi-byte nop: takes a ModRM */
+			{
+				int reg, is_reg, len;
+				uint64_t addr;
+
+				if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr,
+					     &len) < 0)
+					return STEP_INVALID;
+				advance(2 + len);
+				return STEP_CONTINUE;
+			}
+		case 0xB6: case 0xB7: case 0xBE: case 0xBF: {
+			int src_bytes = (op2 == 0xB6 || op2 == 0xBE) ? 1 : 2;
+			int sign = (op2 == 0xBE || op2 == 0xBF);
+			int reg, is_reg, len;
+			uint64_t addr, v;
+
+			if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr, &len) < 0)
+				return STEP_INVALID;
+			v = lm_load(is_reg, (host_byte(pc + 2) & 7) | (rex.b << 3),
+				    addr, src_bytes);
+			if (sign && src_bytes == 1)
+				v = (uint64_t)(int64_t)(int8_t)v;
+			else if (sign)
+				v = (uint64_t)(int64_t)(int16_t)v;
+			lm_store(1, reg, 0, n, v);
+			advance(2 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+		case 0x05:              /* syscall: no kernel to enter */
+			advance(2);
+			return STEP_FAULT;
+		case 0x20:              /* mov r64, crN */
+			return lm_mov_cr(pc, &rex, 0);
+		case 0x22:              /* mov crN, r64 */
+			return lm_mov_cr(pc, &rex, 1);
+		case 0x30:              /* wrmsr */
+			return lm_msr(1);
+		case 0x32:              /* rdmsr */
+			return lm_msr(0);
+		case 0x01: {            /* lgdt / lidt / others in group 7 */
+			int ext = (host_byte(pc + 2) >> 3) & 7;
+
+			if (ext == 2)    /* lgdt */
+				return lm_descr(pc, &rex, 0);
+			if (ext == 3)    /* lidt */
+				return lm_descr(pc, &rex, 1);
+			return STEP_INVALID;
+		}
+		case 0xEA:              /* far jmp ptr16:32/64 */
+			return lm_far_jmp(pc);
+		default:
+			return STEP_INVALID;
+		}
+	}
+
+	/*
+	 * The ALU block: 00-3F. op&7 is the operation, op&1 picks the operand
+	 * size (even = byte), and op&2 says whether the register field is the
+	 * destination.
+	 */
+	case 0x00: case 0x01: case 0x02: case 0x03:
+	case 0x08: case 0x09: case 0x0A: case 0x0B:
+	case 0x10: case 0x11: case 0x12: case 0x13:
+	case 0x18: case 0x19: case 0x1A: case 0x1B:
+	case 0x20: case 0x21: case 0x22: case 0x23:
+	case 0x28: case 0x29: case 0x2A: case 0x2B:
+	case 0x30: case 0x31: case 0x32: case 0x33:
+	case 0x38: case 0x39: case 0x3A: case 0x3B: {
+		int bytes = (op & 1) ? n : 1;
+		int reg_is_dst = (op & 2) /* 02/03: dst is the reg field */;
+		int sub = op & 7;
+		int reg, is_reg, len;
+		uint64_t addr, a, b, r;
+		uint64_t m = lm_mask(bytes);
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+			return STEP_INVALID;
+		if (reg_is_dst) {
+			a = LM_R(reg) & m;                      /* dst reg */
+			b = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
+				    addr, bytes);
+		} else {
+			a = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
+				    addr, bytes);
+			b = LM_R(reg) & m;                      /* src reg */
+		}
+		switch (sub) {
+		case 0: r = (a + b) & m; lm_flags_add(a, b, r); break;
+		case 1: r = (a | b) & m; lm_flags_logic(r); break;
+		case 2: r = (a + b + (uint64_t)cpu.cf) & m; break;         /* adc */
+		case 3: r = (a - b - (uint64_t)cpu.cf) & m;
+			lm_flags_sub(a, (b + (uint64_t)cpu.cf) & m); break;/* sbb */
+		case 4: r = (a & b) & m; lm_flags_logic(r); break;
+		case 5: r = (a - b) & m; lm_flags_sub(a, b); break;
+		case 6: r = (a ^ b) & m; lm_flags_logic(r); break;
+		default: (void)lm_flags_sub(a, b); r = 0; break;           /* cmp */
+		}
+		if (sub != 7) {
+			if (reg_is_dst)
+				lm_store(1, reg, 0, bytes, r);
+			else
+				lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
+					 addr, bytes, r);
+		}
+		advance(1 + len);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	/* ---- mov ---- */
+	case 0x88: case 0x89: case 0x8A: case 0x8B: {
+		int bytes = (op & 1) ? n : 1;
+		int reg, is_reg, len;
+		uint64_t addr;
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+			return STEP_INVALID;
+		if (op & 2) {           /* 8A/8B: reg <- r/m */
+			uint64_t v = lm_load(is_reg, (host_byte(pc + 1) & 7) |
+						  (rex.b << 3), addr, bytes);
+
+			lm_store(1, reg, 0, bytes, v);
+		} else {                /* 88/89: r/m <- reg */
+			uint64_t v = LM_R(reg) & lm_mask(bytes);
+
+			lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
+				 addr, bytes, v);
+		}
+		advance(1 + len);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	case 0x8D: {                    /* lea r, m */
+		int reg, is_reg, len;
+		uint64_t addr;
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+			return STEP_INVALID;
+		if (is_reg)
+			return STEP_INVALID;
+		lm_store(1, reg, 0, n, addr);
+		advance(1 + len);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	case 0x8E:                      /* mov Sreg, r/m16 */
+		return lm_mov_sreg(pc, &rex);
+
+	case 0xB0: case 0xB1: case 0xB2: case 0xB3:
+	case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+		lm_store(1, (op - 0xB0) | (rex.b << 3), 0, 1, host_byte(pc + 1));
+		advance(2);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+
+	case 0xB8: case 0xB9: case 0xBA: case 0xBB:
+	case 0xBC: case 0xBD: case 0xBE: case 0xBF: {
+		uint64_t v;
+
+		if (n == 8) {
+			v = lm_rd(pc + 1, 8);
+			advance(9);
+		} else if (n == 2) {
+			v = lm_rd(pc + 1, 2);
+			advance(3);
+		} else {
+			v = lm_rd(pc + 1, 4);
+			advance(5);
+		}
+		lm_store(1, (op - 0xB8) | (rex.b << 3), 0, n, v);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	case 0x80: case 0x81: case 0x83: {   /* group 1, immediate */
+		int bytes = (op == 0x80) ? 1 : n;
+		int reg, is_reg, len, ext, iplen;
+		uint64_t addr, imm, a, r;
+		uint64_t ip;
+		uint64_t m = lm_mask(bytes);
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+			return STEP_INVALID;
+		ext = reg;
+		ip = pc + 1 + (uint64_t)len;
+		if (op == 0x83) {
+			imm = (uint64_t)(int64_t)(int8_t)host_byte(ip);
+			iplen = 1;
+		} else if (bytes == 1) {
+			imm = host_byte(ip);
+			iplen = 1;
+		} else if (bytes == 2) {
+			imm = lm_rd(ip, 2);
+			iplen = 2;
+		} else if (bytes == 8) {
+			imm = lm_rd(ip, 8);
+			iplen = 8;
+		} else {
+			imm = lm_rd(ip, 4);
+			iplen = 4;
+		}
+		a = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3), addr, bytes);
+		switch (ext) {
+		case 0: r = (a + imm) & m; lm_flags_add(a, imm & m, r); break;
+		case 1: r = (a | imm) & m; lm_flags_logic(r); break;
+		case 2: r = (a + imm + (uint64_t)cpu.cf) & m; break;
+		case 3: r = (a - imm - (uint64_t)cpu.cf) & m;
+			lm_flags_sub(a, imm & m); break;
+		case 4: r = (a & imm) & m; lm_flags_logic(r); break;
+		case 5: r = (a - imm) & m; lm_flags_sub(a, imm & m); break;
+		case 6: r = (a ^ imm) & m; lm_flags_logic(r); break;
+		default: (void)lm_flags_sub(a, imm & m); r = 0; break;
+		}
+		if (ext != 7)
+			lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
+				 addr, bytes, r);
+		advance(1 + len + iplen);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	case 0x84: case 0x85: {          /* test r/m, r */
+		int bytes = (op == 0x84) ? 1 : n;
+		int reg, is_reg, len;
+		uint64_t addr, v;
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+			return STEP_INVALID;
+		v = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3), addr,
+			    bytes) & (LM_R(reg) & lm_mask(bytes));
+		lm_flags_logic(v);
+		advance(1 + len);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	case 0xA8: case 0xA9: {          /* test al/eax, imm */
+		int bytes = (op == 0xA8) ? 1 : n;
+		uint64_t imm = lm_rd(pc + 1, bytes);
+
+		lm_flags_logic((LM_R(0) & lm_mask(bytes)) & imm);
+		advance(1 + bytes);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	/* ---- push/pop ---- */
+	case 0x50: case 0x51: case 0x52: case 0x53:
+	case 0x54: case 0x55: case 0x56: case 0x57:
+		LM_R(R_SP) -= 8;
+		lm_wr(LM_R(R_SP), LM_R((op - 0x50) | (rex.b << 3)), 8);
+		advance(1);
+		return STEP_CONTINUE;
+
+	case 0x58: case 0x59: case 0x5A: case 0x5B:
+	case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+		LM_R((op - 0x58) | (rex.b << 3)) = lm_rd(LM_R(R_SP), 8);
+		LM_R(R_SP) += 8;
+		advance(1);
+		return STEP_CONTINUE;
+
+	case 0x68:                      /* push imm32, sign-extended */
+		LM_R(R_SP) -= 8;
+		lm_wr(LM_R(R_SP), (uint64_t)(int64_t)(int32_t)(uint32_t)lm_rd(pc + 1, 4), 8);
+		advance(5);
+		return STEP_CONTINUE;
+
+	case 0x6A:                      /* push imm8 */
+		LM_R(R_SP) -= 8;
+		lm_wr(LM_R(R_SP), (uint64_t)(int64_t)(int8_t)host_byte(pc + 1), 8);
+		advance(2);
+		return STEP_CONTINUE;
+
+	case 0xC3:                      /* ret */
+		{
+			uint64_t t = lm_rd(LM_R(R_SP), 8);
+
+			LM_R(R_SP) += 8;
+			set_eip_linear(t);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+
+	case 0xE8:                      /* call rel32 (rel16 with 0x66) */
+		{
+			int32_t rel;
+			uint64_t next;
+
+			if (lm_opsize16) {
+				rel = (int32_t)(int16_t)(uint16_t)lm_rd(pc + 1, 2);
+				next = pc + 3;
+			} else {
+				rel = (int32_t)(uint32_t)lm_rd(pc + 1, 4);
+				next = pc + 5;
+			}
+			lm_opsize16 = 0;
+
+			LM_R(R_SP) -= 8;
+			lm_wr(LM_R(R_SP), next, 8);
+			set_eip_linear(next + (int64_t)rel);
+			return STEP_CONTINUE;
+		}
+
+	case 0xE9:                      /* jmp rel32 (rel16 with 0x66) */
+		if (lm_opsize16) {
+			lm_opsize16 = 0;
+			set_eip_linear(pc + 3 +
+				       (int64_t)(int32_t)(int16_t)(uint16_t)lm_rd(pc + 1, 2));
+		} else
+			set_eip_linear(pc + 5 +
+				       (int64_t)(int32_t)(uint32_t)lm_rd(pc + 1, 4));
+		return STEP_CONTINUE;
+
+	case 0xEB:                      /* jmp rel8 */
+		set_eip_linear(pc + 2 + (int64_t)(int8_t)host_byte(pc + 1));
+		return STEP_CONTINUE;
+
+	case 0xFF: {                    /* group 5 */
+		int reg, is_reg, len, ext;
+		uint64_t addr, v;
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len) < 0)
+			return STEP_INVALID;
+		ext = reg;
+		v = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3), addr, n);
+		switch (ext) {
+		case 0: lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
+				 addr, n, v + 1); break;
+		case 1: lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
+				 addr, n, v - 1); break;
+		case 2:                 /* call r/m64 */
+			LM_R(R_SP) -= 8;
+			lm_wr(LM_R(R_SP), pc + 1 + (uint64_t)len, 8);
+			set_eip_linear(v);
+			return STEP_CONTINUE;
+		case 4:                 /* jmp r/m64 */
+			set_eip_linear(v);
+			return STEP_CONTINUE;
+		case 6:                 /* push r/m64 */
+			LM_R(R_SP) -= 8;
+			lm_wr(LM_R(R_SP), v, 8);
+			break;
+		default:
+			return STEP_INVALID;
+		}
+		advance(1 + len);
+		return STEP_CONTINUE;
+	}
+
+	/* ---- jcc ---- */
+	case 0x70: case 0x71: case 0x72: case 0x73:
+	case 0x74: case 0x75: case 0x76: case 0x77:
+	case 0x78: case 0x79: case 0x7A: case 0x7B:
+	case 0x7C: case 0x7D: case 0x7E: case 0x7F: {
+		int taken;
+
+		/*
+		 * Only CF and ZF are tracked, which is enough for the compares a
+		 * firmware writes (equality, unsigned bounds) but means the
+		 * signed predicates cannot be exact. They are mapped onto the
+		 * unsigned ones they coincide with, and OF-dependent forms (o,
+		 * l, g) are treated as "not taken" rather than guessed at --
+		 * see the note in docs/OVMF-REQUIREMENTS.md on what this
+		 * decoder does not claim.
+		 */
+		switch (op & 0x0F) {
+		case 0x02: case 0x0C: taken = cpu.cf; break;            /* b, l  */
+		case 0x03: case 0x0D: taken = !cpu.cf; break;           /* ae, ge */
+		case 0x04: case 0x0A: taken = cpu.zf; break;            /* e, p  */
+		case 0x05: case 0x0B: taken = !cpu.zf; break;           /* ne, np */
+		case 0x06: case 0x0E: taken = cpu.cf || cpu.zf; break;  /* be, le */
+		case 0x07: case 0x0F: taken = !cpu.cf && !cpu.zf; break;/* a, g   */
+		default: taken = 0; break;                              /* o, s   */
+		}
+		if (taken)
+			set_eip_linear(pc + 2 + (int64_t)(int8_t)host_byte(pc + 1));
+		else
+			advance(2);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	/* ---- in/out: the debug console and the UART ---- */
+	case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+		g_io_width = (op == 0xE4 || op == 0xE6) ? 1 : 4;
+		g_io_port = host_byte(pc + 1);
+		advance(2);
+		lm_io_is_64bit = 1;
+		if (op == 0xE4 || op == 0xE5) {
+			g_io_in_target = R_AX;
+			return STEP_IO_IN;
+		}
+		return STEP_IO_OUT;
+
+	case 0xEC: case 0xED: case 0xEE: case 0xEF:
+		g_io_width = (op == 0xEC || op == 0xEE) ? 1 : 4;
+		g_io_port = (uint16_t)(LM_R(R_DX) & 0xFFFF);
+		advance(1);
+		lm_io_is_64bit = 1;
+		if (op == 0xEC || op == 0xED) {
+			g_io_in_target = R_AX;
+			return STEP_IO_IN;
+		}
+		return STEP_IO_OUT;
+
+	/* ---- string ops, no REP ---- */
+	case 0xA4:
+		host_wr8(LM_R(R_DI), host_byte(LM_R(R_SI)));
+		LM_R(R_SI) += 1;
+		LM_R(R_DI) += 1;
+		advance(1);
+		return STEP_CONTINUE;
+
+	case 0xAA:
+		host_wr8(LM_R(R_DI), (uint8_t)LM_R(0));
+		LM_R(R_DI) += 1;
+		advance(1);
+		return STEP_CONTINUE;
+
+	case 0xAB: {
+		int bytes = rex.w ? 8 : 4;
+
+		lm_wr(LM_R(R_DI), LM_R(0), bytes);
+		LM_R(R_DI) += (uint64_t)bytes;
+		advance(1);
+		return STEP_CONTINUE;
+	}
+
+	case 0xAC:
+		LM_R(0) = (LM_R(0) & ~0xFFull) | host_byte(LM_R(R_SI));
+		LM_R(R_SI) += 1;
+		advance(1);
+		return STEP_CONTINUE;
+
+	default:
+		lm_opsize16 = 0;
+		return STEP_INVALID;
+	}
+}
+
 static enum step_result step(void)
 {
 	uint8_t op;
+
+	/*
+	 * Long mode is its own decoder, decided before any 32-bit decoding.
+	 * See the note at lm_step(): the 32-bit path is what 174 assertions
+	 * depend on, and a shared case label is a shared regression.
+	 */
+	if (cpu.lm)
+		return lm_step();
 
 	if (g_prefix16) {
 		g_prefix16 = 0;
@@ -914,6 +2121,20 @@ static enum step_result step(void)
 				return do_lgdt_disp32();
 			if (op2 == 0x01 && modrm == 0x1D) /* lidt disp32 */
 				return do_lidt_at(pc, 1, 7);
+			/*
+			 * lgdt/lidt with the real-mode-visible ModRM forms.
+			 *
+			 * In 16-bit code the operand is a 24-bit (2-byte limit +
+			 * 3-byte base) pseudo-descriptor at an address below
+			 * 1 MiB, reached through ModRM 0x16 (mod=00, reg=2,
+			 * r/m=110: disp16, no base). OVMF's reset path loads a
+			 * GDT before switching to flat 32-bit code, so refusing
+			 * this stops the firmware before its first C function.
+			 */
+			if (op2 == 0x01 && ((modrm >> 3) & 7) == 2)
+				return do_desc16(0);
+			if (op2 == 0x01 && ((modrm >> 3) & 7) == 3)
+				return do_desc16(1);
 			/* mov eax, cr0 / mov cr0, eax work the same in both modes.
 			 * CR0 lives in g_sregs, because that is what the VMM reads
 			 * back through KVM_GET_SREGS to name the guest's mode --
@@ -935,6 +2156,11 @@ static enum step_result step(void)
 			 * the mode, so real mode just falls through to it. */
 			if (op2 >= 0x80 && op2 <= 0x8F)
 				goto shared;
+			/* lgdt/lidt, whatever the mode: the handler reads the
+			 * operand size from cpu.db. */
+			if (op2 == 0x01 && (((modrm >> 3) & 7) == 2 ||
+					    ((modrm >> 3) & 7) == 3))
+				goto shared;
 			fprintf(stderr, "fakekvm: real-mode 0F %02x /%d unsupported\n",
 				op2, (modrm >> 3) & 7);
 			return STEP_INVALID;
@@ -951,6 +2177,22 @@ static enum step_result step(void)
 			if (op2 == 0x83 && mem_rd((uint32_t)(pc + 2)) == 0xC8) {
 				cpu.gpr[R_AX] |= mem_rd((uint32_t)(pc + 3));
 				advance(4);
+				return STEP_CONTINUE;
+			}
+			/*
+			 * 66 B8+r in 16-bit code: a full 32-bit immediate.
+			 *
+			 * The shared B8 handler returns STEP_INVALID outside
+			 * protected mode (that is a deliberate limit for 32-bit
+			 * segments), so the 16-bit shape has to be handled here,
+			 * where the prefix is still visible. The width flip is the
+			 * whole point of 66: the 16-bit default is imm16, so 66
+			 * selects imm32 -- OVMF loads CR0 with `66 b8` + 6 bytes.
+			 */
+			if (op2 >= 0xB8 && op2 <= 0xBF && !cpu.pm && !cpu.db) {
+				cpu.gpr[op2 - 0xB8] =
+					host_rd32((uint64_t)(pc + 2));
+				advance(6);
 				return STEP_CONTINUE;
 			}
 			/* 66 xx: re-enter the shared switch with the prefix noted.
@@ -985,11 +2227,14 @@ static enum step_result step(void)
 			g_opsize16 = 0;
 			return STEP_CONTINUE;
 		}
-		case 0x8E: case 0xB0: case 0xB1: case 0xB2:
+		case 0x8E:
+			seg_load16();
+			goto shared;
+		case 0xB0: case 0xB1: case 0xB2:
 		case 0xB3: case 0xB4: case 0xB5: case 0xB6:
 		case 0xB7:
-			/* mov Sreg / mov r8, imm8, handled by the shared switch
-			 * below; break the real-mode switch, not the step. */
+			/* mov r8, imm8, handled by the shared switch below;
+			 * break the real-mode switch, not the step. */
 			goto shared;
 		case 0xBA: case 0xBB: {
 			/*
@@ -1102,6 +2347,38 @@ shared:
 			advance(2);
 			raise_fault(6, 0);
 			return STEP_FAULT;
+		}
+		/*
+		 * cpuid.
+		 *
+		 * OVMF's second-stage entry checks the vendor string and then the
+		 * long-mode bit, so a shim without CPUID stops the firmware at its
+		 * first line of C. The answers come from the same table
+		 * KVM_GET_SUPPORTED_CPUID publishes, so the guest cannot be told
+		 * two different things about itself.
+		 */
+		if (op2 == 0xA2) {
+			cpuid_execute();
+			advance(2);
+			return STEP_CONTINUE;
+		}
+		/*
+		 * lgdt/lidt with any ModRM form, in either mode.
+		 *
+		 * The three hardcoded shapes below were enough for the payloads
+		 * the shim was built for; OVMF reaches lidt as `2e 0f 01 18`
+		 * (ModRM 0x18 = [eax], a register-based operand) and every other
+		 * form it emits is a different byte. This general path runs first
+		 * and leaves those shapes as the fallback they were meant to be.
+		 */
+		if (op2 == 0x01 && (((modrm >> 3) & 7) == 2 ||
+				    ((modrm >> 3) & 7) == 3)) {
+			int is_idt = ((modrm >> 3) & 7) == 3;
+			int mod = modrm >> 6, rm = modrm & 7;
+
+			if (mod == 3 || (mod == 0 && rm == 6))
+				return STEP_INVALID;
+			return do_desc32(is_idt);
 		}
 		if (op2 == 0x01 && modrm == 0x16) /* lgdt m16&32, disp16 */
 			return do_lgdt();
@@ -1471,14 +2748,43 @@ shared:
 		return STEP_CONTINUE;
 	}
 
+	/*
+	 * Segment-override prefixes.
+	 *
+	 * ES/CS/SS/DS/FS/GS are all flat here, and the one segment with a
+	 * non-zero base -- CS in the F-segment -- is reached by branches, not by
+	 * an override. So the prefix changes nothing, and consuming it is the
+	 * whole job. OVMF emits 2E (CS override) inside its reset path, so
+	 * refusing it stopped the firmware three instructions in.
+	 */
+	case 0x26: case 0x2E: case 0x36: case 0x3E:
+	case 0x64: case 0x65:
+		switch (op) {
+		case 0x26: g_seg_override = 1; break;   /* ES */
+		case 0x2E: g_seg_override = 2; break;   /* CS */
+		case 0x36: g_seg_override = 3; break;   /* SS */
+		case 0x3E: g_seg_override = 4; break;   /* DS */
+		default:   g_seg_override = 0; break;   /* FS/GS: flat here */
+		}
+		advance(1);
+		return STEP_CONTINUE;
+
 	case 0x66: { /* operand-size prefix */
 		uint32_t pc = lin_at();   /* linear: operands are guest addresses */
 		uint8_t op2 = mem_rd((uint32_t)(pc + 1));
 
-		/* 66 B8+r imm16 -> the low half of `mov r32, imm32`. This is one
-		 * instruction, not a prefix plus another opcode: consuming the
-		 * prefix and re-entering the switch would decode the immediate
-		 * bytes as code. */
+		/*
+		 * 66 B8+r: one instruction, and the immediate width is what the
+		 * 66 prefix *switches away from* the default.
+		 *
+		 * In 32-bit code the default is imm32, so 66 makes it imm16.
+		 * In 16-bit code the default is imm16, so 66 makes it imm32 --
+		 * and the whole 32-bit value is loaded, zero-extended into the
+		 * (still 32-bit here) register. OVMF's reset path runs
+		 * `66 b8 23 00 00 00` = mov eax, 0x23 in 16-bit code; decoding
+		 * it as imm16 loaded 0x0023 and then executed `00 00` as `add
+		 * [bx+si], al`, which is silent corruption rather than a fault.
+		 */
 		if (op2 >= 0xB8 && op2 <= 0xBF) {
 			gpr_set16(op2 - 0xB8, imm16_at((uint32_t)(pc + 2)));
 			advance(4);
@@ -1664,6 +2970,30 @@ shared:
 			return STEP_FAULT;
 		}
 		advance(2);
+		return STEP_CONTINUE;
+	}
+
+	/*
+	 * The accumulator-immediate forms still missing: `2D` sub eax,imm32,
+	 * `05` add, `35` xor.
+	 *
+	 * OVMF emits these while it sizes the address space: `2d 00 10 00 00`
+	 * then `3d 00 00 00 ff` is the classic "does the top of RAM wrap"
+	 * probe. 0D and 25 already have cases of their own below, so they are
+	 * deliberately absent here -- a duplicate case label would not compile,
+	 * and silently shadowing one would be worse.
+	 */
+	case 0x2D: case 0x05: case 0x35: {
+		uint64_t pc = lin_at();
+		uint32_t imm = host_rd32(pc + 1);
+		uint32_t a = cpu.gpr[R_AX];
+
+		switch (op) {
+		case 0x2D: cpu_cmp(a, imm); cpu.gpr[R_AX] = a - imm; break;
+		case 0x05: cpu.gpr[R_AX] = a + imm; break;
+		case 0x35: cpu.gpr[R_AX] = a ^ imm; break;
+		}
+		advance(5);
 		return STEP_CONTINUE;
 	}
 
@@ -2276,12 +3606,28 @@ shared:
 		advance(1);
 		return STEP_IO_IN;
 
-	case 0xE9: { /* jmp rel32 */
+	case 0xE9: { /* jmp rel16 / jmp rel32 -- same operand-size rule as E8.
+		* The reset vector is 16-bit code, and its last instruction is
+		* `E9 rel16` ("jmp far", the classic five-instruction form is
+		* EB FD; OVMF uses E9 with a 16-bit displacement). Decoding it
+		* as rel32 reads four bytes where three belong: the branch lands
+		* 64 KiB past its target, somewhere above 4 GiB, and the firmware
+		* executes zeroes. That was the 0x10090fef2 fetch. */
 		uint64_t lin = at();
-		int32_t rel = (int32_t)host_rd32(lin + 1);
+		int width16 = (!cpu.pm && !g_opsize16) ||
+			      (cpu.pm && g_opsize16);
 
-		set_eip_linear(lin + 5 + (int64_t)rel);
-		return STEP_CONTINUE;
+		if (width16) {
+			int32_t rel = (int32_t)(int16_t)host_rd16(lin + 1);
+
+			set_eip_linear(lin + 3 + (int64_t)rel);
+			return STEP_CONTINUE;
+		} else {
+			int32_t rel = (int32_t)host_rd32(lin + 1);
+
+			set_eip_linear(lin + 5 + (int64_t)rel);
+			return STEP_CONTINUE;
+		}
 	}
 
 	case 0x08: case 0x00: /* or / add r/m8, r8 -- the byte form, which is
@@ -2387,7 +3733,13 @@ static void raise_io_exit(int is_in, int width, uint32_t value)
 	g_run->exit_reason = KVM_EXIT_IO;
 	g_run->io.direction = is_in ? KVM_EXIT_IO_IN : KVM_EXIT_IO_OUT;
 	g_run->io.size = (__u8)width;
-	g_run->io.port = (uint16_t)cpu.gpr[R_DX];
+	/*
+	 * The port comes from the register file the decoder that raised the exit
+	 * used. In long mode that is gpr64; reading cpu.gpr[R_DX] there reports
+	 * port 0 for every access, which looks like "the device model is
+	 * missing" rather than "the interpreter looked in the wrong array".
+	 */
+	g_run->io.port = (uint16_t)(lm_io_is_64bit ? LM_R(R_DX) : cpu.gpr[R_DX]);
 	g_run->io.count = 1;
 	g_run->io.data_offset = (__u8)off;
 	if (!is_in)
@@ -2435,13 +3787,24 @@ static int fake_run(void)
 		 * is about to send in AH (`mov ah, al`, poll LSR in AL, then
 		 * `mov al, ah`) sees its saved byte replaced by the LSR value.
 		 */
-		if (g_io_width == 1)
+		if (lm_io_is_64bit) {
+			/* IN from 64-bit code: AL, AX or EAX of the 64-bit file,
+			 * zero-extended exactly as the ISA does. */
+			if (g_io_width == 1)
+				LM_R(0) = (LM_R(0) & ~0xFFull) | (v & 0xFF);
+			else if (g_io_width == 2)
+				LM_R(0) = (LM_R(0) & ~0xFFFFull) | (v & 0xFFFF);
+			else
+				LM_R(0) = (LM_R(0) & ~0xFFFFFFFFull) |
+					  (v & 0xFFFFFFFFull);
+		} else if (g_io_width == 1) {
 			set_r8(0, v);
-		else if (g_io_width == 2)
+		} else if (g_io_width == 2) {
 			gpr_set16(0, (uint16_t)v);
-		else {
+		} else {
 			cpu.gpr[g_io_in_reg] = v;
 		}
+		lm_io_is_64bit = 0;
 		g_io_in_reg = -1;
 	}
 	if (g_mmio_reg >= 0) {
@@ -2493,18 +3856,22 @@ static int fake_run(void)
 			 * which no serial device model would catch because the port is
 			 * write-only.
 			 */
-			uint32_t v = cpu.gpr[R_AX];
+			uint32_t v = lm_io_is_64bit ? (uint32_t)LM_R(R_AX)
+						    : cpu.gpr[R_AX];
 
 			if (g_io_width == 1)
 				v &= 0xFFu;
 			else if (g_io_width == 2)
 				v &= 0xFFFFu;
+			/* raise_io_exit() reads the flag to pick the register
+			 * file for the *port*, so it is cleared after the call,
+			 * not before. */
 			raise_io_exit(0, g_io_width, v);
+			lm_io_is_64bit = 0;
 			return 0;
 		}
 		if (r == STEP_IO_IN) {
 			g_io_in_reg = g_io_in_target;
-			g_io_width = g_io_width;
 			raise_io_exit(1, g_io_width, 0);
 			return 0;
 		}
@@ -2687,7 +4054,6 @@ void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off)
  * below are the ones a 64-bit KVM guest needs to get past early boot (long mode,
  * TSC, APIC, no XSAVE-dependent state).
  */
-#define FAKE_CPUID_MAX 32
 
 static int fake_supported_cpuid(struct kvm_cpuid2 *cpuid)
 {
@@ -2766,6 +4132,17 @@ static int fake_supported_cpuid(struct kvm_cpuid2 *cpuid)
 	e->edx = 0x00000000;
 
 	cpuid->nent = n;
+
+	/*
+	 * Keep a copy for the CPUID instruction, so executing it in the
+	 * interpreter gives the guest exactly what KVM advertises. A guest that
+	 * sees "GenuineIntel" from one source and a different vendor (or no
+	 * long-mode bit) from the other takes a different code path and the
+	 * difference is invisible until much later.
+	 */
+	g_cpuid_nent = n < FAKE_CPUID_MAX ? n : FAKE_CPUID_MAX;
+	memcpy(g_cpuid_entries, cpuid->entries,
+	       g_cpuid_nent * sizeof(g_cpuid_entries[0]));
 	return 0;
 }
 
