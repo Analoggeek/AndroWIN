@@ -1074,6 +1074,17 @@ if [ -f "$INITRAMFS" ]; then
 	else
 		bad "M11 initramfs is a plausible size (got $size)"
 	fi
+
+	# A cpio stream that contains only its trailer is still a valid gzip file
+	# of a few dozen bytes, and every other check here would pass on it. That
+	# is the exact failure a cross-built busybox produced once, so the file
+	# count is asserted rather than assumed.
+	entries=$(printf '%s\n' "$listing" | grep -c . || true)
+	if [ "$entries" -ge 10 ]; then
+		pass "M11 initramfs actually contains $entries entries"
+	else
+		bad "M11 initramfs contains only $entries entries (trailer-only cpio)"
+	fi
 else
 	bad "M11 initramfs missing ($INITRAMFS; run 'make initramfs')"
 fi

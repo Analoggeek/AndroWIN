@@ -9,8 +9,17 @@
 # thing under a megabyte, which matters because the kernel unpacks it into RAM
 # before it can ask for anything.
 #
-# Everything is built with busybox's own cpio rather than the host's, so the
-# image does not depend on which cpio implementation happens to be installed.
+# Two different busies are involved and they are not interchangeable:
+#
+#   * the *target* busybox (the one given as $2) becomes /bin/busybox inside the
+#     image, so it must match the kernel's architecture -- a 32-bit kernel
+#     cannot exec a 64-bit /init.
+#   * the *host* busybox is the tool that writes the cpio stream. That is host
+#     work: it runs now, on this machine, and has nothing to do with what the
+#     kernel will execute. Using the target busybox for it breaks the moment
+#     the target is a cross build whose applet list differs (a minimal 32-bit
+#     busybox often has no cpio applet at all, and the failure is a valid gzip
+#     of nothing: 20 bytes, which still looks like an image).
 set -eu
 
 out=${1:-build/initramfs.cpio.gz}
@@ -36,6 +45,35 @@ if head -c 4 "$busybox" | grep -q ELF 2>/dev/null; then
 		exit 1
 	fi
 fi
+
+# The cpio writer, kept separate from the target busybox on purpose (see above).
+hostbusybox=
+for c in /usr/bin/busybox /bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
+	if [ -n "$c" ] && [ -x "$c" ] && "$c" cpio --help >/dev/null 2>&1; then
+		hostbusybox=$c
+		break
+	fi
+done
+if [ -z "$hostbusybox" ]; then
+	echo "mkinitramfs: no host busybox with a cpio applet found" >&2
+	echo "                  (the target busybox is only a file in the image)" >&2
+	exit 1
+fi
+
+# The target busybox has to be able to run a shell, or the image boots to a
+# prompt that cannot execute anything. Note the test is done through a
+# correctly-named symlink: busybox dispatches on argv[0], so a copy called
+# "bb32" reports "applet not found" for everything and looks broken when it is
+# not. That said, a cross-built busybox whose config dropped the applet really
+# is broken, and only a real invocation tells the two apart.
+probe=$(mktemp -d)
+ln -sf "$(cd "$(dirname "$busybox")" && pwd)/$(basename "$busybox")" "$probe/sh"
+if ! "$probe/sh" -c 'exit 0' >/dev/null 2>&1; then
+	echo "mkinitramfs: $busybox has no working shell applet" >&2
+	rm -rf "$probe"
+	exit 1
+fi
+rm -rf "$probe"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -71,13 +109,17 @@ printf 'vmmon-initramfs\n' > "$root/etc/hostname"
 # root with "." first or the kernel sees no directory entries at all.
 (cd "$root" && printf '.\n' && find . -mindepth 1 -print \
 	| sed 's|^\./||' | LC_ALL=C sort) \
-	| (cd "$root" && "$busybox" cpio -o -H newc --owner root:root 2>/dev/null) \
+	| (cd "$root" && "$hostbusybox" cpio -o -H newc --owner root:root 2>/dev/null) \
 	| gzip -9 -n > "$out"
 
-if [ ! -s "$out" ]; then
-	echo "mkinitramfs: cpio produced an empty image" >&2
+# A trailer-only cpio compresses to a couple of dozen bytes and is still a
+# valid gzip file, so "is the output non-empty" proves nothing. Check that the
+# image actually lists its own files.
+entries=$(gzip -dc "$out" 2>/dev/null | "$hostbusybox" cpio -it 2>/dev/null | wc -l)
+if [ "$entries" -lt 4 ]; then
+	echo "mkinitramfs: image has only $entries entries; the cpio stream is empty" >&2
 	exit 1
 fi
 
 size=$(wc -c < "$out")
-echo "  CPIO    $out ($size bytes, $(du -sh "$root" | cut -f1) before compression)"
+echo "  CPIO    $out ($size bytes, $entries entries, $(du -sh "$root" | cut -f1) before compression)"
