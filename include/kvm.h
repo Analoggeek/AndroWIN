@@ -74,6 +74,32 @@ int kvm_vcpu_set_sregs(struct kvm_vcpu *vcpu, const struct kvm_sregs *sregs);
 /* Single KVM_RUN. Returns 0 on success (check run->exit_reason), -1 on error. */
 int kvm_vcpu_run(struct kvm_vcpu *vcpu);
 
+/*
+ * Decode the IDT entry the CPU would use for `vector`.
+ *
+ * Why the VMM needs this: on #UD/#GP/#PF the kernel gives us the vector in
+ * run->exception.exception, but nothing printable. Which handler the guest
+ * installed is guest state (IDTR + IDT), so the VMM has to read it through the
+ * same registered memory the guest uses -- exactly what a real CPU does.
+ *
+ * Returns 0 and fills offset/selector on success:
+ *   has_entry   a present descriptor exists for this vector
+ *   dpl         descriptor privilege level the gate was installed with
+ *   type        descriptor type (0xE interrupt gate, 0xF trap gate, ...)
+ * Returns -1 if the IDT is out of reachable memory.
+ */
+struct kvm_idt_entry {
+	int present;
+	int dpl;
+	int type;
+	uint16_t selector;
+	uint32_t offset;
+};
+
+int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,
+			uint64_t guest_base_size, unsigned vector,
+			struct kvm_idt_entry *out);
+
 /* Human-readable reason the last kvm.c call failed (never NULL). */
 const char *kvm_last_error(void);
 

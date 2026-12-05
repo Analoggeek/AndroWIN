@@ -11,7 +11,8 @@ milestones — one milestone per commit, acceptance test first.
 | 0         | Project skeleton, Makefile, CLI scaffolding      | done |
 | 1         | VM + vCPU + RAM, real-mode entry, COM1 output | done |
 | 2         | 1 MiB RAM, guest-driven real→32-bit protected mode switch | done |
-| 3         | 32-bit world: IDT + exception handling, E820 memory map, then long mode | |
+| 3         | 32-bit world: IDT + #UD/#GP handling, debug port 0xE9 | done |
+| 4         | Long mode: PML4/PDPT/PD identity map, EFER.LME, 64-bit entry | next |
 | 4         | VM exit loop: HLT, I/O, MMIO, shutdown handling   | |
 | 5         | Bootloader: minimal MBR/ELF loader, load a real kernel | |
 | 6         | Storage + input: virtio-blk, virtio-keyboard      | |
@@ -37,7 +38,7 @@ Rules the code follows:
 * **Warnings are errors** (`-Werror`), and every ioctl failure carries a
   readable message via `kvm_last_error()`.
 
-## Milestones 1-2: what the run actually looks like
+## Milestones 1-3: what the run actually looks like
 
 ```sh
 make                                        # vmmon + both guest payloads
@@ -45,11 +46,22 @@ make                                        # vmmon + both guest payloads
 Hello
 ./build/vmmon -g build/guest/pm.bin
 Hello from 32-bit protected mode
+./build/vmmon -g build/guest/idt.bin
+#UD caught
+#GP caught
+done
 ./build/vmmon -vv -g build/guest/pm.bin     # + one line per KVM exit
 ```
 
 Real mode (`hello.bin`) and the real-to-protected-mode transition (`pm.bin`)
 are both guest-driven: the VMM only supplies reset state and RAM.
+
+`idt.bin` installs an IDT with handlers for #UD and #GP, deliberately triggers
+both faults, and keeps running -- while `crash.bin` (same payload, no IDT) must
+triple-fault. That pair is the regression test for exception handling.
+
+Guests can also use the debug port (0xE9): bytes written there appear in the
+host log as `dbgport: ...`, independent of the serial console.
 
 `make test` runs the acceptance suite. On a host **without** `/dev/kvm` the
 run-loop checks fall back to `tests/fakekvm.c`, an `LD_PRELOAD` shim that

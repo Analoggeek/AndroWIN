@@ -246,3 +246,57 @@ int kvm_vcpu_run(struct kvm_vcpu *vcpu)
 		return -1;
 	return kvm_ioctl(vcpu->fd, KVM_RUN, NULL, "KVM_RUN");
 }
+
+/*
+ * Decode an IDT gate for `vector`.
+ *
+ * Everything here is guest state, reached through the registered memory region
+ * (kvm_userspace_mem_t + size) rather than through any VMM-side copy, which is
+ * the only way to stay honest when the guest relocates its tables.
+ */
+int kvm_vcpu_idt_lookup(struct kvm_vcpu *vcpu, kvm_userspace_mem_t guest_base,
+			uint64_t guest_base_size, unsigned vector,
+			struct kvm_idt_entry *out)
+{
+	struct kvm_sregs sregs;
+	const uint8_t *ram = guest_base;
+	uint64_t entry_gpa, off;
+	uint8_t d[16];
+	int i;
+
+	if (vcpu == NULL || out == NULL || ram == NULL)
+		return -1;
+
+	memset(out, 0, sizeof(*out));
+
+	if (kvm_vcpu_get_sregs(vcpu, &sregs) < 0)
+		return -1;
+
+	/* 32-bit IDT: base + vector*8, and the descriptor is within the limit. */
+	entry_gpa = (uint64_t)sregs.idt.base + (uint64_t)vector * 8;
+	if (entry_gpa + 8 > (uint64_t)sregs.idt.base + sregs.idt.limit + 1)
+		return -1;
+
+	/* 64-bit IDT entries are 16 bytes; read 16 on the 64-bit path but only
+	 * ever consult the first 8 in 32-bit mode (see below). */
+	if ((entry_gpa + 8 < entry_gpa) || entry_gpa + 8 > guest_base_size)
+		return -1;
+	off = entry_gpa;
+	for (i = 0; i < 8; i++)
+		d[i] = ram[off + (uint64_t)i];
+
+	/* Legacy (32-bit) gate layout:
+	 *   d[0..1] offset 15:0, d[2..3] selector, d[4] zero, d[5] type/attr,
+	 *   d[6..7] offset 31:16
+	 * A 64-bit IDT (L=1) has a different layout, but then the low 8 bytes
+	 * still contain offset 15:0 and the selector, so we report what is
+	 * there and let the caller decide whether to trust the offset.
+	 */
+	out->offset = (uint32_t)d[0] | ((uint32_t)d[1] << 8) |
+		      ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+	out->selector = (uint16_t)(d[2] | (d[3] << 8));
+	out->present = (d[5] & 0x80) != 0;
+	out->dpl = (d[5] >> 5) & 3;
+	out->type = d[5] & 0x0F;
+	return 0;
+}

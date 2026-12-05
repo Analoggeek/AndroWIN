@@ -30,14 +30,16 @@ TARGET   := $(BUILD)/vmmon
 FAKEKVM_SO  := $(BUILD)/tests/fakekvm.so
 GUEST_BIN   := $(BUILD)/guest/hello.bin
 GUEST_PM    := $(BUILD)/guest/pm.bin
+GUEST_IDT   := $(BUILD)/guest/idt.bin
+GUEST_CRASH := $(BUILD)/guest/crash.bin
 GUEST_ASM   := guest/hello.asm
 GUEST_GAS   := guest/hello_gas.s
-GUESTS      := hello pm
+GUESTS      := hello pm idt crash
 NASM        := $(shell command -v nasm 2>/dev/null)
 
 .PHONY: all clean test test-fake guest run check-kvm install fmt help
 
-all: $(TARGET) $(GUEST_BIN) $(GUEST_PM)
+all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH)
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
@@ -67,7 +69,7 @@ endef
 
 $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 
-guest: $(GUEST_BIN) $(GUEST_PM)
+guest: $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH)
 
 # Test-only stand-in for /dev/kvm (see tests/fakekvm.c). Built always so hosts
 # without KVM can still exercise the run loop; never linked into vmmon.
@@ -77,17 +79,19 @@ $(FAKEKVM_SO): tests/fakekvm.c
 	@echo "  SO      $@"
 
 # Acceptance test for the current milestone.
-test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(FAKEKVM_SO)
-	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM)
+test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) $(FAKEKVM_SO)
+	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
+		$(GUEST_IDT) $(GUEST_CRASH)
 
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_BIN)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_PM)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_IDT)
 
 # Run the guest; needs /dev/kvm.
 run: all
-	./$(TARGET) -g $(GUEST_PM)
+	./$(TARGET) -g $(GUEST_IDT)
 
 check-kvm:
 	@if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \

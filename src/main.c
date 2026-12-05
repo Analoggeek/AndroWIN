@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "debugport.h"
 #include "image.h"
 #include "log.h"
 #include "serial.h"
@@ -43,6 +44,7 @@ static int run_guest(const char *path, int verbose)
 {
 	struct vm vm;
 	struct serial_dev serial;
+	struct debugport_dev debugport;
 	void *image = NULL;
 	size_t image_len = 0;
 	int rc = VMMON_ERUNTIME;
@@ -63,6 +65,8 @@ static int run_guest(const char *path, int verbose)
 		goto out_vm;
 
 	if (vm_add_device(&vm, &serial_ops, &serial) < 0)
+		goto out_vm;
+	if (vm_add_device(&vm, &debugport_ops, &debugport) < 0)
 		goto out_vm;
 
 	if (vm_load_image(&vm, image, image_len, VM_ENTRY_ADDR) < 0)

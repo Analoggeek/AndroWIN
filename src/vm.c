@@ -322,6 +322,14 @@ int vm_run(struct vm *vm)
 		return -1;
 
 	for (;;) {
+		struct kvm_regs regs;
+
+		/* RIP before entry: the guest's faulting instruction is the one
+		 * that was about to run, and after KVM_RUN the registers are
+		 * already past it. Best effort -- a failure just prints 0. */
+		if (kvm_vcpu_get_regs(&vm->vcpu, &regs) == 0)
+			vm->last_rip = regs.rip;
+
 		if (kvm_vcpu_run(&vm->vcpu) < 0) {
 			log_error("%s", kvm_last_error());
 			return -1;
@@ -349,6 +357,48 @@ int vm_run(struct vm *vm)
 				  "0x%llx",
 				  (unsigned long long)vm->vcpu.run->fail_entry.hardware_entry_failure_reason);
 			return -1;
+
+		case KVM_EXIT_EXCEPTION: {
+			/* KVM does not intercept every fault: #UD/#GP/#PF are only
+			 * reported when the guest has no handler the kernel can use
+			 * (or when KVM is asked to). When it happens, the vector and
+			 * error code are all we get -- so decode the guest's own IDT
+			 * to say whether a handler existed at all. */
+			unsigned vec = vm->vcpu.run->ex.exception;
+			static const char *const names[32] = {
+				[0] = "#DE divide", [1] = "#DB debug",
+				[3] = "#BP breakpoint", [4] = "#OF overflow",
+				[5] = "#BR bound", [6] = "#UD undefined",
+				[7] = "#NM no-math", [8] = "#DF double fault",
+				[10] = "#TS bad TSS", [11] = "#NP segment not present",
+				[12] = "#SS stack fault", [13] = "#GP general protection",
+				[14] = "#PF page fault", [16] = "#MF x87",
+				[17] = "#AC alignment", [19] = "#XM SIMD",
+			};
+			struct kvm_idt_entry e;
+
+			log_error("guest exception %u (%s), error code 0x%llx, "
+				  "rip=0x%llx", vec,
+				  vec < 32 && names[vec] ? names[vec] :
+				  "reserved",
+				  (unsigned long long)
+				  vm->vcpu.run->ex.error_code,
+				  (unsigned long long)vm->last_rip);
+
+			if (kvm_vcpu_idt_lookup(&vm->vcpu, vm->ram, vm->ram_size,
+						vec, &e) == 0) {
+				if (!e.present)
+					log_error("IDT[%u] is not present: the "
+						  "fault escalates to a triple "
+						  "fault", vec);
+				else
+					log_error("IDT[%u] offset=0x%08x "
+						  "selector=0x%04x dpl=%d "
+						  "type=0x%x", vec, e.offset,
+						  e.selector, e.dpl, e.type);
+			}
+			return -1;
+		}
 
 		case KVM_EXIT_MMIO:
 			log_warn("unhandled MMIO at phys 0x%llx",

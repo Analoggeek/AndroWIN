@@ -43,6 +43,9 @@ struct vm {
 
 	/* Devices that want a direct host sink (console) get it from here. */
 	int io_log_level;
+
+	/* RIP at the last KVM_RUN entry, for exception diagnostics. */
+	uint64_t last_rip;
 };
 
 int  vm_init(struct vm *vm);

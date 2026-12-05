@@ -12,6 +12,8 @@ BIN=${1:-build/vmmon}
 GUEST=${2:-build/guest/hello.bin}
 FAKE=${3:-}
 GUEST_PM=${4:-build/guest/pm.bin}
+GUEST_IDT=${5:-build/guest/idt.bin}
+GUEST_CRASH=${6:-build/guest/crash.bin}
 fail=0
 skip=0
 
@@ -173,6 +175,78 @@ if have_runner && [ -f "$GUEST_PM" ]; then
 	esac
 else
 	skp "M2 protected-mode guest run"
+fi
+
+# ---------------------------------------------------------------- milestone 3
+# IDT: #UD and #GP must land in the guest's handlers, and a guest with no IDT
+# must still triple-fault (negative control).
+if [ -f "$GUEST_IDT" ]; then
+	pass "M3 idt.bin built ($GUEST_IDT)"
+	if od -An -tx1 "$GUEST_IDT" | tr -d ' \n' | grep -q '0f011d\|0f011e'; then
+		pass "M3 idt.bin installs an IDT (lidt)"
+	else
+		bad "M3 idt.bin installs an IDT (lidt)"
+	fi
+	if grep -qa "ud2\|#UD caught" "$GUEST_IDT" || od -An -tx1 "$GUEST_IDT" | tr -d ' \n' | grep -q '0f0b'; then
+		pass "M3 idt.bin contains UD2 (the #UD trigger)"
+	else
+		bad "M3 idt.bin contains UD2 (the #UD trigger)"
+	fi
+else
+	bad "M3 idt.bin missing ($GUEST_IDT)"
+fi
+
+if have_runner && [ -f "$GUEST_IDT" ]; then
+	out=$(run_guest "$GUEST_IDT" 2>/dev/null); rc=$?
+	want=$(printf '#UD caught\n#GP caught\ndone')
+	if [ "$out" = "$want" ]; then
+		pass "[$label] M3 stdout is exactly '#UD caught/#GP caught/done'"
+	else
+		bad "[$label] M3 stdout (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	fi
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M3 guest survived both faults and HLTed (exit 0)"
+	else
+		bad "[$label] M3 guest survived both faults and HLTed (exit $rc)"
+	fi
+
+	# The debug port is a separate device; its sink is the host log.
+	trace=$(run_guest "$GUEST_IDT" -vv 2>&1 >/dev/null)
+	case "$trace" in
+	*"dbgport: #UD caught"*) pass "[$label] M3 debug port 0xE9 carries guest debug output" ;;
+	*)                       bad  "[$label] M3 debug port 0xE9 carries guest debug output" ;;
+	esac
+	case "$trace" in
+	*"#UD"*) pass "[$label] M3 #UD handled by the guest IDT" ;;
+	*)       bad  "[$label] M3 #UD handled by the guest IDT" ;;
+	esac
+	case "$trace" in
+	*"#GP"*) pass "[$label] M3 #GP handled by the guest IDT" ;;
+	*)       bad  "[$label] M3 #GP handled by the guest IDT" ;;
+	esac
+else
+	skp "M3 IDT guest run"
+fi
+
+# Negative control: an identical payload with no IDT must triple-fault.
+if have_runner && [ -f "$GUEST_CRASH" ]; then
+	out=$(run_guest "$GUEST_CRASH" 2>&1); rc=$?
+	if [ "$rc" -eq 1 ]; then
+		pass "[$label] M3 crash.bin (no IDT) exits 1"
+	else
+		bad "[$label] M3 crash.bin (no IDT) exits 1 (got $rc)"
+	fi
+	case "$out" in
+	*"triple fault"*) pass "[$label] M3 crash.bin reports a triple fault" ;;
+	*)                bad  "[$label] M3 crash.bin reports a triple fault" ;;
+	esac
+	if [ -z "$(run_guest "$GUEST_CRASH" 2>/dev/null)" ]; then
+		pass "[$label] M3 crash.bin prints nothing on stdout"
+	else
+		bad "[$label] M3 crash.bin prints nothing on stdout"
+	fi
+else
+	skp "M3 triple-fault negative control"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

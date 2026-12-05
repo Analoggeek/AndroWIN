@@ -6,25 +6,26 @@
  *   sandboxes usually have none, which would leave the run loop -- the part most
  *   likely to be wrong -- untested. This shim implements the ioctls we use plus
  *   a small x86 interpreter (real mode + 32-bit protected mode, the subset our
- *   guest payloads use). The real vmmon binary then executes the real guest
- *   bytes from the real registered memory and takes the real KVM_EXIT_IO /
- *   KVM_EXIT_HLT paths.
+ *   payloads use). The real vmmon binary then executes the real guest bytes from
+ *   the real registered memory and takes the real KVM_EXIT_IO / HLT / fault
+ *   paths.
  *
  * WHAT IT IS NOT
  *   Not an emulator, not a KVM replacement, and not proof that anything works on
- *   real hardware. It runs only our small real-mode/protected-mode payloads and
- *   validates nothing about the CPU. `make test` labels these results
+ *   real hardware. It never pushes an exception frame, so a guest handler that
+ *   returns with IRET cannot work here. `make test` labels these results
  *   "[FAKE KVM shim]" for exactly that reason.
  *
  * INTERPRETER SCOPE
- *   real mode:   mov r16,imm16  mov cr0,r32  lgdt [addr24]  ljmp ptr16:32
- *                lodsb  test al,al  jz/jmp rel8  out dx,al  hlt  cli
- *   32-bit mode: mov r32,imm32   mov r16,imm16  mov Sreg,r16  lodsb
- *                test al,al  jz/jmp rel8  out dx,al  hlt
+ *   real mode:   mov r16,imm16   mov cr0,r32   lgdt [abs]   ljmp ptr16:32
+ *                or eax,imm8     lodsb  test al,al  jz/jmp rel8  out  hlt  cli
+ *   32-bit:      mov r16,r32     mov Sreg,r16  mov dx,imm16  mov esi/esp,imm32
+ *                lgdt/lidt [abs] call rel32  ret  push/pop eax/edx
+ *                lodsb  test al,al  jz/jmp rel8  out  hlt
  *
  * Build/run:
  *   gcc -shared -fPIC -D_GNU_SOURCE -o build/tests/fakekvm.so tests/fakekvm.c -ldl
- *   LD_PRELOAD=build/tests/fakekvm.so ./build/vmmon -g build/guest/pm.bin
+ *   LD_PRELOAD=build/tests/fakekvm.so ./build/vmmon -g build/guest/idt.bin
  */
 #include <dlfcn.h>
 #include <errno.h>
@@ -48,20 +49,15 @@
 #define KVM_GET_VCPU_MMAP_SIZE _IO(KVMIO, 0x04)
 #endif
 
-#define MAX_RUN_PAGE  (sizeof(struct kvm_run) + 4096)
+#define MAX_RUN_PAGE (sizeof(struct kvm_run) + 4096)
 
-/* ------------------------------------------------------------------ hooks */
+enum { R_AX, R_CX, R_DX, R_BX, R_SP, R_BP, R_SI, R_DI };
+
+/* ===================================================================== state */
 
 static int (*real_open)(const char *, int, ...);
 static int (*real_close)(int);
 static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
-
-static void *resolve(const char *name)
-{
-	return dlsym(RTLD_NEXT, name);
-}
-
-/* --------------------------------------------------------------- VM state */
 
 static uint8_t *g_region;      /* host pointer from KVM_SET_USER_MEMORY_REGION */
 static uint64_t g_region_size;
@@ -72,45 +68,76 @@ static struct kvm_regs g_regs;
 static struct kvm_sregs g_sregs;
 static int g_have_regs;
 
+/* Guest tables, as installed by the guest's LGDT / LIDT. */
 static uint64_t g_gdt_base;
 static uint16_t g_gdt_limit;
 static int g_gdt_valid;
 
-/*
- * Where the GDT actually lives on the host. The guest builds its table wherever
- * it likes, and KVM translates guest-physical to host addresses through the
- * registered memory region. We must do the same: assuming "it is where the
- * image is loaded" breaks the moment the image layout changes.
- */
-static int g_gdt_host_known;
-static uint64_t g_gdt_host_off;
+static uint64_t g_idt_base;
+static uint16_t g_idt_limit;
+static int g_idt_valid;
 
-/* Descriptor of the code segment the guest is currently executing. */
-static struct kvm_segment g_cs_desc;
+/* Pending fault raised by the instruction most recently executed. */
+static int g_fault_vec = -1;
+static uint64_t g_fault_error;
 
 /* Guest CPU state, kept across KVM_RUN calls like a real vCPU. */
 static struct {
-	uint32_t gpr[8];  /* eax ecx edx ebx esp ebp esi edi */
-	int32_t  eip;     /* 16-bit in real mode (masked), 32-bit once CS.D=1 */
+	uint32_t gpr[8];
+	int32_t  eip;   /* low 16 bits are IP in real mode */
 	int zf;
-	int pm;           /* CR0.PE */
-	int db;           /* active code segment D bit */
+	int pm;         /* CR0.PE */
+	int db;         /* active code segment D bit */
 } cpu;
 
-enum { R_AX, R_CX, R_DX, R_BX, R_SP, R_BP, R_SI, R_DI };
+/* ================================================================== memory */
 
-/* ------------------------------------------------------------ guest memory */
+static uint64_t gpa_to_host_off(uint64_t gpa)
+{
+	return gpa - g_region_gpa;
+}
 
+static uint8_t host_byte(uint64_t gpa)
+{
+	uint64_t off;
+
+	if (g_region == NULL || gpa < g_region_gpa)
+		return 0;
+	off = gpa_to_host_off(gpa);
+	if (off >= g_region_size)
+		return 0;
+	return g_region[off];
+}
+
+static uint16_t host_rd16(uint64_t gpa)
+{
+	return (uint16_t)(host_byte(gpa) | (host_byte(gpa + 1) << 8));
+}
+
+static uint32_t host_rd32(uint64_t gpa)
+{
+	return (uint32_t)host_rd16(gpa) |
+	       ((uint32_t)host_rd16(gpa + 2) << 16);
+}
+
+static void host_wr32(uint64_t gpa, uint32_t v)
+{
+	uint64_t off;
+	int i;
+
+	if (g_region == NULL || gpa < g_region_gpa)
+		return;
+	off = gpa_to_host_off(gpa);
+	if (off + 4 > g_region_size)
+		return;
+	for (i = 0; i < 4; i++)
+		g_region[off + (uint64_t)i] = (uint8_t)(v >> (8 * i));
+}
+
+/* Guest-physical fetch, through the flat segment model our guests use. */
 static uint8_t mem_rd(uint16_t addr)
 {
-	uint64_t gpa;
-
-	if (g_region == NULL)
-		return 0;
-	gpa = g_region_gpa + addr;
-	if (gpa < g_region_gpa || gpa - g_region_gpa >= g_region_size)
-		return 0;
-	return g_region[gpa - g_region_gpa];
+	return host_byte(g_region_gpa + addr);
 }
 
 static uint16_t rd16(uint16_t a)
@@ -123,9 +150,8 @@ static uint32_t rd32(uint16_t a)
 	return (uint32_t)rd16(a) | ((uint32_t)rd16((uint16_t)(a + 2)) << 16);
 }
 
-/* The instruction pointer is 16-bit in real mode (no CS.D) and 32-bit once the
- * guest has far-jumped into the flat D=1 code segment. Keeping one field avoids
- * the classic bug where the two copies silently diverge at the mode switch. */
+/* One instruction pointer: 16-bit in real mode, 32-bit once CS.D=1. Keeping two
+ * copies is the classic way to end up with them silently diverging. */
 static uint16_t at(void)
 {
 	return (uint16_t)((uint32_t)cpu.eip & 0xFFFF);
@@ -144,31 +170,17 @@ static void advance(int n)
 		cpu.eip = (cpu.eip + n) & 0xFFFF;
 }
 
-enum step_result {
-	STEP_CONTINUE = 0,
-	STEP_HLT      = 1,
-	STEP_IO_OUT   = 2,
-	STEP_SHUTDOWN = 3,
-	STEP_INVALID  = -1,
-};
+/* ================================================== descriptors and tables */
 
-/* ---------------------------------------------------- descriptor caches */
-
-/*
- * Read a descriptor out of the GDT the guest loaded. Returns 0 if the table
- * does not lie in registered memory.
- */
-static int read_descriptor(uint64_t host_off, unsigned index,
+static int read_descriptor(uint64_t table_gpa, unsigned index,
 			   struct kvm_segment *out)
 {
+	uint64_t gpa = table_gpa + (uint64_t)index * 8;
 	uint8_t d[8];
-	uint64_t addr = host_off + (uint64_t)index * 8;
 	int i;
 
-	if (g_region == NULL || addr + 8 > g_region_size)
-		return -1;
 	for (i = 0; i < 8; i++)
-		d[i] = g_region[addr + (uint64_t)i];
+		d[i] = host_byte(gpa + (uint64_t)i);
 
 	memset(out, 0, sizeof(*out));
 	out->base = (uint32_t)d[2] | ((uint32_t)d[3] << 8) |
@@ -187,59 +199,118 @@ static int read_descriptor(uint64_t host_off, unsigned index,
 	return 0;
 }
 
-static uint64_t gpa_to_host_off(uint64_t gpa)
+/* Does the guest have a present IDT gate for this vector? A real CPU checks
+ * this before delivering a fault; so do we. */
+static int guest_has_gate(unsigned vec)
 {
-	return gpa - g_region_gpa;
+	uint64_t gpa;
+
+	if (!g_idt_valid)
+		return 0;
+	if ((uint64_t)vec * 8 + 8 > (uint64_t)g_idt_limit + 1)
+		return 0;
+	gpa = g_idt_base + (uint64_t)vec * 8;
+	return (host_byte(gpa + 5) & 0x80) != 0;
 }
 
-/*
- * Execute one instruction. `pm` is cpu.pm, so the same opcode means something
- * different before and after the guest flips CR0.PE -- which is exactly the
- * transition we want the shim to model.
- */
+/* ================================================================== 32-bit stack */
+
+static void push32(uint32_t v)
+{
+	cpu.gpr[R_SP] -= 4;
+	host_wr32(g_region_gpa + cpu.gpr[R_SP], v);
+}
+
+static uint32_t pop32(void)
+{
+	uint32_t v = host_rd32(g_region_gpa + cpu.gpr[R_SP]);
+
+	cpu.gpr[R_SP] += 4;
+	return v;
+}
+
+/* ================================================================ execution */
+
+enum step_result {
+	STEP_CONTINUE = 0,
+	STEP_HLT      = 1,
+	STEP_IO_OUT   = 2,
+	STEP_SHUTDOWN = 3,
+	STEP_FAULT    = 4,
+	STEP_INVALID  = -1,
+};
+
+static void raise_fault(int vec, uint64_t error)
+{
+	g_fault_vec = vec;
+	g_fault_error = error;
+}
+
 static enum step_result do_ljmp(int prefixed)
 {
 	uint16_t pc = at();
 	uint16_t target, sel;
 	struct kvm_segment d;
 
-	if (cpu.db) {
-		/* not modelled: far jumps inside 32-bit code */
-		return STEP_INVALID;
-	}
+	if (cpu.db)
+		return STEP_INVALID; /* far jumps inside 32-bit code: not modelled */
 
 	if (prefixed) {
-		/* 0x66 EA off32:sel16 -- enter a 32-bit code segment */
-		target = rd16((uint16_t)(pc + 1));
+		target = rd16((uint16_t)(pc + 1));  /* 0x66 EA off32:sel16 */
 		sel = rd16((uint16_t)(pc + 5));
 	} else {
-		/* EA off16:sel16 -- plain 16-bit far jump */
-		target = rd16((uint16_t)(pc + 1));
+		target = rd16((uint16_t)(pc + 1));  /* EA off16:sel16 */
 		sel = rd16((uint16_t)(pc + 3));
 	}
 
-	/* The descriptor must be a present ring-0 32-bit code segment. D=1 and
-	 * a code type are what matter; G (page granularity) is optional. */
-	if (!g_gdt_valid || sel == 0 || sel + 7 > g_gdt_limit)
-		return STEP_INVALID;
-	if (!g_gdt_host_known)
-		return STEP_INVALID;
-	if (read_descriptor(g_gdt_host_off, sel >> 3, &d) < 0)
-		return STEP_INVALID;
-	if (!d.present || !d.s || d.l || !d.db || !(d.type & 0x08))
-		return STEP_INVALID;
-
-	g_cs_desc = d;
-	g_sregs.cs.base = d.base;
-	g_sregs.cs.limit = d.limit;
-	g_sregs.cs.db = d.db;
-	g_sregs.cs.g = d.g;
-	g_sregs.cs.type = d.type;
-	g_sregs.cs.present = 1;
-	g_sregs.cs.selector = sel;
+	if (!g_gdt_valid || sel == 0 || sel + 7 > g_gdt_limit) {
+		advance(prefixed ? 7 : 5);
+		raise_fault(13, sel);
+		return STEP_FAULT;
+	}
+	read_descriptor(g_gdt_base, sel >> 3, &d);
+	if (!d.present || !d.s || d.l || !d.db || !(d.type & 0x08)) {
+		advance(prefixed ? 7 : 5);
+		raise_fault(13, sel);
+		return STEP_FAULT;
+	}
 
 	cpu.eip = target;
 	cpu.db = 1;
+	return STEP_CONTINUE;
+}
+
+/*
+ * lidt, in the three encodings we meet:
+ *   0F 01 1E disp16   -- real mode / 16-bit operand (NASM picks this)
+ *   0F 01 1D disp32   -- 32-bit operand (GNU as picks this in 32-bit mode)
+ *   66 0F 01 1D disp32 -- explicit 16-bit pseudo-descriptor, 32-bit address
+ * `op_pc` is the address of the 0F byte so the prefixed form can reuse it.
+ */
+static enum step_result do_lidt_at(uint16_t op_pc, int disp32, int len)
+{
+	uint32_t operand;
+
+	operand = disp32 ? rd32((uint16_t)(op_pc + 3))
+			 : rd16((uint16_t)(op_pc + 3));
+	g_idt_limit = rd16((uint16_t)operand);
+	g_idt_base = rd32((uint16_t)(operand + 2));
+	g_idt_valid = 1;
+	cpu.eip += len;
+	if (!cpu.db)
+		cpu.eip &= 0xFFFF;
+	return STEP_CONTINUE;
+}
+
+static enum step_result do_lgdt(void)
+{
+	uint16_t pc = at();
+	uint16_t operand = rd16((uint16_t)(pc + 3));
+
+	g_gdt_limit = rd16(operand);
+	g_gdt_base = rd32((uint16_t)(operand + 2));
+	g_gdt_valid = 1;
+	advance(5);
 	return STEP_CONTINUE;
 }
 
@@ -247,36 +318,67 @@ static enum step_result step(void)
 {
 	uint8_t op = fetch8();
 
-
+	/* ---------------- real mode ---------------- */
 	if (!cpu.pm) {
-		/* ---------------- real mode ---------------- */
 		if (op >= 0xB8 && op <= 0xBF) {
 			cpu.gpr[op - 0xB8] = rd16((uint16_t)(at() + 1));
 			advance(3);
 			return STEP_CONTINUE;
 		}
 		switch (op) {
-		case 0xCD: /* int imm8: not emulated */
-			return STEP_SHUTDOWN;
 		case 0xFA: /* cli */
-			advance(1);
-			return STEP_CONTINUE;
-		case 0xFB: /* sti */
 			advance(1);
 			return STEP_CONTINUE;
 		case 0x90: /* nop */
 			advance(1);
 			return STEP_CONTINUE;
+		case 0x0F: {
+			uint16_t pc = at();
+			uint8_t op2 = mem_rd((uint16_t)(pc + 1));
+			uint8_t modrm = mem_rd((uint16_t)(pc + 2));
+
+			if (op2 == 0x01 && modrm == 0x16) /* lgdt m16&32 */
+				return do_lgdt();
+			if (op2 == 0x01 && modrm == 0x1D) /* lidt disp32 */
+				return do_lidt_at(pc, 1, 7);
+			/* mov eax, cr0 / mov cr0, eax work the same in both modes */
+			if (op2 == 0x20 && modrm == 0xC0) {
+				cpu.gpr[R_AX] = cpu.pm ? 1u : 0u;
+				advance(3);
+				return STEP_CONTINUE;
+			}
+			if (op2 == 0x22 && modrm == 0xC0) {
+				cpu.pm = (cpu.gpr[R_AX] & 1) != 0;
+				advance(3);
+				return STEP_CONTINUE;
+			}
+			fprintf(stderr, "fakekvm: real-mode 0F %02x /%d unsupported\n",
+				op2, (modrm >> 3) & 7);
+			return STEP_INVALID;
+		}
+		case 0x66: { /* or eax, imm8 / far jmp with 32-bit offset */
+			uint16_t pc = at();
+			uint8_t op2 = mem_rd((uint16_t)(pc + 1));
+
+			if (op2 == 0xEA)
+				return do_ljmp(1);
+			if (op2 == 0x83 && mem_rd((uint16_t)(pc + 2)) == 0xC8) {
+				cpu.gpr[R_AX] |= mem_rd((uint16_t)(pc + 3));
+				advance(4);
+				return STEP_CONTINUE;
+			}
+			return STEP_INVALID;
+		}
+		case 0xEA:
+			return do_ljmp(0);
 		default:
+			/* lodsb / test / jz / jmp / out / hlt behave the same in
+			 * both modes; they are handled by the shared switch below. */
 			break;
 		}
 	}
 
-	/* 0xEA must be handled before the generic 0x66 prefix logic: the prefixed
-	 * far jump shares the opcode but has a different operand layout. */
-	if (op == 0xEA)
-		return do_ljmp(0);
-
+	/* ---------------- 32-bit protected mode ---------------- */
 	switch (op) {
 	case 0xFA: /* cli */
 		advance(1);
@@ -285,44 +387,27 @@ static enum step_result step(void)
 		advance(1);
 		return STEP_CONTINUE;
 
-	case 0x0F: { /* two-byte opcodes */
+	case 0x0F: {
 		uint8_t op2 = mem_rd((uint16_t)(at() + 1));
+		uint8_t modrm = mem_rd((uint16_t)(at() + 2));
 
-		if (op2 == 0x01) { /* lgdt m16&32 (48-bit) */
-			uint8_t modrm = mem_rd((uint16_t)(at() + 2));
-
-			if (modrm == 0x16) { /* lgdt [disp16] */
-				uint16_t off = (uint16_t)at();
-				uint16_t operand = rd16((uint16_t)(off + 3));
-
-				g_gdt_limit = rd16(operand);
-				g_gdt_base = rd32((uint16_t)(operand + 2));
-				g_gdt_valid = 1;
-				/* base is a guest-physical address (base-0 flat
-				 * segments in real mode) */
-				if (g_region != NULL &&
-				    g_gdt_base >= g_region_gpa &&
-				    g_gdt_base - g_region_gpa + g_gdt_limit + 1
-					    <= g_region_size) {
-					g_gdt_host_off =
-						gpa_to_host_off(g_gdt_base);
-					g_gdt_host_known = 1;
-				} else {
-					g_gdt_host_known = 0;
-				}
-				advance(5);
-				return STEP_CONTINUE;
-			}
-			return STEP_INVALID;
+		if (op2 == 0x0B) { /* UD2 -> #UD(6) */
+			advance(2);
+			raise_fault(6, 0);
+			return STEP_FAULT;
 		}
-		if (op2 == 0x20 && mem_rd((uint16_t)(at() + 2)) == 0xC0) {
-			/* mov r32, cr0 */
+		if (op2 == 0x01 && modrm == 0x16) /* lgdt m16&32 */
+			return do_lgdt();
+		if (op2 == 0x01 && modrm == 0x1E) /* lidt m16&32, disp16 */
+			return do_lidt_at(at(), 0, 5);
+		if (op2 == 0x01 && modrm == 0x1D) /* lidt m16&32, disp32 */
+			return do_lidt_at(at(), 1, 7);
+		if (op2 == 0x20 && modrm == 0xC0) { /* mov eax, cr0 */
 			cpu.gpr[R_AX] = cpu.pm ? 1u : 0u;
 			advance(3);
 			return STEP_CONTINUE;
 		}
-		if (op2 == 0x22 && mem_rd((uint16_t)(at() + 2)) == 0xC0) {
-			/* mov cr0, r32 */
+		if (op2 == 0x22 && modrm == 0xC0) { /* mov cr0, eax */
 			cpu.pm = (cpu.gpr[R_AX] & 1) != 0;
 			advance(3);
 			return STEP_CONTINUE;
@@ -330,104 +415,76 @@ static enum step_result step(void)
 		return STEP_INVALID;
 	}
 
-	case 0x66: /* operand-size prefix: legal in both modes */
-		{
-			/* Every table below is defined on the *unprefixed* opcode,
-			 * so decode at()+1 and then advance past the prefix too. */
-			uint16_t pc = at();
-			uint8_t op2 = mem_rd((uint16_t)(pc + 1));
+	case 0x66: { /* operand-size prefix */
+		uint16_t pc = at();
+		uint8_t op2 = mem_rd((uint16_t)(pc + 1));
 
-			if (op2 == 0xEA) /* 66 EA: enter 32-bit code */
-				return do_ljmp(1);
-
-			/* or eax, imm8 -- the "set CR0.PE" idiom; used in real mode
-			 * as well, so it comes before the mode check. */
-			if (op2 == 0x83 && mem_rd((uint16_t)(pc + 2)) == 0xC8) {
-				cpu.gpr[R_AX] |= mem_rd((uint16_t)(pc + 3));
-				advance(4);
-				return STEP_CONTINUE;
-			}
-
-			if (!cpu.pm)
-				return STEP_INVALID;
-
-			/* 66 B8+r: mov r16, imm16 (the prefix *shrinks* the
-			 * operand to 16 bits). Encoding length is 4, not 6 --
-			 * getting this wrong silently skips instructions. */
-			if (op2 >= 0xB8 && op2 <= 0xBF) {
-				cpu.gpr[op2 - 0xB8] =
-					(cpu.gpr[op2 - 0xB8] & 0xFFFF0000u) |
-					rd16((uint16_t)(pc + 2));
-				advance(4);
-				return STEP_CONTINUE;
-			}
-			return STEP_INVALID;
-		}
-
-	case 0x8E: /* mov Sreg, r/m16 (register form) */
-		if (!cpu.pm)
-			return STEP_INVALID;
-		{
-			enum { ES = 0, CS = 1, SS = 2, DS = 3, FS = 4, GS = 5 };
-			uint8_t modrm = mem_rd((uint16_t)(cpu.eip + 1));
-			int seg = (modrm >> 3) & 7;
-			int reg = modrm & 7;
-			const struct kvm_segment *want = NULL;
-
-			switch (seg) {
-			case ES: want = &g_sregs.es; break;
-			case SS: want = &g_sregs.ss; break;
-			case DS: want = &g_sregs.ds; break;
-			case FS: want = &g_sregs.fs; break;
-			case GS: want = &g_sregs.gs; break;
-			default: return STEP_INVALID; /* loading CS needs far jmp */
-			}
-			{
-				uint16_t sel = (uint16_t)cpu.gpr[reg];
-				struct kvm_segment sd;
-
-				/* The selector must point at a readable GDT
-				 * entry... */
-				if (!g_gdt_valid || !g_gdt_host_known ||
-				    sel == 0 || sel + 7 > g_gdt_limit)
-					return STEP_INVALID;
-				if (read_descriptor(g_gdt_host_off, sel >> 3,
-						    &sd) < 0)
-					return STEP_INVALID;
-				/* ...and it must be a 32-bit data descriptor,
-				 * not some random byte in the table. */
-				if (!sd.present || !sd.s || sd.l || !sd.db ||
-				    (sd.type & 0x08))
-					return STEP_INVALID;
-			}
-			(void)want;
-			advance(2);
+		if (op2 == 0x0F && mem_rd((uint16_t)(pc + 2)) == 0x01 &&
+		    mem_rd((uint16_t)(pc + 3)) == 0x1D) /* 66 0F 01 1D lidt */
+			return do_lidt_at((uint16_t)(pc + 1), 1, 7);
+		if (op2 == 0xEA)
+			return do_ljmp(1);
+		/* 66 B8+r: mov r16, imm16 -- four bytes, not six */
+		if (op2 >= 0xB8 && op2 <= 0xBF) {
+			cpu.gpr[op2 - 0xB8] =
+				(cpu.gpr[op2 - 0xB8] & 0xFFFF0000u) |
+				rd16((uint16_t)(pc + 2));
+			advance(4);
 			return STEP_CONTINUE;
 		}
+		if (op2 == 0xBA) { /* mov dx, imm16 */
+			cpu.gpr[R_DX] = rd16((uint16_t)(pc + 2));
+			advance(4);
+			return STEP_CONTINUE;
+		}
+		return STEP_INVALID;
+	}
 
-	case 0xBC:
-		/* 32-bit: mov esp, imm32 ; 16-bit: mov sp, imm16 */
+	case 0xEA: /* ljmp ptr32:16 (no prefix): not used by our payloads */
+		return do_ljmp(0);
+
+	case 0x8E: { /* mov Sreg, r/m16 (register form) */
 		if (!cpu.pm)
 			return STEP_INVALID;
-		if (cpu.db) {
-			cpu.gpr[R_SP] = rd32((uint16_t)(cpu.eip + 1));
-			advance(5);
-		} else {
-			cpu.gpr[R_SP] = rd16((uint16_t)(cpu.eip + 1));
-			advance(3);
+		enum { ES = 0, SS = 2, DS = 3, FS = 4, GS = 5 };
+		uint8_t modrm = mem_rd((uint16_t)(cpu.eip + 1));
+		int seg = (modrm >> 3) & 7;
+		int reg = modrm & 7;
+		uint16_t sel = (uint16_t)cpu.gpr[reg];
+		struct kvm_segment sd;
+
+		if (seg == 1) /* loading CS needs a far jump */
+			return STEP_INVALID;
+		(void)ES;
+		/* The selector must name a 32-bit data descriptor inside the
+		 * guest's own GDT; anything else is a genuine #GP(sel). */
+		if (!g_gdt_valid || sel == 0 || sel + 7 > g_gdt_limit) {
+			advance(2);
+			raise_fault(13, sel);
+			return STEP_FAULT;
 		}
+		read_descriptor(g_gdt_base, sel >> 3, &sd);
+		if (!sd.present || !sd.s || sd.l || !sd.db || (sd.type & 0x08)) {
+			advance(2);
+			raise_fault(13, sel);
+			return STEP_FAULT;
+		}
+		advance(2);
+		return STEP_CONTINUE;
+	}
+
+	case 0xBC: /* mov esp, imm32 */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		cpu.gpr[R_SP] = rd32((uint16_t)(cpu.eip + 1));
+		advance(5);
 		return STEP_CONTINUE;
 
-	case 0xBE: /* mov esi, imm32 / mov si, imm16 */
+	case 0xBE: /* mov esi, imm32 */
 		if (!cpu.pm)
 			return STEP_INVALID;
-		if (cpu.db) {
-			cpu.gpr[R_SI] = rd32((uint16_t)(cpu.eip + 1));
-			advance(5);
-		} else {
-			cpu.gpr[R_SI] = rd16((uint16_t)(cpu.eip + 1));
-			advance(3);
-		}
+		cpu.gpr[R_SI] = rd32((uint16_t)(cpu.eip + 1));
+		advance(5);
 		return STEP_CONTINUE;
 
 	case 0xBA: /* mov dx, imm16 */
@@ -438,15 +495,14 @@ static enum step_result step(void)
 		return STEP_CONTINUE;
 
 	case 0xAC: /* lodsb */
-		cpu.gpr[R_AX] = (cpu.gpr[R_AX] & 0xFF00) | mem_rd((uint16_t)cpu.gpr[R_SI]);
+		cpu.gpr[R_AX] = (cpu.gpr[R_AX] & 0xFF00) |
+				mem_rd((uint16_t)cpu.gpr[R_SI]);
 		cpu.gpr[R_SI]++;
 		advance(1);
 		return STEP_CONTINUE;
 
 	case 0x84: { /* test al, al */
-		uint8_t modrm = mem_rd((uint16_t)(at() + 1));
-
-		if (modrm != 0xC0)
+		if (mem_rd((uint16_t)(cpu.eip + 1)) != 0xC0)
 			return STEP_INVALID;
 		cpu.zf = ((cpu.gpr[R_AX] & 0xFF) == 0);
 		advance(2);
@@ -454,29 +510,64 @@ static enum step_result step(void)
 	}
 
 	case 0x74: { /* jz rel8 */
-		int8_t rel = (int8_t)mem_rd((uint16_t)(at() + 1));
-		uint32_t next = (uint32_t)at() + 2;
+		int8_t rel = (int8_t)mem_rd((uint16_t)(cpu.eip + 1));
+		uint32_t next = (uint32_t)cpu.eip + 2;
 
-		if (cpu.zf) {
-			if (cpu.db)
-				cpu.eip = (int32_t)(next + rel);
-			else
-				cpu.eip = (int32_t)((next + rel) & 0xFFFF);
-		} else {
+		if (cpu.zf)
+			cpu.eip = (int32_t)(next + (uint32_t)rel);
+		else
 			advance(2);
-		}
 		return STEP_CONTINUE;
 	}
 
 	case 0xEB: { /* jmp rel8 */
-		int8_t rel = (int8_t)mem_rd((uint16_t)(at() + 1));
+		int8_t rel = (int8_t)mem_rd((uint16_t)(cpu.eip + 1));
 
-		if (cpu.db)
-			cpu.eip += 2 + rel;
-		else
-			cpu.eip = (cpu.eip + 2 + rel) & 0xFFFF;
+		cpu.eip = (int32_t)((uint32_t)cpu.eip + 2 + (uint32_t)rel);
 		return STEP_CONTINUE;
 	}
+
+	case 0x50: /* push eax */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		push32(cpu.gpr[R_AX]);
+		advance(1);
+		return STEP_CONTINUE;
+	case 0x52: /* push edx */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		push32(cpu.gpr[R_DX]);
+		advance(1);
+		return STEP_CONTINUE;
+	case 0x58: /* pop eax */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		cpu.gpr[R_AX] = pop32();
+		advance(1);
+		return STEP_CONTINUE;
+	case 0x5A: /* pop edx */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		cpu.gpr[R_DX] = pop32();
+		advance(1);
+		return STEP_CONTINUE;
+
+	case 0xE8: { /* call rel32 */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		int32_t rel = (int32_t)host_rd32(g_region_gpa +
+						 (uint32_t)(cpu.eip + 1));
+
+		push32((uint32_t)(cpu.eip + 5));
+		cpu.eip = (int32_t)((uint32_t)(cpu.eip + 5) + (uint32_t)rel);
+		return STEP_CONTINUE;
+	}
+
+	case 0xC3: /* ret */
+		if (!cpu.pm)
+			return STEP_INVALID;
+		cpu.eip = (int32_t)pop32();
+		return STEP_CONTINUE;
 
 	case 0xEE: /* out dx, al */
 		advance(1);
@@ -525,24 +616,54 @@ static int fake_run(void)
 			g_run->exit_reason = KVM_EXIT_HLT;
 			return 0;
 		}
+		if (r == STEP_FAULT) {
+			/* A real CPU transfers control to the IDT gate when one is
+			 * present and triple-faults when there is none. We can do
+			 * the transfer but not the exception frame, so guest
+			 * handlers here must jump to a fixed continuation instead
+			 * of using IRET (see the header comment). */
+			if (!guest_has_gate((unsigned)g_fault_vec)) {
+				g_run->exit_reason = KVM_EXIT_SHUTDOWN;
+				return 0;
+			}
+			{
+				uint64_t gpa = g_idt_base +
+					       (uint64_t)g_fault_vec * 8;
+				uint32_t off = host_rd16(gpa) |
+					       ((uint32_t)host_rd16(gpa + 6) << 16);
+
+				fprintf(stderr,
+					"fakekvm: delivering #%d to 0x%08x "
+					"(no exception frame pushed)\n",
+					g_fault_vec, off);
+				cpu.eip = (int32_t)off;
+				cpu.pm = 1;
+				cpu.db = 1;
+				g_fault_vec = -1;
+				continue;
+			}
+		}
 		if (r == STEP_SHUTDOWN) {
 			g_run->exit_reason = KVM_EXIT_SHUTDOWN;
 			return 0;
 		}
 
-		/* Unsupported opcode: report it loudly, then shut down the way a
-		 * triple fault would. */
 		fprintf(stderr,
-			"fakekvm: unsupported opcode 0x%02x at %04x:%04x (pm=%d)\n",
-			mem_rd((uint16_t)at()),
-			g_sregs.cs.selector,
-			(uint16_t)at(), cpu.pm);
+			"fakekvm: unsupported opcode 0x%02x at %04x:%08x "
+			"(pm=%d db=%d)\n",
+			mem_rd(at()), g_sregs.cs.selector, (uint32_t)cpu.eip,
+			cpu.pm, cpu.db);
 		g_run->exit_reason = KVM_EXIT_SHUTDOWN;
 		return 0;
 	}
 }
 
-/* ------------------------------------------------------------ file hooks */
+/* ================================================================ file hooks */
+
+static void *resolve(const char *name)
+{
+	return dlsym(RTLD_NEXT, name);
+}
 
 static int fake_open(const char *path, int flags, mode_t mode)
 {
@@ -581,8 +702,8 @@ int open(const char *path, int flags, ...)
 	return fake_open(path, flags, mode);
 }
 
-/* The VMM is built with -D_FILE_OFFSET_BITS=64, so its open() resolves to
- * open64. Both symbols must be interposed or the shim is silently bypassed. */
+/* The VMM builds with -D_FILE_OFFSET_BITS=64, so its open() resolves to open64.
+ * Both symbols must be interposed or the shim is silently bypassed. */
 int open64(const char *path, int flags, ...)
 {
 	va_list ap;
@@ -629,13 +750,12 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 	return fake_mmap(addr, len, prot, flags, fd, off);
 }
 
-/* Same -D_FILE_OFFSET_BITS=64 story as open64: the caller uses mmap64. */
 void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
 	return fake_mmap(addr, len, prot, flags, fd, off);
 }
 
-/* ---------------------------------------------------------------- ioctl */
+/* ==================================================================== ioctl */
 
 static int fake_ioctl(int fd, unsigned long req, void *arg)
 {
@@ -679,13 +799,16 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 		case KVM_SET_REGS:
 			memcpy(&g_regs, arg, sizeof(g_regs));
 			g_have_regs = 1;
-			/* Installing registers is a reset, and entry state comes
-			 * from the VMM, so this genuinely tests its setup. */
+			/* Installing registers is a reset: entry state comes from
+			 * the VMM, so this genuinely tests its setup. */
 			cpu.eip = (int32_t)g_regs.rip;
 			cpu.db = 0;
 			cpu.pm = 0;
 			cpu.zf = 1;
 			memset(cpu.gpr, 0, sizeof(cpu.gpr));
+			g_gdt_valid = 0;
+			g_idt_valid = 0;
+			g_fault_vec = -1;
 			return 0;
 		case KVM_GET_SREGS:
 			memcpy(arg, &g_sregs, sizeof(g_sregs));
@@ -706,10 +829,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 	return -1;
 }
 
-/*
- * Interpose ioctl(). glibc exposes it as a variadic symbol, so match that and
- * forward anything that is not ours to the real libc.
- */
+/* glibc declares ioctl as variadic; match that and forward the rest. */
 int ioctl(int fd, unsigned long req, ...)
 {
 	static int (*real_ioctl)(int, unsigned long, void *);
