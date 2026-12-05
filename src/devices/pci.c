@@ -240,6 +240,14 @@ static void pio_out(struct vm *vm, void *dev, uint16_t port, int width,
 	unsigned slot, fn, reg;
 
 	(void)vm;
+	/* 0xCF8 is a 32-bit register, and `outw`/`outb` to it are legal: a guest
+	 * may program the low half first. Ignoring those writes leaves the
+	 * address register holding an older value, which a scan cannot tell
+	 * apart from a bus that has nothing on it. */
+	if (port != PCI_CONFIG_ADDR &&
+	    (port < PCI_CONFIG_DATA || port >= PCI_CONFIG_DATA + 4)) {
+		return;
+	}
 	if (port == PCI_CONFIG_ADDR) {
 		host->addr_port = addr;
 		return;
@@ -352,16 +360,48 @@ int pci_host_mmio(struct vm *vm, struct pci_host *host, uint64_t addr,
 	return 0;
 }
 
+static void pci_host_bridge_setup(void)
+{
+	static int done;
+
+	if (done)
+		return;
+	done = 1;
+	memset(&pci_host_bridge, 0, sizeof(pci_host_bridge));
+	pci_host_bridge.vendor_id = PCI_HOST_VENDOR;
+	pci_host_bridge.device_id = PCI_HOST_DEVICE;
+	pci_host_bridge.revision = 0x02;
+	pci_host_bridge.class_code = 0x06;   /* bridge */
+	pci_host_bridge.subclass = 0x00;     /* host bridge */
+	pci_host_bridge.prog_if = 0x00;
+}
+
 static int pci_host_init_dev(struct vm *vm, void *dev)
 {
 	struct pci_host *host = dev;
 
 	(void)vm;
 	pci_host_init(host);
-	log_info("pci: config mechanism #1 on 0x%03x/0x%03x, bus 0",
-		 PCI_CONFIG_ADDR, PCI_CONFIG_DATA);
+	/* Slot 0 is the bridge itself. A bus whose slot 0 is empty is a bus a
+	 * firmware cannot attach bus 0 to -- see the comment in pci.h. */
+	pci_host_bridge_setup();
+	if (pci_host_add(host, 0, &pci_host_bridge) < 0)
+		return -1;
+	log_info("pci: config mechanism #1 on 0x%03x/0x%03x, bus 0, host "
+		 "bridge %04x:%04x at 00:00.0",
+		 PCI_CONFIG_ADDR, PCI_CONFIG_DATA, PCI_HOST_VENDOR,
+		 PCI_HOST_DEVICE);
 	return 0;
 }
+
+/*
+ * 00:00.0 -- the host bridge function.
+ *
+ * Class 0x06/0x00 is "bridge, host": a firmware looks for exactly this when it
+ * decides whether a bus has a root bridge behind it. header type 0 because this
+ * is an endpoint as far as config space is concerned.
+ */
+struct pci_device pci_host_bridge;
 
 const struct device_ops pci_host_ops = {
 	.name = "pci-host",

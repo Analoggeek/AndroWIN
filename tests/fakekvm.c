@@ -1380,7 +1380,13 @@ shared:
 			return STEP_INVALID;
 		{
 			uint8_t modrm = mem_rd((uint32_t)(at() + 1));
-			uint8_t imm = mem_rd((uint32_t)(at() + 2));
+			/* imm8 is sign-extended to the operand size, which is the
+			 * whole reason `cmp $0xFFFFFFFF, %eax` assembles to 83 F8
+			 * FF rather than to 3D. Zero-extending it made -1 compare
+			 * as +255, so a payload checking a 32-bit id against
+			 * 0xFFFFFFFF took the failure branch every time. */
+			uint32_t imm = (uint32_t)(int32_t)(int8_t)
+				mem_rd((uint32_t)(at() + 2));
 			int reg = modrm & 7;
 			int ext = (modrm >> 3) & 7;
 
@@ -1520,7 +1526,8 @@ shared:
 		}
 		if (op2 == 0x83) { /* 66 83 /x ib: 16-bit group 1 */
 			uint8_t modrm = mem_rd((uint32_t)(pc + 2));
-			uint8_t imm = mem_rd((uint32_t)(pc + 3));
+			uint32_t imm = (uint32_t)(int32_t)(int8_t)
+				mem_rd((uint32_t)(pc + 3));
 			int reg = modrm & 7;
 
 			if ((modrm & 0xC0) != 0xC0)
@@ -1741,7 +1748,7 @@ shared:
 
 		cpu.gpr[R_CX]--;
 		if (cpu.gpr[R_CX] != 0)
-			cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+			set_eip_linear(at() + 2 + (uint32_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1751,7 +1758,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (!cpu.cf)
-			cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+			set_eip_linear(at() + 2 + (uint32_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1761,7 +1768,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (cpu.cf)
-			cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+			set_eip_linear(at() + 2 + (uint32_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1771,7 +1778,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (!cpu.cf && !cpu.zf)
-			cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+			set_eip_linear(at() + 2 + (uint32_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1781,7 +1788,7 @@ shared:
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
 		if (!cpu.zf)
-			cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+			set_eip_linear(at() + 2 + (uint32_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1789,10 +1796,10 @@ shared:
 
 	case 0x74: { /* jz rel8 */
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
-		uint32_t next = (uint32_t)cpu.eip + 2;
+		uint32_t lin = at();
 
 		if (cpu.zf)
-			cpu.eip = next + (uint32_t)rel;
+			set_eip_linear(lin + 2 + (uint32_t)rel);
 		else
 			advance(2);
 		return STEP_CONTINUE;
@@ -1801,7 +1808,7 @@ shared:
 	case 0xEB: { /* jmp rel8 */
 		int8_t rel = (int8_t)mem_rd((uint32_t)(at() + 1));
 
-		cpu.eip = cpu.eip + 2 + (uint32_t)rel;
+		set_eip_linear(at() + 2 + (uint32_t)rel);
 		return STEP_CONTINUE;
 	}
 
@@ -2398,8 +2405,9 @@ static int fake_run(void)
 			set_r8(0, v);
 		else if (g_io_width == 2)
 			gpr_set16(0, (uint16_t)v);
-		else
+		else {
 			cpu.gpr[g_io_in_reg] = v;
+		}
 		g_io_in_reg = -1;
 	}
 	if (g_mmio_reg >= 0) {

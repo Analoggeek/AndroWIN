@@ -1189,6 +1189,7 @@ FW_RESET=${16:-build/guest/fwreset.bin}
 FWCFG_UNIT=${17:-build/tests/fwcfg_test}
 FWCFG_PAYLOAD=${18:-build/guest/fwcfg.bin}
 KVM_ORDER=${19:-build/tests/kvm_order_test}
+PCISCAN=${20:-build/guest/pciscan.bin}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1419,6 +1420,42 @@ if [ -f "$KVM_ORDER" ] && have_runner; then
 		pass "[$label] VMM created the irqchip and PIT before running the guest" ;;
 	*)	bad  "[$label] VMM created the irqchip and PIT (got: $(printf '%s' "$vmm_out" | grep -c irqchip) mentions)" ;;
 	esac
+fi
+
+# --------------------------------------------------------------- milestone 12e
+# PCI config space from firmware's side. UEFI's PciHostBridgeDxe walks every slot
+# and needs 00:00.0 to answer: a bus whose slot 0 reads 0xFFFF has no root bridge
+# to attach to, so no BAR is ever assigned and no driver is ever bound -- without
+# a word of complaint.
+if have_runner && [ -f "$PCISCAN" ]; then
+	trace=$(run_guest "$PCISCAN" --firmware "$PCISCAN" -vv 2>&1 >/dev/null)
+	case "$trace" in
+	*"pci: slot 0 = 8086:1237 (class 06:00)"*)
+		# "slot 0 = ..." is logged when a device is attached; prove it is
+		# reachable through the config ports, not merely registered.
+		pass "[$label] M12 host bridge answers at 00:00.0" ;;
+	*)	bad  "[$label] M12 host bridge answers at 00:00.0 (got: $(printf '%s' "$trace" | grep 'pci:' | head -2 | tr '\n' ' '))" ;;
+	esac
+	out=$(run_guest "$PCISCAN" --firmware "$PCISCAN" 2>/dev/null)
+	if [ "$out" = "PCI OK" ]; then
+		pass "[$label] M12 firmware-style PCI scan passed (id, class, header, empty slot, BAR sizing)"
+	else
+		bad "[$label] M12 firmware-style PCI scan passed (got: $out)"
+	fi
+	# 0xCF8 and 0xCFC must both have been touched: a scan that reads without
+	# ever selecting an address is reading whatever was there before.
+	case "$trace" in
+	*"port=0xcf8"*"port=0xcfc"*)
+		pass "[$label] M12 PCI scan used 0xCF8 and 0xCFC" ;;
+	*)	bad  "[$label] M12 PCI scan used 0xCF8 and 0xCFC" ;;
+	esac
+	case "$trace" in
+	*"run: every guest access was answered"*)
+		pass "[$label] M12 PCI scan left no access unhandled" ;;
+	*)	bad  "[$label] M12 PCI scan left an access unhandled (got: $(printf '%s' "$trace" | grep 'unhandled' | head -1))" ;;
+	esac
+elif [ -f "$PCISCAN" ]; then
+	skp "M12 PCI scan (no KVM and no fake shim)"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

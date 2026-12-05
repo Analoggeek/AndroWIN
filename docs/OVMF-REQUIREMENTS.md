@@ -213,7 +213,7 @@ console, with the firmware's own debug output visible above it.
 | 2 | reset into flash at the top of 4 GiB, CODE read-only | done, observed |
 | 3 | fw_cfg (`0x510`/`0x511`), signature/version/RAM size/file dir/`etc/e820` | done, observed |
 | 4 | in-kernel irqchip (IOAPIC `0xFEC00000`, LAPIC `0xFEE00000`) + PIT | done, observed |
-| 5 | PCI config windows `0xCF8`/`0xCFC` reachable from firmware | partly: the bridge exists, firmware has not reached it yet |
+| 5 | PCI config windows `0xCF8`/`0xCFC` reachable from firmware, host bridge at 00:00.0 | done, observed |
 | 6 | 16550 on `0x3F8` as a real BRIEF-aligned device | done (milestone 9) |
 | 7 | boot a shell image through the disk device | not started |
 
@@ -264,3 +264,23 @@ Guest RAM that covers that address makes `KVM_CREATE_VCPU` fail with `-EEXIST`,
 which reads as a memory-slot problem. There is no RAM there in this VMM (2 MiB
 default, and RAM is a single region from zero), but a future larger RAM size must
 leave that page alone.
+
+### Step 5 note: a bus with no host bridge is a bus nothing can attach to
+
+`00:00.0` was empty. Every other slot could answer and a firmware would still
+have nothing to hang bus 0 off: `PciHostBridgeDxe` builds a root bridge per bus,
+and a slot 0 that reads `0xFFFF` means the bus is not there. It does not fail
+loudly -- no BAR is ever assigned, so no driver is ever bound, and the boot ends
+somewhere unrelated.
+
+The identity is QEMU's i440FX (`8086:1237`, class `06:00`, header type `00`),
+because that is the machine every x86 firmware has been tested against. An
+unknown host bridge gets quirk handling that has never been run.
+
+Two smaller things fell out of this step:
+
+* `0xCF8` is a 32-bit register but a guest may write it with `outw`/`outb`. The
+  bridge ignored anything that was not a 32-bit access, which leaves the address
+  register holding a stale value -- indistinguishable, from the scan's side, from
+  an empty bus.
+* `KVM`-side: nothing. This step is entirely in the guest-visible device model.

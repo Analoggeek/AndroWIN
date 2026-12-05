@@ -136,4 +136,26 @@ int pci_host_add(struct pci_host *host, int slot, struct pci_device *dev);
  * bus never sees a window with no bridge behind it. */
 extern const struct device_ops pci_host_ops;
 
+/*
+ * The host bridge itself, at 00:00.0, as a device.
+ *
+ * This is not the same thing as pci_host_ops. That one is the *window* -- the
+ * two I/O ports a guest uses to reach config space. This one is the *function*
+ * that answers from slot 0, and until now the slot was empty.
+ *
+ * An empty slot 0 is a bus with no host bridge on it, and a firmware notices:
+ * UEFI's PciHostBridgeDxe walks every slot, builds a root bridge per bus, and
+ * has nothing to attach bus 0 to. It does not fail loudly. It ends up with a
+ * bus that has no windows, and then cannot hand a BAR out to anything.
+ *
+ * The identity is QEMU's i440FX (8086:1237), because that is the machine every
+ * x86 firmware in existence has been tested against. Making up a vendor pair
+ * here would mean the firmware has never seen this machine before, and the
+ * quirks it applies to unknown host bridges are the ones that do not boot.
+ */
+#define PCI_HOST_VENDOR  0x8086
+#define PCI_HOST_DEVICE  0x1237
+
+extern struct pci_device pci_host_bridge;
+
 #endif /* VMMON_PCI_H */

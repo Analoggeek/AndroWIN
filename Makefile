@@ -83,6 +83,16 @@ $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 # different requirement from the shipped guests' byte-identical twins.
 GUEST_DEBUGCON := $(BUILD)/guest/debugcon.bin
 
+# M12 step 5 payload: scan PCI config space the way firmware does.
+GUEST_PCISCAN := $(BUILD)/guest/pciscan.bin
+
+$(GUEST_PCISCAN): guest/pciscan_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/pciscan.o guest/pciscan_gas.s
+	ld -m elf_i386 -Ttext 0 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/pciscan.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+
 # M12 step 4: the interrupt-hardware ordering rules, asserted against whatever
 # /dev/kvm is present.
 KVM_ORDER_TEST := $(BUILD)/tests/kvm_order_test
@@ -282,12 +292,12 @@ check-kvm:
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
       $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
-      $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST)
+      $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
 		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
-		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST)
+		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)
