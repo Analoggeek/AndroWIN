@@ -1,0 +1,206 @@
+# What OVMF needs from a VMM, and why
+
+Milestone 12 makes `vmmon` boot `OVMF` — the open-source UEFI firmware that
+QEMU uses — from `CODE.fd` and `VARS.fd`, instead of jumping straight into a
+Linux kernel. This document is the analysis that comes *before* the code: what
+the firmware touches, in the order it touches it, and what each requirement
+costs.
+
+Everything below was read out of the edk2 tree at `edk2-stable202308`
+(`OvmfPkg/`) and the binary at `DEBUGX64_OVMF_CODE.fd`
+(3 653 632 bytes = `0x37C000`). Where a claim is about the binary rather than
+the source, it says so.
+
+---
+
+## 1. The firmware image is not where RAM is
+
+`OVMF_CODE.fd` is a *pflash* image: NOR flash, mapped into the top of the
+4 GiB address space, not into RAM. The reset vector is its last 16 bytes:
+
+```
+0xFFFFFFF0: 0f 20 c0        mov  eax, cr0
+0xFFFFFFF3: a8 01           test al, 1          ; already in protected mode?
+0xFFFFFFF5: 74 05           jz   .real
+0xFFFFFFF7: e9 0c ff ff ff  jmp  Main32        ; 32-bit entry
+0xFFFFFFFC: e9 f1 fe        jmp  EarlyBspInitReal16
+0xFFFFFFFE: 90              nop
+```
+
+So the CPU must reset with `CS:IP = F000:FFF0`, which is the *alias* of
+`0xFFFFFFF0` — the top 64 KiB of the 4 GiB space. That means:
+
+* A memory region of the firmware's size, **anchored to end at 4 GiB**, i.e.
+  mapped at `0x100000000 - size`. For this image that is
+  `0xFFFFC34000`..`0x100000000`.
+* The first instruction executed is in *real mode*, at `0xFFFFFFF0`, which is
+  only reachable when the CPU's segment base is `0xFFFF0000`. That is exactly
+  what reset state gives (`CS base = 0xFFFF0000`, `CS limit = 0xFFFF`), so the
+  vCPU's initial `sregs` must not be hand-built — it must be the architectural
+  reset state.
+
+Why this cannot simply be RAM: the firmware writes to its own code area during
+PEI (the `SEC/PEI` "temporary RAM" trick writes CAR variables below the FV),
+and if that area is writable the write corrupts the next boot. Real pflash is
+read-only from the guest's point of view except through the programming
+protocol, and `VARS.fd` is the only part that is persistently writable.
+
+## 2. Pflash emulation: CODE read-only, VARS file-backed
+
+Two regions, both mapped at the top of the address space:
+
+| Region | Guest access | Backing |
+|---|---|---|
+| `OVMF_CODE.fd` (`0x37C000`) | read-only | file, loaded once, `mprotect(PROT_READ)` |
+| `OVMF_VARS.fd` (`0x84000`) | read/write | file, mapped, changes flushed on exit |
+
+`VARS.fd` holds the UEFI variable store: boot order, `Boot####` entries, and
+everything `SetVariable()` writes. It is at the *top* of the pflash pair, so
+when OVMF grows past `0x37C000` the split moves and both regions have to be
+described as one flat device with a hole.
+
+The write path matters: the firmware programs the flash by writing an
+erase/program sequence to it. If writes are silently dropped the firmware
+cannot tell, and the variable store appears corrupt on the next boot. The
+device therefore has to *accept* writes and keep them, and reject writes to the
+CODE half with a visible message rather than a silent no-op.
+
+## 3. fw_cfg: ports `0x510` / `0x511`
+
+This is the first device the firmware touches, in SEC, before there is any
+console. From `OvmfPkg/Library/QemuFwCfgLib/`:
+
+```c
+QemuFwCfgSelectItem (QemuFwCfgItemSignature);
+Signature = QemuFwCfgRead32 ();          // must be 'Q','E','M','U'
+QemuFwCfgSelectItem (QemuFwCfgItemInterfaceVersion);
+Revision = QemuFwCfgRead32 ();           // DMA + file-dir bits
+```
+
+`QemuFwCfgSelectItem()` is `IoWrite16(0x510, item)`; data is
+`IoReadFifo8(0x511, size, ...)` — a *byte* port read `size` times, not a block
+read. Two things follow:
+
+* The selector is little-endian 16-bit; a 32-bit write must not appear. KVM
+  tells us the access size in `KVM_EXIT_IO`, so this is checkable.
+* The data port is a *stream*: consecutive reads walk forward through the
+  selected item, and the walk position must reset when the selector is written.
+
+The items OVMF asks for, from `OvmfPkg/Library/PlatformInitLib/`:
+
+| Item | Who | What it is | Needed to reach the shell? |
+|---|---|---|---|
+| `0x0000` signature | SEC | 4 bytes `QEMU` | **yes** |
+| `0x0001` interface version | SEC | u32 | **yes** |
+| `0x0002` system state | anywhere | u16 | no |
+| `0x0019` file directory | PEI | (count, selector, size) triples | **yes** |
+| `etc/e820` | PEI `MemDetect.c:282` | memory map, 20-byte entries | strongly yes |
+| `etc/reserved-memory-end` | PEI `MemDetect.c:526` | u64, optional | no |
+| `etc/hardware-info` | PEI `MemDetect.c:751` | optional | no |
+| `etc/smbios/smbios-tables` | SMBIOS DXE | SMBIOS structures | for a clean boot |
+| `etc/acpi/tables`, `etc/acpi/rsdp` | ACPI DXE | ACPI tables | not for the shell |
+
+`QemuFwCfgFindFile()` walks the file directory, so the directory's *format* has
+to be right even if it only contains the items we implement — a malformed
+directory sends the firmware down an error path with no console yet.
+
+No DMA: the DMA interface is only used when the version word advertises it, and
+we will not advertise it. That removes `0x514` and the 64-bit address
+descriptor from the picture entirely.
+
+## 4. Debug console: port `0x402`
+
+OVMF is built with `DebugLib` writing to the QEMU debug console: a byte written
+to `0x402` (not `0xE9`) is text. This is the *only* channel available before
+the serial port driver is dispatched, so it is the difference between "the
+firmware is running" and "the vCPU triple-faulted somewhere".
+
+`0x402` is a write-only byte port. Its value is not "output" in any protocol
+sense — it is literally a character stream, and OVMF's `DebugLib` emits
+`ASSERT` and `DEBUG` lines through it.
+
+## 5. Serial: `0x3F8`, and the console it configures
+
+OVMF's `IsaSerialDxe` drives a 16550 at `0x3F8` with the PCD values for baud
+(115200), and terminates its output with CRLF. Milestone 9 already models the
+16550; what is new is that the firmware *polls* `LSR.THRE` before every byte and
+expects `IIR`/`FCR` to behave (it enables the FIFO). No DMA, no interrupts for
+the console itself.
+
+## 6. The interrupt controller: an IOAPIC, not just a PIC
+
+This is the requirement that most changes the shape of the VMM. A bootloader
+can run with interrupts disabled; UEFI cannot. `OvmfPkg` programs the
+**IOAPIC** (MMIO at `0xFEC00000`, 64 redirection entries) and enables the local
+APIC through `MSR 0x1B` (`IA32_APIC_BASE`) with the spurious-vector register at
+`0xFEE00000 + 0xF0`.
+
+KVM provides all of it through `KVM_CREATE_IRQCHIP`, which gives the guest a
+PIC *and* an IOAPIC *and* a local APIC — but **only if the guest configures
+them**. So the VMM's job is:
+
+* Create the in-kernel irqchip (already done for Linux).
+* Deliver timer interrupts: `KVM_CREATE_PIT2` for the legacy 8254, and/or
+  `KVM_SET_LAPIC` for the APIC timer.
+* Route GSI → vector through `KVM_SET_GSI_ROUTING` for anything that is not a
+  legacy ISA IRQ.
+* Handle `KVM_EXIT_MMIO` to `0xFEC00000`/`0xFEE00000` — but note the in-kernel
+  irqchip *owns* those ranges, so these exits should not appear. If they do, it
+  is a bug in our setup and the log has to say so.
+
+The MMIO-PIC alternative (`KVM_CAP_SPLIT_IRQCHIP` + userspace APIC) is the
+wrong direction: it moves far more device state into this VMM for no gain.
+
+## 7. PCI: a host bridge is not optional
+
+`PciBusDxe` + `PciHostBridgeDxe` enumerate from the root bridge using ECAM or
+CF8/CFC. Milestone 7 already implements CF8/CFC config space for virtio
+devices, so the transport exists; what OVMF needs in addition is:
+
+* A **root bridge** descriptor so `PciHostBridgeDxe` knows the bus range
+  (`00`–`ff`), the MMIO32 window, and the MMIO64 window.
+* Two BAR windows that are actually backed: `0x80000000`-ish for 32-bit MMIO and
+  a 64-bit window above `4 GiB`. An access into a window that is not mapped is
+  a machine check, not a read of all-ones — so the VMM has to *map* the windows
+  it advertises, even if nothing is behind them.
+* The `0xCF8`/`0xCFC` pair must return all-ones for absent devices/functions
+  (already true), because `PciBusDxe` probes every slot.
+
+Nothing has to be *on* the bus for the shell to appear. `PciBusDxe` will find
+zero devices and continue.
+
+## 8. ACPI and SMBIOS
+
+Not needed for the shell, needed for a clean boot and for `BdsDxe` to avoid
+reporting errors. Both come from fw_cfg (`etc/acpi/*`, `etc/smbios/*`), so
+implementing fw_cfg's file directory is the whole mechanism; the tables
+themselves can be generated later. OVMF also installs its own ACPI tables when
+fw_cfg has none, so an empty directory is survivable.
+
+## 9. What the VMM has to add, in order
+
+This is the implementation plan, and the order is not arbitrary — each step is
+what makes the *next* one observable:
+
+1. **`0x402` debug console.** First, because without it every later failure is
+   silent. A write-only byte port into the VMM's log.
+2. **The reset state and the top-of-4GiB ROM window.** `vm_reset_state()` sets
+   architectural reset `sregs`, and a ROM region is registered at
+   `0x100000000 - size` with `KVM_SET_USER_MEMORY_REGION` and
+   `slot_flags = KVM_MEM_READONLY`.
+3. **Pflash split into CODE (RO) / VARS (RW, file-backed).** Extends step 2 into
+   two regions and adds the flush-on-exit path.
+4. **`fw_cfg` (`0x510`/`0x511`).** Signature, version, and a file directory
+   containing `etc/e820`. This is what lets PEI find RAM and get past
+   `MemDetect.c`.
+5. **IOAPIC/LAPIC delivery** through the in-kernel irqchip plus PIT2, so the
+   firmware's timer ticks.
+6. **PCI root bridge windows** that are backed by RAM, so `PciBusDxe`'s window
+   probes do not fault.
+7. **Unhandled MMIO/IO exits: exact address, size, direction, and value**, as
+   the task asks. This is also the tool for steps 5 and 6: the firmware tells us
+   what it expects by accessing it, and a good log turns "it hung" into "it read
+   4 bytes from `0xFEE000F0`".
+
+The acceptance target is the UEFI shell or the boot manager prompt on the serial
+console, with the firmware's own debug output visible above it.
