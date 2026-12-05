@@ -192,6 +192,39 @@ int main(void)
 	ok_eq_u64(k.load_addr, 0x2000000, "pref_address wins when it is usable");
 	free(img);
 
+	/*
+	 * pref_address is not a hint for a non-relocatable kernel, it is the
+	 * address the image was linked for. A kernel that cannot move and is
+	 * loaded elsewhere jumps to an absolute address holding something
+	 * else, so this must not depend on the relocatable flag.
+	 */
+	img = make_bzimage(&len, 0, 0x020f, LINUX_LOAD_HIGH,
+			   LINUX_XLF_KERNEL_64, 128);
+	{
+		unsigned char *h = img + LINUX_SETUP_HEADER_OFFSET;
+		unsigned long long pref = 0x1000000ULL;
+
+		h[0x43] = 0;                    /* relocatable_kernel = false */
+		for (i = 0; i < 8; i++)
+			h[0x67 + i] = (unsigned char)(pref >> (8 * i));
+	}
+	ok(linux_kernel_parse(&k, img, len, err, sizeof(err)) == 0,
+	   "a non-relocatable kernel with pref_address parses");
+	ok_eq_u64(k.load_addr, 0x1000000,
+		  "a non-relocatable kernel is loaded at its pref_address");
+	free(img);
+
+	/* Same header without pref_address: 0x100000, which is where a
+	 * non-relocatable image is linked. */
+	img = make_bzimage(&len, 0, 0x020f, LINUX_LOAD_HIGH,
+			   LINUX_XLF_KERNEL_64, 128);
+	img[LINUX_SETUP_HEADER_OFFSET + 0x43] = 0;
+	ok(linux_kernel_parse(&k, img, len, err, sizeof(err)) == 0,
+	   "a non-relocatable kernel without pref_address parses");
+	ok_eq_u64(k.load_addr, 0x100000,
+		  "a non-relocatable kernel defaults to 0x100000");
+	free(img);
+
 	printf("== E820 map\n");
 	n = linux_build_e820(e820, LINUX_E820_MAX, 128ULL << 20, NULL, 0);
 	ok(n == 4, "128 MiB gives four entries (low RAM, EBDA, hole, high RAM)");

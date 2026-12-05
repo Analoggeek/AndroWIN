@@ -149,15 +149,25 @@ int linux_kernel_parse(struct linux_kernel *k, const void *file, size_t size,
 	k->payload = b + k->setup_size;
 
 	/*
-	 * Load address. A protected-mode kernel goes to 0x100000 unless it is
-	 * relocatable and states a preferred address. Honouring pref_address
-	 * keeps the kernel where its own boot code expects to find itself;
-	 * never going below 0x100000 keeps it clear of the zero page and the
-	 * VGA hole.
+	 * Load address, and this is the one field where getting it wrong is
+	 * silent: the kernel decompresses to where it *thinks* it is.
+	 *
+	 *  - pref_address is the address the image is linked for. It wins for
+	 *    every kernel that sets it, relocatable or not, because a
+	 *    non-relocatable kernel must be loaded exactly there or it will
+	 *    jump to an absolute address that holds something else.
+	 *  - otherwise 0x100000, which is both the protocol's default and the
+	 *    address a non-relocatable kernel is linked for.
+	 *  - a relocatable kernel loaded somewhere it dislikes realigns itself
+	 *    at init, so being off-alignment is not fatal for those.
+	 *
+	 * Never below 0x100000: that region holds the zero page, our page
+	 * tables and the VGA hole.
 	 */
-	k->load_addr = 0x100000u;
 	if (h->pref_address != 0 && h->pref_address <= 0xffffffffULL)
 		k->load_addr = (uint32_t)h->pref_address;
+	else
+		k->load_addr = 0x100000u;
 	if (k->load_addr < 0x100000u)
 		k->load_addr = 0x100000u;
 	if ((h->kernel_alignment & (h->kernel_alignment - 1u)) != 0 &&
