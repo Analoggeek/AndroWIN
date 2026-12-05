@@ -19,7 +19,12 @@
 #include "devices.h"
 #include "kvm.h"
 
-#define VM_RAM_SIZE   (64u * 1024u)   /* 64 KiB: enough for milestone 1      */
+/*
+ * 1 MiB of low RAM: a real PC layout starts at 0x00000 and the first hole is
+ * at 0xA0000 (VGA). We register 0x00000..0xFFFFF contiguously for now; the
+ * 640K/384K split matters only once we emulate a framebuffer (milestone 6).
+ */
+#define VM_RAM_SIZE   (1024u * 1024u)
 #define VM_GUEST_BASE 0x00000000u     /* guest physical address of RAM       */
 #define VM_ENTRY_ADDR 0x00007C00u     /* 0000:7C00, classic load address     */
 #define VM_MAX_DEVICES 8
@@ -55,6 +60,10 @@ int  vm_load_image(struct vm *vm, const void *data, size_t len,
 /*
  * Real-mode reset state: RFLAGS=0x2, RIP=entry, all segment bases 0 with
  * 64 KiB limits, CR0.PE=0. Does not touch RAM contents.
+ *
+ * Note: switching to protected mode is deliberately NOT done here. Loading a
+ * GDT and setting CR0.PE is guest policy -- every bootloader does it itself,
+ * and keeping the VMM out of it means we have no mode model to maintain.
  */
 int  vm_setup_real_mode(struct vm *vm, uint16_t cs, uint16_t ip);
 

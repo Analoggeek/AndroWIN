@@ -29,13 +29,15 @@ TARGET   := $(BUILD)/vmmon
 
 FAKEKVM_SO  := $(BUILD)/tests/fakekvm.so
 GUEST_BIN   := $(BUILD)/guest/hello.bin
+GUEST_PM    := $(BUILD)/guest/pm.bin
 GUEST_ASM   := guest/hello.asm
 GUEST_GAS   := guest/hello_gas.s
+GUESTS      := hello pm
 NASM        := $(shell command -v nasm 2>/dev/null)
 
 .PHONY: all clean test test-fake guest run check-kvm install fmt help
 
-all: $(TARGET) $(GUEST_BIN)
+all: $(TARGET) $(GUEST_BIN) $(GUEST_PM)
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
@@ -47,20 +49,25 @@ $(BUILD)/%.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 	@echo "  CC      $<"
 
-# Flat 16-bit guest payload. NASM is authoritative; GNU as is the fallback.
-$(GUEST_BIN): $(if $(NASM),$(GUEST_ASM),$(GUEST_GAS))
-	@mkdir -p $(dir $@)
+# Flat guest payloads. NASM is authoritative (guest/<n>.asm); the byte-identical
+# guest/<n>_gas.s is used when NASM is not installed.
+define GUEST_RULE
+$(BUILD)/guest/$(1).bin: $(if $(NASM),guest/$(1).asm,guest/$(1)_gas.s)
+	@mkdir -p $$(dir $$@)
 ifneq ($(NASM),)
-	nasm -f bin -o $@ $(GUEST_ASM)
-	@echo "  NASM    $@ ($$(wc -c < $@) bytes)"
+	nasm -f bin -o $$@ guest/$(1).asm
+	@echo "  NASM    $$@ ($$$$(wc -c < $$@) bytes)"
 else
-	as --32 -o $(BUILD)/guest/hello.o $(GUEST_GAS)
+	as --32 -o $(BUILD)/guest/$(1).o guest/$(1)_gas.s
 	ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
-		-o $@ $(BUILD)/guest/hello.o
-	@echo "  AS      $@ (GNU as fallback, $$(wc -c < $@) bytes)"
+		-o $$@ $(BUILD)/guest/$(1).o
+	@echo "  AS      $$@ (GNU as fallback, $$$$(wc -c < $$@) bytes)"
 endif
+endef
 
-guest: $(GUEST_BIN)
+$(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
+
+guest: $(GUEST_BIN) $(GUEST_PM)
 
 # Test-only stand-in for /dev/kvm (see tests/fakekvm.c). Built always so hosts
 # without KVM can still exercise the run loop; never linked into vmmon.
@@ -70,16 +77,17 @@ $(FAKEKVM_SO): tests/fakekvm.c
 	@echo "  SO      $@"
 
 # Acceptance test for the current milestone.
-test: $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO)
-	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO)
+test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(FAKEKVM_SO)
+	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM)
 
 # Run the run loop against the fake KVM shim (no hardware needed).
 test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_BIN)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_PM)
 
 # Run the guest; needs /dev/kvm.
 run: all
-	./$(TARGET) -g $(GUEST_BIN)
+	./$(TARGET) -g $(GUEST_PM)
 
 check-kvm:
 	@if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then \

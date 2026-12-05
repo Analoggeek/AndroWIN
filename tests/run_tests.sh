@@ -11,6 +11,7 @@ set -u
 BIN=${1:-build/vmmon}
 GUEST=${2:-build/guest/hello.bin}
 FAKE=${3:-}
+GUEST_PM=${4:-build/guest/pm.bin}
 fail=0
 skip=0
 
@@ -69,66 +70,113 @@ case "$hex" in
 	*)              bad  "guest code: mov dx,0x3f8 / out dx,al / hlt" ;;
 esac
 
-# ---------------------------------------------------------------- milestone 1
+# ---------------------------------------------------------------- run helpers
 # Prefer a real KVM run. If there is no /dev/kvm, fall back to the fakekvm shim
-# and report those results as FAKE so they are never mistaken for hardware runs.
+# and label those results FAKE so they are never mistaken for hardware runs.
 real_kvm=0
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
 	real_kvm=1
-	RUN="$BIN"
-else
-	if [ -z "$FAKE" ] || [ ! -f "$FAKE" ]; then
-		skp "guest runs (no /dev/kvm and no fakekvm.so)"
-		skp "stdout is exactly 'Hello'"
-		echo
-		echo "milestone: ALL TESTS PASSED (${skip} skipped)"
-		exit 0
-	fi
-	RUN="env LD_PRELOAD=$FAKE $BIN"
-fi
-
-if [ "$real_kvm" -eq 1 ]; then
 	label="real KVM"
-	out=$("$BIN" -g "$GUEST" 2>/dev/null); rc=$?
 else
 	label="FAKE KVM shim"
-	out=$(env LD_PRELOAD="$FAKE" "$BIN" -g "$GUEST" 2>/dev/null); rc=$?
 fi
 
-if [ "$rc" -eq 0 ]; then pass "[$label] guest ran and HLTed cleanly (exit 0)"
-else bad "[$label] guest ran and HLTed cleanly (exit $rc)"; fi
+have_runner() { [ "$real_kvm" -eq 1 ] || { [ -n "$FAKE" ] && [ -f "$FAKE" ]; }; }
 
-if [ "$out" = "Hello" ]; then
-	pass "[$label] stdout is exactly 'Hello'"
+run_guest() { # run_guest <binary> [extra args...]
+	g=$1; shift
+	if [ "$real_kvm" -eq 1 ]; then
+		"$BIN" "$@" -g "$g"
+	else
+		env LD_PRELOAD="$FAKE" "$BIN" "$@" -g "$g"
+	fi
+}
+
+# ---------------------------------------------------------------- milestone 1
+if have_runner; then
+	out=$(run_guest "$GUEST" 2>/dev/null); rc=$?
+	if [ "$rc" -eq 0 ]; then pass "[$label] M1 hello.bin ran and HLTed (exit 0)"
+	else bad "[$label] M1 hello.bin ran and HLTed (exit $rc)"; fi
+	if [ "$out" = "Hello" ]; then pass "[$label] M1 stdout is exactly 'Hello'"
+	else bad "[$label] M1 stdout (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"; fi
+
+	trace=$(run_guest "$GUEST" -vv 2>&1 >/dev/null)
+	case "$trace" in
+	*"real mode CS:IP=0000:7c00"*) pass "[$label] M1 vCPU entered real mode at 0000:7C00" ;;
+	*)                             bad  "[$label] M1 vCPU entered real mode at 0000:7C00" ;;
+	esac
+	case "$trace" in
+	*"IO out port=0x3f8"*) pass "[$label] M1 KVM_EXIT_IO handled for port 0x3f8" ;;
+	*)                     bad  "[$label] M1 KVM_EXIT_IO handled for port 0x3f8" ;;
+	esac
+	case "$trace" in
+	*"HLT"*) pass "[$label] M1 KVM_EXIT_HLT ends the run loop" ;;
+	*)       bad  "[$label] M1 KVM_EXIT_HLT ends the run loop" ;;
+	esac
 else
-	bad "[$label] stdout is exactly 'Hello' (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
+	skp "M1 guest run (no /dev/kvm and no fakekvm.so)"
 fi
 
-trace=$( { if [ "$real_kvm" -eq 1 ]; then "$BIN" -vv -g "$GUEST"; else env LD_PRELOAD="$FAKE" "$BIN" -vv -g "$GUEST"; fi; } 2>&1 >/dev/null )
+# ---------------------------------------------------------------- milestone 2
+# 1 MiB of RAM registered at guest phys 0.
+if have_runner; then
+	trace=$(run_guest "$GUEST" -vv 2>&1 >/dev/null)
+	case "$trace" in
+	*"1024 KiB registered at guest phys 0x0 (slot 0)"*) pass "[$label] M2 1 MiB RAM registered at GPA 0" ;;
+	*)                                                 bad  "[$label] M2 1 MiB RAM registered at GPA 0" ;;
+	esac
+else
+	skp "M2 1 MiB RAM registered at GPA 0"
+fi
 
-case "$trace" in
-*"real mode CS:IP=0000:7c00"*) pass "[$label] vCPU entered real mode at 0000:7C00" ;;
-*)                             bad  "[$label] vCPU entered real mode at 0000:7C00" ;;
-esac
+# The payload must really switch modes: GDT load, CR0 write, 32-bit far jump.
+if [ -f "$GUEST_PM" ]; then
+	pass "M2 pm.bin built ($GUEST_PM)"
+	hex=$(od -An -tx1 "$GUEST_PM" | tr -d ' \n')
+	case "$hex" in
+	*0f0116*) pass "M2 pm.bin contains lgdt" ;;
+	*)        bad  "M2 pm.bin contains lgdt" ;;
+	esac
+	case "$hex" in
+	*0f22c0*) pass "M2 pm.bin contains mov cr0" ;;
+	*)        bad  "M2 pm.bin contains mov cr0" ;;
+	esac
+	case "$hex" in
+	*ea*0800*) pass "M2 pm.bin contains 32-bit far jump to selector 0x08" ;;
+	*)         bad  "M2 pm.bin contains 32-bit far jump to selector 0x08" ;;
+	esac
+	if od -An -tx1 "$GUEST_PM" | tr -d ' \n' | grep -q "$(printf 'Hello from 32-bit protected mode')" 2>/dev/null; then
+		:
+	fi
+	if grep -qa "Hello from 32-bit protected mode" "$GUEST_PM"; then
+		pass "M2 pm.bin contains the protected-mode string"
+	else
+		bad "M2 pm.bin contains the protected-mode string"
+	fi
+else
+	bad "M2 pm.bin missing ($GUEST_PM)"
+fi
 
-case "$trace" in
-*"IO out port=0x3f8"*) pass "[$label] KVM_EXIT_IO handled for port 0x3f8" ;;
-*)                     bad  "[$label] KVM_EXIT_IO handled for port 0x3f8" ;;
-esac
+if have_runner && [ -f "$GUEST_PM" ]; then
+	out=$(run_guest "$GUEST_PM" 2>/dev/null); rc=$?
+	if [ "$rc" -eq 0 ]; then pass "[$label] M2 pm.bin ran and HLTed (exit 0)"
+	else bad "[$label] M2 pm.bin ran and HLTed (exit $rc)"; fi
 
-case "$trace" in
-*"HLT"*) pass "[$label] KVM_EXIT_HLT ends the run loop" ;;
-*)       bad  "[$label] KVM_EXIT_HLT ends the run loop" ;;
-esac
+	want="Hello from 32-bit protected mode"
+	if [ "$out" = "$want" ]; then pass "[$label] M2 stdout is exactly '$want'"
+	else bad "[$label] M2 stdout (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"; fi
 
-# Guest memory must be 64 KiB and registered at guest phys 0 (slot 0).
-case "$trace" in
-*"64 KiB registered at guest phys 0x0 (slot 0)"*) pass "[$label] 64 KiB RAM registered at GPA 0, slot 0" ;;
-*)                                                bad  "[$label] 64 KiB RAM registered at GPA 0, slot 0" ;;
-esac
+	trace=$(run_guest "$GUEST_PM" -vv 2>&1 >/dev/null)
+	case "$trace" in
+	*"IO out port=0x3f8"*) pass "[$label] M2 KVM_EXIT_IO handled in 32-bit mode" ;;
+	*)                     bad  "[$label] M2 KVM_EXIT_IO handled in 32-bit mode" ;;
+	esac
+else
+	skp "M2 protected-mode guest run"
+fi
 
-if [ "$real_kvm" -eq 0 ]; then
-	echo "NOTE  milestone-1 results above came from $label, not from hardware."
+if [ "$real_kvm" -eq 0 ] && have_runner; then
+	echo "NOTE  run results above came from $label, not from hardware."
 fi
 
 echo

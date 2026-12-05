@@ -9,9 +9,9 @@ milestones — one milestone per commit, acceptance test first.
 | Milestone | Scope                                            | State |
 |-----------|--------------------------------------------------|-------|
 | 0         | Project skeleton, Makefile, CLI scaffolding      | done |
-| 1         | VM + vCPU + 64 KiB RAM, real-mode entry, COM1 output | done |
-| 2         | `devices/serial.c`: 16550 UART on COM1, guest "hello" | |
-| 3         | Long mode setup: identity paging, GDT/IDT, real→long jump | |
+| 1         | VM + vCPU + RAM, real-mode entry, COM1 output | done |
+| 2         | 1 MiB RAM, guest-driven real→32-bit protected mode switch | done |
+| 3         | 32-bit world: IDT + exception handling, E820 memory map, then long mode | |
 | 4         | VM exit loop: HLT, I/O, MMIO, shutdown handling   | |
 | 5         | Bootloader: minimal MBR/ELF loader, load a real kernel | |
 | 6         | Storage + input: virtio-blk, virtio-keyboard      | |
@@ -37,14 +37,19 @@ Rules the code follows:
 * **Warnings are errors** (`-Werror`), and every ioctl failure carries a
   readable message via `kvm_last_error()`.
 
-## Milestone 1: what the run actually looks like
+## Milestones 1-2: what the run actually looks like
 
 ```sh
-make                                  # vmmon + build/guest/hello.bin
+make                                        # vmmon + both guest payloads
 ./build/vmmon -g build/guest/hello.bin
 Hello
-./build/vmmon -vv -g build/guest/hello.bin   # + one line per KVM exit
+./build/vmmon -g build/guest/pm.bin
+Hello from 32-bit protected mode
+./build/vmmon -vv -g build/guest/pm.bin     # + one line per KVM exit
 ```
+
+Real mode (`hello.bin`) and the real-to-protected-mode transition (`pm.bin`)
+are both guest-driven: the VMM only supplies reset state and RAM.
 
 `make test` runs the acceptance suite. On a host **without** `/dev/kvm` the
 run-loop checks fall back to `tests/fakekvm.c`, an `LD_PRELOAD` shim that

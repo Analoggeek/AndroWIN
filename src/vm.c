@@ -162,8 +162,8 @@ int vm_load_image(struct vm *vm, const void *data, size_t len,
 	}
 
 	memcpy((uint8_t *)vm->ram + (guest_phys - VM_GUEST_BASE), data, len);
-	log_debug("vm: loaded %zu bytes at 0x%llx", len,
-		  (unsigned long long)guest_phys);
+	log_info("loaded %zu bytes of guest image at 0x%llx", len,
+		 (unsigned long long)guest_phys);
 	return 0;
 }
 
