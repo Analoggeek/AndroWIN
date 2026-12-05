@@ -324,13 +324,45 @@ int linux_build_e820(struct linux_e820_entry *table, unsigned max,
 	return (int)count;
 }
 
+/*
+ * Place the initrd above the kernel.
+ *
+ * The constraint that actually bites is `initrd_addr_max`: the kernel refuses a
+ * ramdisk above it (protocol 2.03+), and the value comes from the image rather
+ * than from us. A 32-bit field is used for the address, so anything above 4 GiB
+ * needs ext_ramdisk_image, which only newer kernels read -- staying below 4 GiB
+ * avoids depending on that.
+ */
+int linux_initrd_place(uint64_t load_addr, uint32_t init_size,
+		       uint32_t ramdisk_size, uint64_t ram_top,
+		       uint32_t *out_gpa)
+{
+	uint64_t start, end;
+
+	if (out_gpa == NULL || ramdisk_size == 0)
+		return -1;
+
+	/* End of the kernel's own init region, page aligned up. */
+	start = load_addr + (uint64_t)init_size;
+	start = (start + LINUX_INITRD_ALIGN - 1) & ~(uint64_t)(LINUX_INITRD_ALIGN - 1);
+	/* The address is stored in the 32-bit field; keep it representable. */
+	if (start > 0xffffffffULL)
+		return -1;
+	end = start + ramdisk_size;
+	if (end < start || end > ram_top)
+		return -1;
+	*out_gpa = (uint32_t)start;
+	return 0;
+}
+
 int linux_build_boot_params(struct linux_boot_params *params,
 			    const struct linux_kernel *k,
 			    const char *cmdline, uint32_t cmdline_gpa,
 			    const struct linux_e820_entry *e820,
 			    unsigned e820_n,
 			    const struct linux_e820_reserve *reserved,
-			    unsigned nreserved)
+			    unsigned nreserved,
+			    const struct linux_initrd *initrd)
 {
 	struct linux_setup_header *h;
 
@@ -371,12 +403,23 @@ int linux_build_boot_params(struct linux_boot_params *params,
 	params->ext_cmd_line_ptr = 0;
 
 	/*
-	 * No initrd fields here: with no ramdisk the kernel looks for a root
-	 * filesystem, fails, and panics -- the expected end of this milestone.
-	 * When a ramdisk is added, these two fields are the only change.
+	 * The initrd. protocol 2.03+ reads ramdisk_image/ramdisk_size; the ext_
+	 * pair only exists for a ramdisk above 4 GiB, which
+	 * linux_initrd_place() refuses to produce, so they stay zero.
+	 *
+	 * A loader that leaves these zero tells the kernel "there is no
+	 * ramdisk", which is a valid boot (it then tries to mount a root device
+	 * and panics about the missing rootfs) -- but only if the caller really
+	 * has no ramdisk. Writing a size without an address, or the reverse, is
+	 * what makes the kernel decompress garbage and take a double fault.
 	 */
-	h->ramdisk_image = 0;
-	h->ramdisk_size = 0;
+	if (initrd != NULL && initrd->size != 0) {
+		h->ramdisk_image = initrd->gpa;
+		h->ramdisk_size = initrd->size;
+	} else {
+		h->ramdisk_image = 0;
+		h->ramdisk_size = 0;
+	}
 	params->ext_ramdisk_image = 0;
 	params->ext_ramdisk_size = 0;
 

@@ -48,6 +48,24 @@
 #define LINUX_CMDLINE_MAX      4096u
 
 /*
+ * Initrd placement.
+ *
+ * The protocol says the ramdisk may live anywhere in low memory below
+ * hdr.initrd_addr_max, and that it must be page aligned because the kernel
+ * maps it a page at a time. Putting it *above* the kernel instead is the
+ * arrangement every real bootloader uses, and it is the only one that works
+ * once the ramdisk is bigger than the 640 KiB hole: the range
+ * [0x100000, load_addr) is free, but a 750 KiB initramfs does not fit there
+ * together with the kernel.
+ *
+ * So: place it just past the end of the kernel's init_size, aligned up to a
+ * page. That keeps it out of the kernel's own decompression region (which the
+ * kernel may reuse once it has unpacked itself) and out of the way of
+ * everything else the loader owns.
+ */
+#define LINUX_INITRD_ALIGN     4096u
+
+/*
  * setup_header - the on-disk header at bzImage offset 0x1f1.
  *
  * Exactly the fields we read or write, in protocol order. The comments carry
@@ -255,6 +273,23 @@ int linux_build_e820(struct linux_e820_entry *table, unsigned max,
 		     unsigned nreserved);
 
 /*
+ * Where to put the initrd, and how to describe it.
+ *
+ * linux_initrd_place() is separate from the zero page on purpose: the address
+ * has to be known *before* the E820 map is built (the ramdisk is one of the
+ * ranges the map must not call usable), while the fields that describe it are
+ * written into boot_params afterwards.
+ *
+ * initrd->size is the size in bytes of the compressed image; init->data is
+ * only read by the caller that copies it into guest RAM.
+ */
+struct linux_initrd {
+	uint32_t gpa;          /* where it will live, page aligned   */
+	uint32_t size;         /* bytes                              */
+	const void *data;      /* host pointer, not used here        */
+};
+
+/*
  * Fill the zero page. `params` must already be zeroed by the caller (which is
  * also how it arrives from the bzImage: the setup header is copied in here).
  *
@@ -266,7 +301,17 @@ int linux_build_boot_params(struct linux_boot_params *params,
 			    const struct linux_e820_entry *e820,
 			    unsigned e820_n,
 			    const struct linux_e820_reserve *reserved,
-			    unsigned nreserved);
+			    unsigned nreserved,
+			    const struct linux_initrd *initrd);
+
+/*
+ * Pick the address for an initrd of `size` bytes given the kernel's
+ * load address and init_size. Returns 0 and fills `out_gpa`, or -1 if the
+ * ramdisk would not fit below `ram_top` (the end of RAM).
+ */
+int linux_initrd_place(uint64_t load_addr, uint32_t init_size,
+		       uint32_t ramdisk_size, uint64_t ram_top,
+		       uint32_t *out_gpa);
 
 /* Copy `cmdline` and its NUL into `dest`, which must hold `dest_size` bytes. */
 int linux_cmdline_copy(void *dest, size_t dest_size, const char *cmdline);

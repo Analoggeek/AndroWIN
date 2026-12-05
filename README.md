@@ -19,7 +19,7 @@ milestones — one milestone per commit, acceptance test first.
 | 8         | Input: virtio-keyboard, events into guest memory   | done |
 | 9         | Real UART: 16550 on COM1, polled guest drivers     | done |
 | 10        | Boot a real Linux bzImage with no firmware         | done |
-| 11        | Initrd, then a root filesystem                     | next |
+| 11        | Initramfs with a static busybox shell              | done |
 | 12        | UEFI (OVMF) + TPM 2.0                              | planned |
 | 13        | Windows 11 boot bring-up                           | planned |
 
@@ -344,6 +344,54 @@ typo in a pad size is caught by `make test` instead of by a kernel that hangs
 before its first line. `VMMON_KERNEL=/path/to/bzImage make test` adds the
 handoff assertions against a real kernel.
 
+### Milestone 11: an initramfs, and a shell to type into
+
+Milestone 10 ended in a panic because there was no root filesystem. The fix is
+not a disk: it is a **ramdisk the kernel unpacks into RAM before it mounts
+anything**, which is what every distribution's boot actually starts with.
+
+`make initramfs` builds `build/initramfs.cpio.gz` from `guest/initramfs/` and a
+static busybox:
+
+```
+/init                  the program the kernel executes first
+/bin/busybox           static; no loader, no libc, no modules in the image
+/bin/{sh ls cat ...}   applet symlinks -- busybox only resolves a name if the
+                       symlink exists
+/proc /sys /dev        empty directories, mounted by /init
+```
+
+The whole image is ~750 KiB compressed, and there is a reason it is that small:
+the kernel has to unpack it into RAM *before* it can ask for anything, so the
+ramdisk competes with the kernel for memory. A dynamically linked busybox would
+drag the host's `/lib` in with it and the image would be several megabytes.
+
+`/init` has one job beyond printing a banner: hand the console to a shell with a
+controlling terminal. That means `/dev/console` has to exist, which means
+`devtmpfs` has to be mountable, which is why the script mounts `/dev` and says
+so out loud when it cannot. An `/init` that fails here still exits 0 and the
+boot looks fine until the point where you type at a prompt that never arrives.
+
+**Placement.** The ramdisk goes *above* the kernel, at
+`load_addr + init_size` rounded up to a page -- not in the 640 KiB hole below
+1 MiB, which only fits a tiny ramdisk once the zero page and page tables are in
+it. And it is removed from the E820 map, not marked reserved: reserved memory
+may be reused by the kernel, and a ramdisk the kernel allocates over is a
+ramdisk that gets overwritten by the first `kmalloc`. `linux_initrd_place()`
+returns a failure rather than a bad address when the ramdisk cannot fit, which
+is the difference between a message and a silent corruption.
+
+`-i/--initrd` is the flag. Without it the boot behaves exactly as milestone 10
+did -- no ramdisk, no shell, a panic about the missing rootfs.
+
+**What the test checks without a kernel**: that the image is a *newc* cpio (the
+kernel silently ignores the old binary format, which looks identical to "the
+kernel had no initramfs"), that `/init` is present and executable and really
+does `exec /bin/sh`, and that the initrd range is absent from the usable E820
+ranges. **With** a kernel it checks the part that cannot be faked: the banner
+appears, the kernel reports unpacking the initramfs, `/init` runs, a command
+echoes back, and the kernel did not print "No working init found".
+
 `make test` runs the acceptance suite. On a host **without** `/dev/kvm` the
 run-loop checks fall back to `tests/fakekvm.c`, an `LD_PRELOAD` shim that
 implements the KVM ioctls we use plus a tiny interpreter for the guest payload.
@@ -355,12 +403,17 @@ correctly, not that hardware works.
 ```sh
 make                    # -> build/vmmon
 make test               # milestone acceptance tests
+make initramfs          # -> build/initramfs.cpio.gz (needs a static busybox)
 make linuxboot-test     # the M10 protocol checks alone (seconds, no KVM)
 make check-kvm          # verify /dev/kvm accessibility (exit 3 = no device)
 ./build/vmmon --help
 
 # Boot a real kernel. Needs /dev/kvm; expect a panic about the missing rootfs.
 ./build/vmmon -K /boot/vmlinuz-$(uname -r) -m 512 -vv
+
+# Boot it into a shell instead: initramfs with a static busybox.
+make initramfs
+./build/vmmon -K /boot/vmlinuz-$(uname -r) -i build/initramfs.cpio.gz -m 512 -vv
 
 # Same, but let the suite assert the handoff against that kernel too.
 VMMON_KERNEL=/boot/vmlinuz-$(uname -r) make test

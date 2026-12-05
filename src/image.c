@@ -24,6 +24,9 @@
 /* Cap for a Linux bzImage; a defconfig build is ~1.8 MiB, so 64 MiB leaves
  * room for a distributor kernel without letting a stray path allocate GBs. */
 #define IMAGE_MAX_KERNEL_BYTES (64u * 1024u * 1024u)
+/* Cap for an initramfs. Anything bigger is not a ramdisk we can load: the
+ * kernel unpacks it into RAM, where it has to fit next to the kernel. */
+#define IMAGE_MAX_INITRD_BYTES (256u * 1024u * 1024u)
 
 static int image_load_capped(const char *path, void **buf, size_t *len,
 			     unsigned long cap, const char *what)
@@ -110,4 +113,10 @@ int image_load_kernel_file(const char *path, void **buf, size_t *len)
 {
 	return image_load_capped(path, buf, len, IMAGE_MAX_KERNEL_BYTES,
 				 "kernel image");
+}
+
+int image_load_initrd_file(const char *path, void **buf, size_t *len)
+{
+	return image_load_capped(path, buf, len, IMAGE_MAX_INITRD_BYTES,
+				 "initramfs");
 }

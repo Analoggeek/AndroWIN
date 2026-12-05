@@ -25,6 +25,13 @@ int  image_load_file(const char *path, void **buf, size_t *len);
  */
 int  image_load_kernel_file(const char *path, void **buf, size_t *len);
 
+/*
+ * Load an initramfs. Capped at 256 MiB: a real initramfs is tens of MiB at
+ * most, and the cap has to stay under the smallest RAM size (-m 16) minus the
+ * kernel so a too-big ramdisk is a message, not an out-of-memory kill.
+ */
+int  image_load_initrd_file(const char *path, void **buf, size_t *len);
+
 void image_free(void *buf, size_t len);
 
 #endif /* VMMON_IMAGE_H */

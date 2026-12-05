@@ -225,6 +225,82 @@ int main(void)
 		  "a non-relocatable kernel defaults to 0x100000");
 	free(img);
 
+	printf("== initrd placement\n");
+	{
+		uint32_t gpa = 0;
+
+		/* Above the kernel's init region, page aligned. */
+		ok(linux_initrd_place(0x1000000, 0xbfe000, 748586, 128ULL << 20,
+				      &gpa) == 0, "a 750 KiB initrd fits in 128 MiB");
+		ok_eq_u64(gpa, 0x1bfe000,
+			  "initrd starts at load_addr + init_size when that is aligned");
+
+		/* Exactly on a page boundary: must not be pushed a page further. */
+		ok(linux_initrd_place(0x1000000, 0x1000, 4096, 128ULL << 20,
+				      &gpa) == 0, "a page-aligned initrd fits");
+		ok_eq_u64(gpa, 0x1001000,
+			  "an already aligned initrd is not padded again");
+
+		/* One byte over a page: must round up, and must keep the size. */
+		ok(linux_initrd_place(0x1000000, 0x1001, 4097, 128ULL << 20,
+				      &gpa) == 0, "a misaligned kernel end is handled");
+		ok_eq_u64(gpa, 0x1002000,
+			  "a kernel end mid-page rounds the initrd up");
+
+		/* The negative control: a ramdisk that would run past RAM. */
+		ok(linux_initrd_place(0x1000000, 0xbfe000, 4096, 0x1c00000ULL,
+				      &gpa) == 0,
+		   "an initrd with 2 MiB of room after the kernel fits");
+		ok(linux_initrd_place(0x1000000, 0xbfe000, 4096, 0x1bfe000ULL,
+				      &gpa) < 0,
+		   "an initrd with no room at all past the kernel is refused");
+		ok(linux_initrd_place(0x1000000, 0xbfe000, 0, 128ULL << 20,
+				      &gpa) < 0, "a zero-length initrd is refused");
+	}
+
+	printf("== boot_params: initrd fields\n");
+	{
+		struct linux_initrd rd;
+		unsigned char raw[4096];
+
+		memset(raw, 0, sizeof(raw));
+		params = (struct linux_boot_params *)raw;
+
+		memset(&rd, 0, sizeof(rd));
+		rd.gpa = 0x1c00000;
+		rd.size = 748586;
+		img = make_bzimage(&len, 0, 0x020f, LINUX_LOAD_HIGH,
+				   LINUX_XLF_KERNEL_64, 128);
+		ok(linux_kernel_parse(&k, img, len, err, sizeof(err)) == 0,
+		   "kernel for the initrd case parses");
+		ok(linux_build_boot_params(params, &k, "console=ttyS0", 0x80000,
+					   e820, 4, NULL, 0, &rd) == 0,
+		   "boot_params builds with an initrd");
+		ok_eq_u64(params->hdr.ramdisk_image, 0x1c00000,
+			  "ramdisk_image carries the initrd address");
+		ok_eq_u64(params->hdr.ramdisk_size, 748586,
+			  "ramdisk_size carries the initrd length");
+		ok_eq_u64(params->ext_ramdisk_image, 0,
+			  "ext_ramdisk_image is zero below 4 GiB");
+		free(img);
+
+		/* And the negative control: no initrd means both fields zero, which
+		 * is how the kernel is told "there is no ramdisk". */
+		memset(raw, 0, sizeof(raw));
+		img = make_bzimage(&len, 0, 0x020f, LINUX_LOAD_HIGH,
+				   LINUX_XLF_KERNEL_64, 128);
+		ok(linux_kernel_parse(&k, img, len, err, sizeof(err)) == 0,
+		   "kernel for the no-initrd case parses");
+		ok(linux_build_boot_params(params, &k, "console=ttyS0", 0x80000,
+					   e820, 4, NULL, 0, NULL) == 0,
+		   "boot_params builds without an initrd");
+		ok_eq_u64(params->hdr.ramdisk_image, 0,
+			  "no initrd leaves ramdisk_image zero");
+		ok_eq_u64(params->hdr.ramdisk_size, 0,
+			  "no initrd leaves ramdisk_size zero");
+		free(img);
+	}
+
 	printf("== E820 map\n");
 	n = linux_build_e820(e820, LINUX_E820_MAX, 128ULL << 20, NULL, 0);
 	ok(n == 4, "128 MiB gives four entries (low RAM, EBDA, hole, high RAM)");
@@ -282,7 +358,7 @@ int main(void)
 	params = calloc(1, sizeof(*params));
 	ok(params != NULL, "zero page allocated");
 	ok(linux_build_boot_params(params, &k, "console=ttyS0", 0x80000,
-				   e820, (unsigned)n, NULL, 0) == 0,
+				   e820, (unsigned)n, NULL, 0, NULL) == 0,
 	   "boot_params builds");
 	ok_eq_u64(params->hdr.header, LINUX_BOOT_HDR_MAGIC,
 		  "the setup header signature survives");

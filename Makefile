@@ -41,7 +41,8 @@ GUEST_GAS   := guest/hello_gas.s
 GUESTS      := hello pm idt crash serial16
 NASM        := $(shell command -v nasm 2>/dev/null)
 
-.PHONY: all clean test test-fake guest run check-kvm install fmt help linuxboot-test
+.PHONY: all clean test test-fake guest run check-kvm install fmt help linuxboot-test \
+        initramfs
 
 all: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
      $(GUEST_LM) $(GUEST_E820) $(GUEST_S16) $(GUEST_BOOT)
@@ -122,6 +123,20 @@ $(FAKEKVM_SO): tests/fakekvm.c
 # guest hangs with no output.
 LINUXBOOT_TEST := $(BUILD)/tests/linuxboot_test
 
+# The milestone 11 initramfs: a static busybox and an /init that prints a line
+# and then hands the console to a shell. Built with busybox's own cpio so the
+# image does not depend on which cpio the host happens to have.
+INITRAMFS   := $(BUILD)/initramfs.cpio.gz
+INITRAMFS_SRC := guest/initramfs/init tools/mkinitramfs
+
+$(INITRAMFS): $(INITRAMFS_SRC)
+	@mkdir -p $(dir $@)
+	@tools/mkinitramfs $@
+
+# Build it on request; not part of `all`, because it needs a static busybox
+# and a host without one should still be able to build the VMM.
+initramfs: $(INITRAMFS)
+
 $(LINUXBOOT_TEST): tests/linuxboot_test.c src/linuxboot.c include/linuxboot.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/linuxboot_test.c src/linuxboot.c
@@ -200,7 +215,8 @@ test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
-		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST)
+		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
+		$(INITRAMFS)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)

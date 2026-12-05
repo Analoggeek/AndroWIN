@@ -1,0 +1,83 @@
+#!/bin/sh
+# mkinitramfs - build the milestone 11 initramfs from guest/initramfs/.
+#
+#   tools/mkinitramfs <out.cpio.gz> [busybox]
+#
+# The image deliberately contains no kernel modules and no library: busybox is
+# linked statically, so the root filesystem is /init plus /bin/busybox and the
+# handful of applet symlinks an interactive shell needs. That keeps the whole
+# thing under a megabyte, which matters because the kernel unpacks it into RAM
+# before it can ask for anything.
+#
+# Everything is built with busybox's own cpio rather than the host's, so the
+# image does not depend on which cpio implementation happens to be installed.
+set -eu
+
+out=${1:-build/initramfs.cpio.gz}
+busybox=${2:-}
+srcdir=$(dirname "$0")/../guest/initramfs
+
+if [ -z "$busybox" ]; then
+	for c in /usr/bin/busybox /bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
+		if [ -n "$c" ] && [ -x "$c" ]; then busybox=$c; break; fi
+	done
+fi
+if [ -z "$busybox" ] || [ ! -x "$busybox" ]; then
+	echo "mkinitramfs: no busybox found; install it or pass one as \$2" >&2
+	exit 1
+fi
+
+# A dynamically linked busybox needs a loader and libc inside the image, which
+# turns a 3-file rootfs into a copy of the host's /lib. Refuse instead.
+if head -c 4 "$busybox" | grep -q ELF 2>/dev/null; then
+	if grep -qa "ld-linux\|ld-musl" "$busybox" 2>/dev/null; then
+		echo "mkinitramfs: $busybox looks dynamically linked" >&2
+		echo "mkinitramfs: the initramfs needs a static busybox (busybox-static)" >&2
+		exit 1
+	fi
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+root=$tmp/root
+mkdir -p "$root/bin" "$root/sbin" "$root/proc" "$root/sys" "$root/dev" \
+	 "$root/etc" "$root/root" "$root/tmp" "$root/mnt"
+
+cp "$srcdir/init" "$root/init"
+chmod +x "$root/init"
+cp "$busybox" "$root/bin/busybox"
+chmod +x "$root/bin/busybox"
+
+# Applet symlinks. Only the ones an interactive session actually needs: a
+# shell, the handful of coreutils an operator types, and the tools init
+# itself calls. busybox resolves an unknown applet name only if /usr/bin/<name>
+# or /bin/<name> exists, so these are not cosmetic.
+for applet in sh ash ls cat echo mount umount mknod grep sed awk uname \
+	      dmesg poweroff reboot halt sleep mkdir rm mv cp ln ps free df \
+	      more less head tail vi clear id whoami date uptime test true false; do
+	ln -sf busybox "$root/bin/$applet"
+done
+for applet in init poweroff reboot halt; do
+	ln -sf ../bin/busybox "$root/sbin/$applet"
+done
+
+printf 'tmpfs\t/tmp\ttmpfs\tmode=1777\t0\t0\n' > "$root/etc/fstab"
+printf 'vmmon-initramfs\n' > "$root/etc/hostname"
+
+# -o newc is the format the kernel's initramfs parser expects; -R sets the
+# ownership to root/root so the kernel does not refuse files it cannot own.
+# busybox cpio reads a file list on stdin (it does not walk the directory
+# like GNU cpio does when given no list), and the list must be relative to the
+# root with "." first or the kernel sees no directory entries at all.
+(cd "$root" && printf '.\n' && find . -mindepth 1 -print \
+	| sed 's|^\./||' | LC_ALL=C sort) \
+	| (cd "$root" && "$busybox" cpio -o -H newc --owner root:root 2>/dev/null) \
+	| gzip -9 -n > "$out"
+
+if [ ! -s "$out" ]; then
+	echo "mkinitramfs: cpio produced an empty image" >&2
+	exit 1
+fi
+
+size=$(wc -c < "$out")
+echo "  CPIO    $out ($size bytes, $(du -sh "$root" | cut -f1) before compression)"

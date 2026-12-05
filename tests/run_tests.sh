@@ -20,6 +20,7 @@ GUEST_BOOT=${9:-build/guest/boot.img}
 MBR_BIN=${10:-build/guest/boot_mbr.bin}
 GUEST_S16=${11:-build/guest/serial16.bin}
 LINUXBOOT_TEST=${12:-build/tests/linuxboot_test}
+INITRAMFS=${13:-build/initramfs.cpio.gz}
 KERNEL=${VMMON_KERNEL:-}
 fail=0
 skip=0
@@ -1007,6 +1008,162 @@ if [ -n "$KERNEL" ] && [ -f "$KERNEL" ] && have_runner; then
 	fi
 else
 	skp "M10 real kernel boot (no bzImage; set VMMON_KERNEL=/path/to/bzImage)"
+fi
+
+# ---------------------------------------------------------------- milestone 11
+# An initramfs with a shell in it. Two halves again: the image can be checked
+# without a kernel (is it a cpio, does it have /init, is busybox static), and
+# the boot can only be checked with one.
+if [ -f "$INITRAMFS" ]; then
+	# A gzip header is 1f 8b; the kernel accepts a plain cpio too, so accept
+	# either and say which one this is.
+	hex_magic=$(od -An -tx1 -N2 "$INITRAMFS" | tr -d ' \n')
+	if [ "$hex_magic" = "1f8b" ]; then
+		pass "M11 initramfs is gzip compressed"
+		cpio_probe=$(gzip -dc "$INITRAMFS" 2>/dev/null | head -c 6)
+	else
+		pass "M11 initramfs is uncompressed cpio"
+		cpio_probe=$(head -c 6 "$INITRAMFS")
+	fi
+	# The kernel's initramfs parser wants the newc ("070701") or crc
+	# ("070702") ASCII magic; an old-style binary cpio is silently ignored,
+	# which then looks exactly like "the kernel had no initramfs".
+	case "$cpio_probe" in
+	07070[12]) pass "M11 initramfs uses the newc cpio format" ;;
+	*)         bad  "M11 initramfs uses the newc cpio format (got '$cpio_probe')" ;;
+	esac
+
+	# /init must be present *and executable*: the kernel looks for it by
+	# name and refuses to run it without the execute bit, then panics with
+	# "No working init found".
+	listing=$( (gzip -dc "$INITRAMFS" 2>/dev/null || cat "$INITRAMFS") \
+		| busybox cpio -it 2>/dev/null )
+	case "$listing" in
+	*init*) pass "M11 initramfs contains /init" ;;
+	*)      bad  "M11 initramfs contains /init" ;;
+	esac
+	case "$listing" in
+	*bin/busybox*) pass "M11 initramfs contains /bin/busybox" ;;
+	*)             bad  "M11 initramfs contains /bin/busybox" ;;
+	esac
+	case "$listing" in
+	*bin/sh*) pass "M11 initramfs has a shell applet link" ;;
+	*)        bad  "M11 initramfs has a shell applet link" ;;
+	esac
+
+	# The /init script has to actually say something and start a shell; an
+	# initramfs that boots to silence passes every check above.
+	init_txt=$( (gzip -dc "$INITRAMFS" 2>/dev/null || cat "$INITRAMFS") \
+		| busybox cpio -i --to-stdout init 2>/dev/null )
+	case "$init_txt" in
+	*"vmmon initramfs: init started"*)
+		pass "M11 /init prints the initramfs banner" ;;
+	*)	bad  "M11 /init prints the initramfs banner" ;;
+	esac
+	case "$init_txt" in
+	*"exec /bin/sh"*)
+		pass "M11 /init hands the console to a shell" ;;
+	*)	bad  "M11 /init hands the console to a shell" ;;
+	esac
+
+	# The initramfs has to fit next to the kernel: if it is larger than the
+	# default RAM there is nothing to boot at all.
+	size=$(wc -c < "$INITRAMFS")
+	if [ "$size" -gt 0 ] && [ "$size" -lt 16777216 ]; then
+		pass "M11 initramfs is a plausible size ($size bytes)"
+	else
+		bad "M11 initramfs is a plausible size (got $size)"
+	fi
+else
+	bad "M11 initramfs missing ($INITRAMFS; run 'make initramfs')"
+fi
+
+# The CLI has to accept the flag and refuse it in the wrong company.
+expect_exit 2 "--initrd without --kernel exits 2" "$BIN" -i "$INITRAMFS"
+expect_exit 2 "--initrd without a path exits 2"   "$BIN" -K /dev/null -i
+
+if [ -n "$KERNEL" ] && [ -f "$KERNEL" ] && [ -f "$INITRAMFS" ] && have_runner; then
+	if [ "$real_kvm" -eq 1 ]; then
+		# 90 s: the kernel has to unpack the initramfs and start userspace.
+		out=$( { printf 'echo initramfs-shell-ok\nls /\nexit\n' \
+			| timeout 90 "$BIN" -K "$KERNEL" -i "$INITRAMFS" -m 256 2>&1; } )
+		case "$out" in
+		*"Linux version"*)
+			pass "M11 kernel banner appeared on the serial port" ;;
+		*)	bad  "M11 kernel banner appeared on the serial port" ;;
+		esac
+		case "$out" in
+		*"Unpacking initramfs"*|*"Freeing initrd memory"*)
+			pass "M11 the kernel accepted the initramfs" ;;
+		*)	bad  "M11 the kernel accepted the initramfs" ;;
+		esac
+		case "$out" in
+		*"vmmon initramfs: init started"*)
+			pass "M11 /init ran from the initramfs" ;;
+		*)	bad  "M11 /init ran from the initramfs" ;;
+		esac
+		# The acceptance criterion: a shell prompt, and a command echo.
+		case "$out" in
+		*"initramfs-shell-ok"*)
+			pass "M11 the shell echoed a command back" ;;
+		*)	bad  "M11 the shell echoed a command back" ;;
+		esac
+		case "$out" in
+		*"/init"*|*"bin"*)
+			pass "M11 'ls /' listed the initramfs root" ;;
+		*)	bad  "M11 'ls /' listed the initramfs root" ;;
+		esac
+		# Negative control: no "No working init found", which is what the
+		# kernel says when /init is missing or not executable.
+		case "$out" in
+		*"No working init found"*|*"Kernel panic - not syncing: No working init found"*)
+			bad "M11 kernel found no working init" ;;
+		*)	pass "M11 kernel did not report a missing init" ;;
+		esac
+	else
+		# Without KVM the shim cannot execute the kernel, so the assertion
+		# stops at the handoff: the initrd must be placed, described in
+		# the zero page, and removed from the usable E820 ranges.
+		trace=$(env LD_PRELOAD="$FAKE" timeout 20 "$BIN" -K "$KERNEL" \
+			-i "$INITRAMFS" -m 128 -vv 2>&1)
+		case "$trace" in
+		*"linux: initrd 0x"*)
+			pass "[$label] M11 initrd placed in guest RAM" ;;
+		*)	bad  "[$label] M11 initrd placed in guest RAM" ;;
+		esac
+		# The initrd range must not appear as usable RAM: a kernel that
+		# allocates over its own initramfs decompresses garbage.
+		ird=$(printf '%s' "$trace" | sed -n 's/.*linux: initrd 0x\([0-9a-f]*\)\.\..*/\1/p' | head -1)
+		if [ -n "$ird" ]; then
+			if printf '%s' "$trace" | grep -q "e820\[.*0x00100000 + 0x.*type 1" ; then
+				# The usable range above 1 MiB must end at or before
+				# the initrd, i.e. its start + size must be <= ird.
+				hi=$(printf '%s' "$trace" \
+					| sed -n 's/.*0x00100000 + 0x\([0-9a-f]*\) type 1.*/\1/p' | head -1)
+				if [ -n "$hi" ]; then
+					hi_end=$((0x100000 + 0x$hi))
+					if [ "$hi_end" -le "$((0x$ird))" ]; then
+						pass "[$label] M11 E820 does not call the initrd usable"
+					else
+						bad "[$label] M11 E820 calls the initrd usable (RAM ends $hi_end, initrd at $((0x$ird)))"
+					fi
+				else
+					bad "[$label] M11 E820 does not call the initrd usable"
+				fi
+			else
+				bad "[$label] M11 E820 does not call the initrd usable"
+			fi
+		else
+			bad "[$label] M11 could not read the initrd address from the trace"
+		fi
+		case "$trace" in
+		*"vCPU entering Linux at "*)
+			pass "[$label] M11 vCPU still reaches the kernel entry" ;;
+		*)	bad  "[$label] M11 vCPU still reaches the kernel entry" ;;
+		esac
+	fi
+else
+	skp "M11 initramfs boot (needs a bzImage: set VMMON_KERNEL=/path/to/bzImage)"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

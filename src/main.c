@@ -43,6 +43,8 @@ static void usage(FILE *out, const char *argv0)
 		"                        (64-bit entry, no firmware; needs /dev/kvm)\n"
 		"  -a, --append STRING   kernel command line (default: %s)\n"
 		"  -m, --mem MIB         guest RAM for --kernel, 16..1024 (default 128)\n"
+		"  -i, --initrd PATH     initramfs (cpio, optionally gzipped) to hand\n"
+		"                        to the kernel as its initial ramdisk\n"
 		"  -k, --keys STRING     scripted keystrokes for the virtio keyboard\n"
 		"  -b, --baud RATE       COM1 line rate; 0 (default) is unthrottled and\n"
 		"                        makes LSR.THRE read as a constant, any other\n"
@@ -108,19 +110,23 @@ static int check_boot_image(const char *path, const void *data, size_t len)
  * through CPUID, and everything it touches is either RAM or a KVM-emulated
  * device. That is the whole claim this milestone is making.
  */
-static int run_linux(const char *kernel_path, const char *cmdline,
-		     uint64_t ram_mb, int verbose)
+static int run_linux(const char *kernel_path, const char *initrd_path,
+		     const char *cmdline, uint64_t ram_mb, int verbose)
 {
 	struct vm vm;
 	struct serial_dev serial;
 	struct debugport_dev debugport;
 	struct pci_host pci;
 	struct linux_kernel k;
+	struct linux_initrd initrd;
 	struct linux_boot_params *params;
 	struct linux_e820_entry e820[LINUX_E820_MAX];
-	struct linux_e820_reserve reserved[3];
+	struct linux_e820_reserve reserved[4];   /* zero page, cmdline, */
+	                                        /* page tables, initrd */
 	void *image = NULL;
 	size_t image_len = 0;
+	void *initrd_data = NULL;
+	size_t initrd_len = 0;
 	char err[256];
 	unsigned nreserved = 0, i;
 	int ne820;
@@ -140,6 +146,14 @@ static int run_linux(const char *kernel_path, const char *cmdline,
 
 	if (image_load_kernel_file(kernel_path, &image, &image_len) < 0)
 		goto out_vm;
+
+	memset(&initrd, 0, sizeof(initrd));
+	if (initrd_path != NULL && initrd_path[0] != '\0') {
+		if (image_load_initrd_file(initrd_path, &initrd_data,
+					   &initrd_len) < 0)
+			goto out_vm;
+		initrd.data = initrd_data;
+	}
 
 	if (linux_kernel_parse(&k, image, image_len, err, sizeof(err)) < 0) {
 		log_error("%s: %s", kernel_path, err);
@@ -170,6 +184,44 @@ static int run_linux(const char *kernel_path, const char *cmdline,
 	}
 
 	/*
+	 * The initrd sits above the kernel's init region. It is placed here
+	 * rather than later because the E820 map has to know about it: a
+	 * ramdisk the kernel thinks it may allocate over is a ramdisk that gets
+	 * overwritten by the first kmalloc.
+	 */
+	if (initrd_len != 0) {
+		if (initrd_len > 0xffffffffULL ||
+		    linux_initrd_place(k.load_addr, k.init_size,
+				       (uint32_t)initrd_len, ram_size,
+				       &initrd.gpa) < 0) {
+			log_error("linux: an initrd of %zu bytes does not fit in "
+				  "%llu MiB of RAM above the kernel",
+				  initrd_len, (unsigned long long)ram_mb);
+			goto out_image;
+		}
+		initrd.size = (uint32_t)initrd_len;
+
+		/*
+		 * initrd_addr_max comes from the image. A ramdisk above it is
+		 * refused by the kernel with a message on a console we may not
+		 * have yet, so it is caught here instead.
+		 */
+		if (k.hdr.initrd_addr_max != 0 && k.hdr.initrd_addr_max != 0x37ffffff &&
+		    (uint64_t)initrd.gpa + initrd.size > k.hdr.initrd_addr_max) {
+			log_error("linux: initrd at 0x%x (+0x%x) is above the "
+				  "kernel's initrd_addr_max 0x%x",
+				  initrd.gpa, initrd.size, k.hdr.initrd_addr_max);
+			goto out_image;
+		}
+		if (vm_load_image(&vm, initrd_data, initrd.size, initrd.gpa) < 0)
+			goto out_image;
+		log_info("linux: initrd 0x%x..0x%llx (%u bytes, from %s)",
+			 initrd.gpa,
+			 (unsigned long long)initrd.gpa + initrd.size,
+			 initrd.size, initrd_path);
+	}
+
+	/*
 	 * The payload goes in before the CPU exists, because the CPU will
 	 * start executing from it and nothing may write there afterwards.
 	 */
@@ -191,6 +243,11 @@ static int run_linux(const char *kernel_path, const char *cmdline,
 	reserved[nreserved].addr = LINUX_PAGE_TABLE_GPA;
 	reserved[nreserved].size = 0x10000;
 	nreserved++;
+	if (initrd.size != 0) {
+		reserved[nreserved].addr = initrd.gpa;
+		reserved[nreserved].size = initrd.size;
+		nreserved++;
+	}
 
 	ne820 = linux_build_e820(e820, LINUX_E820_MAX, ram_size, reserved,
 				 nreserved);
@@ -210,7 +267,7 @@ static int run_linux(const char *kernel_path, const char *cmdline,
 		goto out_image;
 	if (linux_build_boot_params(params, &k, cmdline, LINUX_CMDLINE_GPA,
 				    e820, (unsigned)ne820, reserved,
-				    nreserved) < 0) {
+				    nreserved, &initrd) < 0) {
 		log_error("linux: could not build boot_params");
 		free(params);
 		goto out_image;
@@ -310,6 +367,8 @@ static int run_linux(const char *kernel_path, const char *cmdline,
 	rc = VMMON_OK;
 out_image:
 	image_free(image, image_len);
+	if (initrd_data != NULL)
+		image_free(initrd_data, initrd_len);
 out_vm:
 	vm_destroy(&vm);
 	return rc;
@@ -470,6 +529,7 @@ int main(int argc, char **argv)
 	const char *disk = NULL;
 	const char *keys = NULL;
 	const char *kernel = NULL;
+	const char *initrd = NULL;
 	const char *append = NULL;
 	uint64_t mem_mb = 128;
 	unsigned baud = 0;
@@ -517,6 +577,18 @@ int main(int argc, char **argv)
 		}
 		if (strncmp(arg, "--kernel=", 9) == 0) {
 			kernel = arg + 9;
+			continue;
+		}
+		if (strcmp(arg, "-i") == 0 || strcmp(arg, "--initrd") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a path", arg);
+				return VMMON_EUSAGE;
+			}
+			initrd = argv[++i];
+			continue;
+		}
+		if (strncmp(arg, "--initrd=", 9) == 0) {
+			initrd = arg + 9;
 			continue;
 		}
 		if (strcmp(arg, "-a") == 0 || strcmp(arg, "--append") == 0) {
@@ -619,8 +691,13 @@ int main(int argc, char **argv)
 				  "(got %llu)", (unsigned long long)mem_mb);
 			return VMMON_EUSAGE;
 		}
-		return run_linux(kernel, append != NULL ? append :
+		return run_linux(kernel, initrd, append != NULL ? append :
 				 LINUX_DEFAULT_CMDLINE, mem_mb, verbose);
+	}
+
+	if (initrd != NULL) {
+		log_error("--initrd only means something with --kernel");
+		return VMMON_EUSAGE;
 	}
 
 	if (guest == NULL) {
