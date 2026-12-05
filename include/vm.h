@@ -34,6 +34,16 @@
 #define VM_ENTRY_ADDR 0x00007C00u     /* 0000:7C00, classic load address     */
 #define VM_BOOT_SECTOR_SIZE 512u      /* only the MBR is entered in real mode */
 #define VM_MAX_DEVICES 8
+#define VM_MAX_MMIO_WINDOWS 8
+
+/* The firmware ROM slot. RAM is slot 0; a second slot is the only way to have
+ * memory above 4 GiB - RAM_SIZE -- there is no way to express the gap inside a
+ * single slot. */
+/** Two slots for the pflash pair: VARS below, CODE at the top of 4 GiB. */
+#define VM_FW_VARS_SLOT 1
+#define VM_FW_CODE_SLOT 2
+/** Device MMIO windows (PCI BARs, the IOAPIC, the LAPIC) take slots above. */
+#define VM_MMIO_SLOT_MIN 3
 
 struct vm {
 	struct kvm_system kvm;
@@ -54,6 +64,16 @@ struct vm {
 	 * last resort before declaring an MMIO exit unhandled.
 	 */
 	struct pci_host *pci;
+
+	/* Device MMIO windows mapped by vm_map_mmio_window(), see vm.c. */
+	struct mmio_window {
+		void    *host;
+		uint64_t gpa;
+		uint64_t size;
+		unsigned slot;
+		char     name[32];
+	} mmio_windows[VM_MAX_MMIO_WINDOWS];
+	int n_mmio_windows;
 
 	/* Devices that want a direct host sink (console) get it from here. */
 	int io_log_level;
@@ -87,6 +107,50 @@ void vm_destroy(struct vm *vm);
 int  vm_set_ram_size(struct vm *vm, uint64_t bytes);
 
 int  vm_add_device(struct vm *vm, const struct device_ops *ops, void *data);
+
+/*
+ * Expose the KVM VM handle so firmware.c can register its two slots. The
+ * alternative -- a vm_map_region() wrapper -- would have to learn about the
+ * CODE/VARS split, which is firmware policy, not VM policy.
+ */
+struct kvm_vm *vm_kvm(struct vm *vm);
+
+/*
+ * Back a device MMIO window with RAM so accesses reach the run loop as
+ * KVM_EXIT_MMIO instead of faulting, and record it as *mmio for logs.
+ *
+ * A device window is memory that does not have a device behind it: the guest
+ * writes a register, KVM cannot satisfy the access from RAM, and hands it to us
+ * as an exit. Without a mapping behind it the access is a machine check, which
+ * is why every PCI BAR needs one.
+ */
+int  vm_map_mmio_window(struct vm *vm, uint64_t guest_phys, uint64_t size,
+			const char *name);
+
+/*
+ * Architectural reset state: CS:IP = F000:FFF0, CS base 0xFFFF0000 with a
+ * 64 KiB limit and the "unreal mode" D bit clear, every other segment base 0,
+ * CR0 = 0x60000010 (CD and NW set, PE clear), paging off, EFER zero, and a
+ * 64-bit GDT installed whose CS descriptor is a flat 4 GiB code segment.
+ *
+ * Why the GDT: a CPU in real mode cannot leave it without a descriptor table,
+ * and firmware loads its own GDT before switching. The reset value
+ * GDTR.base = 0xFFFF0000 / limit = 0xFFFF is a holdover that only works on real
+ * hardware; KVM insists on a valid GDT before the guest can run in protected
+ * mode, and OVMF's SEC phase does exactly that within its first few hundred
+ * instructions. Installing one flat GDT here is what makes that possible.
+ *
+ * RAM contents are not touched.
+ */
+int  vm_setup_reset_state(struct vm *vm);
+
+/*
+ * Store a flat 64-bit GDT in guest RAM and return its address, or 0 on failure.
+ * The descriptor at 0x08 is 4 GiB flat code, 0x10 is 4 GiB flat data, both as
+ * in the Linux boot protocol -- the layout OVMF loads into LDTR/GDTR is its own,
+ * but a *valid* one at reset is what the guest needs.
+ */
+uint64_t vm_install_flat_gdt(struct vm *vm, uint64_t gpa);
 
 /* Register RAM with KVM. Must be called after vm_init, before vm_start. */
 int  vm_allocate_ram(struct vm *vm);

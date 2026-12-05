@@ -83,6 +83,18 @@ $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 # different requirement from the shipped guests' byte-identical twins.
 GUEST_DEBUGCON := $(BUILD)/guest/debugcon.bin
 
+# M12 step 2 payload: a 4 KiB pflash image whose last 16 bytes are the x86 reset
+# vector. Built with `ld -Ttext 0` so image offset 0 is linear 0xFFFFF000 once
+# the VMM places it to end at 4 GiB.
+GUEST_FWRESET := $(BUILD)/guest/fwreset.bin
+
+$(GUEST_FWRESET): guest/fwreset_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/fwreset.o guest/fwreset_gas.s
+	ld -m elf_i386 -Ttext 0 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/fwreset.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+
 $(GUEST_DEBUGCON): guest/debugcon_gas.s
 	@mkdir -p $(BUILD)/guest
 	as --32 -o $(BUILD)/guest/debugcon.o guest/debugcon_gas.s
@@ -238,11 +250,11 @@ check-kvm:
 # Acceptance test for the current milestone.
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
-      $(GUEST_DEBUGCON) $(DEBUGCON_TEST)
+      $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
-		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST)
+		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)
@@ -257,6 +269,7 @@ test-fake: all $(FAKEKVM_SO)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_BIN)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_PM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_DEBUGCON)
+	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv --firmware $(GUEST_FWRESET)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -g $(GUEST_IDT)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_LM)
 	LD_PRELOAD=$(FAKEKVM_SO) ./$(TARGET) -vv -g $(GUEST_E820)

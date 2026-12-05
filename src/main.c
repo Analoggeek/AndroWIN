@@ -22,6 +22,7 @@
 #include "pci.h"
 #include "debugcon.h"
 #include "debugport.h"
+#include "firmware.h"
 #include "image.h"
 #include "linuxboot.h"
 #include "log.h"
@@ -385,12 +386,14 @@ out_vm:
 }
 
 static int run_guest(const char *path, const char *disk, int verbose,
-		     const char *keys, unsigned baud)
+		     const char *keys, unsigned baud,
+		     const char *fw_code, const char *fw_vars)
 {
 	struct vm vm;
 	struct serial_dev serial;
 	struct debugport_dev debugport;
 	struct debugcon_dev debugcon;
+	struct firmware fw;
 	struct pci_host pci;
 	struct virtio_blk blk;
 	struct pci_device blk_pci;
@@ -402,7 +405,14 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	size_t boot_len = 0;
 	int rc = VMMON_ERUNTIME;
 
-	if (image_load_file(path, &image, &image_len) < 0)
+	memset(&fw, 0, sizeof(fw));
+	/*
+	 * In firmware mode there is no guest image: the CPU resets into the ROM
+	 * and the firmware itself decides what to boot. -g still has to name
+	 * something because every payload path checks it, so main() points it at
+	 * the CODE file and it is simply not read here.
+	 */
+	if (fw_code == NULL && image_load_file(path, &image, &image_len) < 0)
 		return VMMON_ERUNTIME;
 
 	/* -d means "boot this image"; the guest file only supplies the entry
@@ -495,6 +505,37 @@ static int run_guest(const char *path, const char *disk, int verbose,
 		}
 	}
 
+	/*
+	 * Milestone 12: a firmware boot. The ROM window is registered before the
+	 * first instruction runs, because the reset vector lives inside it and
+	 * the very first fetch is what proves the window is where it claims to
+	 * be. Nothing is staged at 0x7C00 in this mode: firmware builds its own
+	 * memory map (from fw_cfg, once that exists) and its own entry state.
+	 */
+	if (fw_code != NULL) {
+		if (firmware_load(&fw, fw_code, fw_vars) < 0)
+			goto out_vm;
+		if (!firmware_reset_vector_ok(&fw))
+			goto out_firmware;
+		/* Two slots: VARS writable, CODE read-only. See firmware.h for why
+		 * the split cannot be one region. */
+		if (firmware_map(&fw, vm_kvm(&vm), VM_FW_VARS_SLOT,
+				 VM_FW_CODE_SLOT) < 0) {
+			log_error("%s", kvm_last_error());
+			goto out_firmware;
+		}
+		if (vm_setup_reset_state(&vm) < 0)
+			goto out_firmware;
+		if (vm_run(&vm) < 0)
+			goto out_firmware;
+		/* The variable store is only worth anything if it outlives the
+		 * boot that wrote it. */
+		if (firmware_sync_vars(&fw) < 0)
+			goto out_firmware;
+		rc = VMMON_OK;
+		goto out_firmware;
+	}
+
 	/* Milestone 7: only the MBR sector is mapped at 0x7C00. The payload is
 	 * not copied here any more -- the MBR reads it off the disk device into
 	 * low memory -- so the first sector is all the loader needs, and the
@@ -526,6 +567,8 @@ static int run_guest(const char *path, const char *disk, int verbose,
 		goto out_vm;
 
 	rc = VMMON_OK;
+out_firmware:
+	firmware_close(&fw);
 out_vm:
 	vm_destroy(&vm);
 out_boot:
@@ -544,6 +587,8 @@ int main(int argc, char **argv)
 	const char *kernel = NULL;
 	const char *initrd = NULL;
 	const char *append = NULL;
+	const char *fw_code = NULL;
+	const char *fw_vars = NULL;
 	uint64_t mem_mb = 128;
 	unsigned baud = 0;
 	int verbose = 0;
@@ -590,6 +635,30 @@ int main(int argc, char **argv)
 		}
 		if (strncmp(arg, "--kernel=", 9) == 0) {
 			kernel = arg + 9;
+			continue;
+		}
+		if (strcmp(arg, "-f") == 0 || strcmp(arg, "--firmware") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a path", arg);
+				return VMMON_EUSAGE;
+			}
+			fw_code = argv[++i];
+			continue;
+		}
+		if (strncmp(arg, "--firmware=", 11) == 0) {
+			fw_code = arg + 11;
+			continue;
+		}
+		if (strcmp(arg, "--vars") == 0) {
+			if (i + 1 >= argc) {
+				log_error("%s needs a path", arg);
+				return VMMON_EUSAGE;
+			}
+			fw_vars = argv[++i];
+			continue;
+		}
+		if (strncmp(arg, "--vars=", 7) == 0) {
+			fw_vars = arg + 7;
 			continue;
 		}
 		if (strcmp(arg, "-i") == 0 || strcmp(arg, "--initrd") == 0) {
@@ -713,6 +782,13 @@ int main(int argc, char **argv)
 		return VMMON_EUSAGE;
 	}
 
+	/* Firmware mode runs the ROM instead of a payload, so -g has only to
+	 * name something; the CODE file is what is actually executing. This
+	 * has to be resolved before the "nothing to run" check, or every
+	 * firmware boot is rejected as an empty command line. */
+	if (fw_code != NULL && guest == NULL)
+		guest = fw_code;
+
 	if (guest == NULL) {
 		log_info("%s %s (milestone %d) - no guest given, nothing to run",
 			 VMMON_NAME, VMMON_VERSION, VMMON_MILESTONE);
@@ -720,5 +796,16 @@ int main(int argc, char **argv)
 		return VMMON_OK;
 	}
 
-	return run_guest(guest, disk, verbose, keys, baud);
+	/*
+	 * Firmware mode boots the ROM instead of a payload, so -g only has to
+	 * supply the non-NULL path every payload path checks for. The CODE file
+	 * is the natural choice: it is the thing being executed.
+	 */
+	if (fw_code != NULL && guest == NULL)
+		guest = fw_code;
+	if (fw_code == NULL && fw_vars != NULL) {
+		log_error("--vars needs --firmware");
+		return VMMON_EUSAGE;
+	}
+	return run_guest(guest, disk, verbose, keys, baud, fw_code, fw_vars);
 }

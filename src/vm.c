@@ -6,7 +6,7 @@
  * ioctl error checks.
  */
 #include <errno.h>
-#include <stdlib.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -443,6 +443,196 @@ int vm_setup_long_mode(struct vm *vm, uint64_t rip, uint64_t boot_params_gpa,
 		  (unsigned long long)rip,
 		  (unsigned long long)boot_params_gpa,
 		  (unsigned long long)page_table_gpa);
+	return 0;
+}
+
+/* ================================================== firmware ROM window */
+
+struct kvm_vm *vm_kvm(struct vm *vm)
+{
+	return vm == NULL ? NULL : &vm->kvmvm;
+}
+
+int vm_map_mmio_window(struct vm *vm, uint64_t guest_phys, uint64_t size,
+		       const char *name)
+{
+	struct mmio_window *w;  /* the struct lives in struct vm */
+	void *host;
+	unsigned slot;
+
+	if (vm == NULL || size == 0)
+		return -1;
+	if (guest_phys & 0xFFF || size & 0xFFF) {
+		log_error("vm: MMIO window %s at 0x%llx+0x%llx is not "
+			  "page-aligned", name != NULL ? name : "?",
+			  (unsigned long long)guest_phys,
+			  (unsigned long long)size);
+		return -1;
+	}
+	if (vm->n_mmio_windows >= VM_MAX_MMIO_WINDOWS) {
+		log_error("vm: too many MMIO windows (max %d), %s not mapped",
+			  VM_MAX_MMIO_WINDOWS, name != NULL ? name : "?");
+		return -1;
+	}
+	host = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (host == MAP_FAILED) {
+		log_error("vm: mmap %llu KiB for %s: %s",
+			  (unsigned long long)(size / 1024),
+			  name != NULL ? name : "?",
+			  strerror(errno));
+		return -1;
+	}
+	slot = VM_MMIO_SLOT_MIN + (unsigned)vm->n_mmio_windows;
+	if (kvm_vm_set_memory(&vm->kvmvm, slot, guest_phys,
+			      (kvm_userspace_mem_t)host, size, 0) < 0) {
+		log_error("%s", kvm_last_error());
+		munmap(host, (size_t)size);
+		return -1;
+	}
+	w = &vm->mmio_windows[vm->n_mmio_windows++];
+	w->host = host;
+	w->gpa = guest_phys;
+	w->size = size;
+	w->slot = slot;
+	if (name != NULL) {
+		snprintf(w->name, sizeof(w->name), "%s", name);
+	} else {
+		w->name[0] = '\0';
+	}
+	log_debug("kvm: MMIO window %s at 0x%llx+0x%llx (slot %u)",
+		  w->name, (unsigned long long)guest_phys,
+		  (unsigned long long)size, slot);
+	return 0;
+}
+
+uint64_t vm_install_flat_gdt(struct vm *vm, uint64_t gpa)
+{
+	uint64_t *gdt;
+
+	if (vm == NULL || vm->ram == NULL || gpa + 8 * 3 > vm->ram_size)
+		return 0;
+	gdt = (uint64_t *)((uint8_t *)vm->ram + gpa);
+	gdt[0] = 0;
+	/*
+	 * 0x08 is a 16-bit code segment, not a long-mode one.
+	 *
+	 * vm_setup_long_mode()'s GDT has 0x08 as L=1 because a kernel entry needs
+	 * it. At reset the guest is in real mode and the first thing firmware
+	 * does is a far jump to relocate itself; if 0x08 says L=1 the CPU loads
+	 * it as a 64-bit code segment and the jump is a #GP before a single byte
+	 * of firmware code has run. D=0 (16-bit) with a 4 GiB limit is the
+	 * segment firmware actually uses, and it can load its own GDT the moment
+	 * it wants something else.
+	 */
+	gdt[1] = 0x008F9A000000FFFFULL;  /* 0x08: 16-bit code, DPL=0, 4 GiB */
+	gdt[2] = 0x008F92000000FFFFULL;  /* 0x10: 16-bit data, DPL=0, 4 GiB */
+	return gpa;
+}
+
+/*
+ * The state a real CPU is in immediately after RESET#, as far as a guest can
+ * observe.
+ *
+ * This is NOT vm_setup_real_mode(). That function models "a bootloader was
+ * loaded at 0000:7C00 and jumped to", so its segments are flat and zero-based.
+ * Firmware is entered the other way round: CS.base is 0xFFFF0000 and the alias
+ * F000:FFF0 is how the instruction at linear 0xFFFFFFF0 becomes reachable
+ * before any segment register has been loaded. Using the bootloader state here
+ * fetches the first instruction from 0x0000FFF0 -- i.e. from RAM -- and the
+ * guest then executes zeroes while reporting nothing wrong.
+ */
+int vm_setup_reset_state(struct vm *vm)
+{
+	struct kvm_sregs sregs;
+	struct kvm_regs regs;
+	uint64_t gdt_gpa;
+
+	if (vm == NULL || vm->ram == NULL)
+		return -1;
+
+	/*
+	 * The GDT goes at 0x7000 rather than at 0: address 0 is where a null
+	 * dereference lands, and a descriptor table there turns a real fault
+	 * into a plausible-looking "wrote to 0x0".
+	 */
+	gdt_gpa = vm_install_flat_gdt(vm, 0x7000);
+	if (gdt_gpa == 0) {
+		log_error("vm: could not place the reset GDT");
+		return -1;
+	}
+
+	if (kvm_vcpu_get_sregs(&vm->vcpu, &sregs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	/*
+	 * CS is the segment that makes 0xFFFFFFF0 reachable: base 0xFFFF0000,
+	 * limit 0xFFFF, 16-bit. SS keeps a zero base so that a PUSH in this
+	 * mode writes to RAM and not into the firmware image.
+	 */
+	memset(&sregs.cs, 0, sizeof(sregs.cs));
+	sregs.cs.selector = 0xF000;
+	sregs.cs.base = 0xFFFF0000ull;
+	sregs.cs.limit = 0xFFFF;
+	sregs.cs.type = 0xB;            /* code, accessed, read */
+	sregs.cs.present = 1;
+	sregs.cs.s = 1;
+	sregs.cs.db = 0;
+	sregs.cs.g = 0;
+
+	vm_set_seg(&sregs.ds, 0x0000, 0x3);
+	vm_set_seg(&sregs.es, 0x0000, 0x3);
+	vm_set_seg(&sregs.ss, 0x0000, 0x3);
+	vm_set_seg(&sregs.fs, 0x0000, 0x3);
+	vm_set_seg(&sregs.gs, 0x0000, 0x3);
+
+	sregs.tr = (struct kvm_segment){ 0 };
+	sregs.ldt = (struct kvm_segment){ 0 };
+	sregs.tr.unusable = 1;
+	sregs.ldt.unusable = 1;
+
+	/*
+	 * CR0 = 0x60000010 exactly: CD (bit 30), NW (bit 29) and ET (bit 4)
+	 * set, PE clear so the CPU is in real mode, PG clear so there is no
+	 * paging. KVM derives the guest's mode from these bits; PE or PG here
+	 * would make the very first instruction fetch a #GP.
+	 */
+	sregs.cr0 = 0x60000010ull;
+	sregs.cr3 = 0;
+	sregs.cr4 = 0;
+	sregs.efer = 0;
+
+	/*
+	 * GDTR and IDTR keep their reset values: a base above the 4 GiB range
+	 * with a limit small enough that any load faults. A real machine
+	 * resets with GDTR.base = 0xFFFF0000, which is not a valid table -- so
+	 * instead of reproducing a value no guest can use, a real flat GDT is
+	 * installed and the guest is free to overwrite it.
+	 */
+	sregs.gdt.base = gdt_gpa;
+	sregs.gdt.limit = 8 * 3 - 1;
+	sregs.idt.base = 0;
+	sregs.idt.limit = 0xFFFF;
+
+	if (kvm_vcpu_set_sregs(&vm->vcpu, &sregs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	memset(&regs, 0, sizeof(regs));
+	regs.rflags = 0x2;
+	regs.rip = 0xFFF0;              /* CS:IP F000:FFF0 -> linear 0xFFFFFFF0 */
+	regs.rsp = 0;                   /* firmware builds its own stack */
+	if (kvm_vcpu_set_regs(&vm->vcpu, &regs) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+
+	log_debug("vm: vCPU at architectural reset, CS:IP=F000:FFF0 "
+		  "(linear 0xFFFFFFF0), CR0=0x%llx",
+		  (unsigned long long)sregs.cr0);
 	return 0;
 }
 

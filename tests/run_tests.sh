@@ -1185,6 +1185,7 @@ fi
 # reports its verdict on COM1.
 DEBUGCON_GUEST=${14:-build/guest/debugcon.bin}
 DEBUGCON_UNIT=${15:-build/tests/debugcon_test}
+FW_RESET=${16:-build/guest/fwreset.bin}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1260,6 +1261,81 @@ if have_runner && [ -f "$DEBUGCON_GUEST" ]; then
 	esac
 elif [ -f "$DEBUGCON_GUEST" ]; then
 	skp "M12 debugcon run (no KVM and no fake shim)"
+fi
+
+# --------------------------------------------------------------- milestone 12b
+# The ROM window and the architectural reset state. The payload is a 4 KiB
+# pflash image whose last 16 bytes are the reset vector, so running it proves:
+# the image was placed to end at 4 GiB; the vCPU resets with CS.base=0xFFFF0000
+# and fetches 0xFFFFFFF0; the ROM is read-only to the guest; and a far jump
+# through the GDT the VMM installs works.
+if [ -f "$FW_RESET" ]; then
+	fwsize=$(wc -c < "$FW_RESET")
+	if [ "$fwsize" -eq 4096 ]; then
+		pass "M12 reset payload is one 4 KiB flash sector"
+	else
+		bad "M12 reset payload is one 4 KiB flash sector (got $fwsize)"
+	fi
+	# The reset vector must be the *last* 16 bytes of the image: 0x66 0xEA is
+	# the 32-bit far jump, and the selector 0x0008 has to be there too.
+	fwv=$(od -An -tx1 -j 4080 -N 8 "$FW_RESET" | tr -d ' \n')
+	if [ "$fwv" = "66ea00f0ffff0800" ]; then
+		pass "M12 reset vector is a 66 EA far jump to 0x08:0xFFFFF000"
+	else
+		bad "M12 reset vector is a 66 EA far jump (got $fwv)"
+	fi
+fi
+
+if have_runner && [ -f "$FW_RESET" ]; then
+	out=$(run_guest "$FW_RESET" --firmware "$FW_RESET" 2>/dev/null); rc=$?
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M12 firmware run HLTed (exit 0)"
+	else
+		bad "[$label] M12 firmware run HLTed (exit $rc)"
+	fi
+	trace=$(run_guest "$FW_RESET" --firmware "$FW_RESET" -vv 2>&1 >/dev/null)
+	# Where the image was placed: anchored to end at 4 GiB, so a 4 KiB image
+	# starts at 0xFFFFF000 and its last byte is 0xFFFFFFFF.
+	case "$trace" in
+	*"firmware: 4096 bytes at 0xfffff000..0xffffffff"*)
+		pass "[$label] M12 image placed to end at 4 GiB" ;;
+	*)	bad  "[$label] M12 image placed to end at 4 GiB (got: $(printf '%s' "$trace" | grep 'firmware:' | head -1))" ;;
+	esac
+	# The reset state, not the bootloader state: CS base 0xFFFF0000 and
+	# CS:IP = F000:FFF0, which is linear 0xFFFFFFF0.
+	case "$trace" in
+	*"vCPU at architectural reset, CS:IP=F000:FFF0 (linear 0xFFFFFFF0)"*)
+		pass "[$label] M12 vCPU resets with CS.base=0xFFFF0000 at 0xFFFFFFF0" ;;
+	*)	bad  "[$label] M12 vCPU resets with CS.base=0xFFFF0000 at 0xFFFFFFF0 (got: $(printf '%s' "$trace" | grep -i 'reset' | head -1))" ;;
+	esac
+	# The image is registered read-only: a writable CODE region is how a
+	# firmware boot corrupts itself on the second run.
+	case "$trace" in
+	*"combined image, 4096 bytes read-only"*)
+		pass "[$label] M12 firmware window mapped read-only" ;;
+	*)	bad  "[$label] M12 firmware window mapped read-only (got: $(printf '%s' "$trace" | grep 'firmware:' | head -2 | tail -1))" ;;
+	esac
+	# The guest's own verdict, on both channels: the payload prints "ROM OK"
+	# to 0x402 once it has (a) read the reset vector byte through a 4 GiB
+	# flat segment and (b) seen its write to ROM dropped.
+	case "$trace" in
+	*"uefi-dbg: ROM OK"*)
+		pass "[$label] M12 payload read ROM and its ROM write was dropped" ;;
+	*)	bad  "[$label] M12 payload read ROM and its ROM write was dropped (got: $(printf '%s' "$trace" | grep 'uefi-dbg' | head -1))" ;;
+	esac
+	if [ "$out" = "OK" ]; then
+		pass "[$label] M12 firmware payload reported OK on COM1"
+	else
+		bad "[$label] M12 firmware payload reported OK on COM1 (got: $out)"
+	fi
+	# Nothing may fall through to the unhandled paths: every access this
+	# payload makes is either RAM or the ROM window.
+	case "$trace" in
+	*"unhandled"*) bad "[$label] M12 firmware run left an access unhandled" ;;
+	*)             pass "[$label] M12 firmware run left no access unhandled" ;;
+	esac
+elif [ -f "$FW_RESET" ]; then
+	skp "M12 firmware run (no KVM and no fake shim)"
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then
