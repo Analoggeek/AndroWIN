@@ -212,7 +212,7 @@ console, with the firmware's own debug output visible above it.
 | 1 | debugcon on 0x402 | done, observed |
 | 2 | reset into flash at the top of 4 GiB, CODE read-only | done, observed |
 | 3 | fw_cfg (`0x510`/`0x511`), signature/version/RAM size/file dir/`etc/e820` | done, observed |
-| 4 | in-kernel irqchip (IOAPIC `0xFEC00000`, LAPIC `0xFEE00000`) + PIT | not started |
+| 4 | in-kernel irqchip (IOAPIC `0xFEC00000`, LAPIC `0xFEE00000`) + PIT | done, observed |
 | 5 | PCI config windows `0xCF8`/`0xCFC` reachable from firmware | partly: the bridge exists, firmware has not reached it yet |
 | 6 | 16550 on `0x3F8` as a real BRIEF-aligned device | done (milestone 9) |
 | 7 | boot a shell image through the disk device | not started |
@@ -243,3 +243,24 @@ from the log and only one of them is worth fixing.
   installs the SMBIOS protocol from whatever is in the file and every OS that
   boots afterwards walks a malformed record. Absent files mean "this machine has
   none", and the boot continues.
+
+### Step 4 note: the order matters more than the ioctl
+
+`KVM_CREATE_IRQCHIP` must be issued **before any vCPU exists**. The kernel
+returns `-EINVAL` afterwards; older kernels accepted it and gave the vCPU no local
+APIC at all, so a VMM with the order backwards worked until it met a kernel that
+had learned to complain.
+
+This VMM had that bug: `vm_init()` created the vCPU and the irqchip was requested
+afterwards, in the Linux path. It could not be seen here, because this host has no
+`/dev/kvm`. `tests/kvm_order_test.c` now asserts both rules -- irqchip after vCPU
+is `EINVAL`, PIT before irqchip is refused -- against whatever `/dev/kvm` is
+present, and `tests/fakekvm.c` implements the same two refusals so the suite can
+catch a regression without hardware.
+
+A second, quieter consequence: with an in-kernel irqchip KVM installs a private
+4 KiB memory slot for the local APIC at `0xFEE00000` when the *vCPU* is created.
+Guest RAM that covers that address makes `KVM_CREATE_VCPU` fail with `-EEXIST`,
+which reads as a memory-slot problem. There is no RAM there in this VMM (2 MiB
+default, and RAM is a single region from zero), but a future larger RAM size must
+leave that page alone.

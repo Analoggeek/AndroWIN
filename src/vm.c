@@ -72,6 +72,25 @@ int vm_init(struct vm *vm)
 		vm_destroy(vm);
 		return -1;
 	}
+	/*
+	 * The in-kernel irqchip, here and not later, because the kernel refuses
+	 * KVM_CREATE_IRQCHIP once any vCPU exists (-EINVAL, and it used not to
+	 * check at all -- older kernels accepted it and silently gave the vCPU
+	 * no local APIC). It has to be the first thing that happens to the VM
+	 * after it is created.
+	 *
+	 * This ordering is not a preference. KVM_CREATE_VCPU installs a private
+	 * memory slot for the local APIC at 0xFEE00000 when an in-kernel irqchip
+	 * is present, and that only happens if the irqchip already exists: the
+	 * two orders are 40 lines apart in this file and only one of them boots.
+	 *
+	 * The PIT comes after the vCPU, because KVM_CREATE_PIT2 ties the 8254 to
+	 * the vCPU's irqchip and refuses to run without one.
+	 */
+	if (vm_create_irqchip(vm) < 0) {
+		vm_destroy(vm);
+		return -1;
+	}
 	if (kvm_vm_create_vcpu(&vm->kvmvm, 0, &vm->vcpu) < 0) {
 		log_error("%s", kvm_last_error());
 		vm_destroy(vm);
@@ -87,6 +106,59 @@ int vm_init(struct vm *vm)
 		return -1;
 	}
 	return 0;
+}
+
+int vm_create_irqchip(struct vm *vm)
+{
+	if (vm == NULL)
+		return -1;
+	if (vm->irqchip)
+		return 0;
+
+	/*
+	 * The capability probe is separate from the ioctl on purpose: without
+	 * KVM_CAP_IRQCHIP the ioctl returns ENOTTY, which says nothing about
+	 * *what* is missing. A firmware boot that hangs with no log at all is
+	 * exactly the symptom of a missing PIC, so the failure has to name it.
+	 */
+	if (kvm_system_cap(&vm->kvm, KVM_CAP_IRQCHIP) != 1) {
+		log_error("this KVM has no in-kernel irqchip (KVM_CAP_IRQCHIP): "
+			  "firmware and Linux both need a PIC");
+		return -1;
+	}
+	if (kvm_vm_create_irqchip(&vm->kvmvm) < 0) {
+		log_error("%s", kvm_last_error());
+		/* Name the ordering rule, because EINVAL here is the one
+		 * error whose cause is not visible from this line. */
+		if (errno == EINVAL)
+			log_error("KVM_CREATE_IRQCHIP was refused -- it must be "
+				  "issued before any vCPU exists");
+		return -1;
+	}
+	vm->irqchip_pic = 1;
+	if (kvm_system_cap(&vm->kvm, KVM_CAP_PIT2) != 1) {
+		log_error("this KVM has no KVM_CREATE_PIT2: firmware measures its "
+			  "clock with the 8254, and Linux keeps time with it");
+		return -1;
+	}
+	if (kvm_vm_create_pit2(&vm->kvmvm, 0) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+	vm->irqchip = 1;
+	/*
+	 * Say where they are, because a guest that cannot reach them says
+	 * nothing useful: it writes to 0xFEC00000, gets a machine check, and
+	 * the log shows a fault with no address attached.
+	 */
+	log_info("irqchip: in-kernel 8259 pair, IOAPIC at 0xFEC00000, LAPIC at "
+		 "0xFEE00000, 8254 PIT");
+	return 0;
+}
+
+int vm_has_irqchip(const struct vm *vm)
+{
+	return vm != NULL && vm->irqchip;
 }
 
 void vm_destroy(struct vm *vm)

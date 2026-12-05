@@ -333,28 +333,15 @@ static int run_linux(const char *kernel_path, const char *initrd_path,
 	vm.pci = &pci;
 
 	/*
-	 * The interrupt controller, the timer and the CPU model. All three
-	 * come from KVM rather than from this VMM: KVM's in-kernel irqchip is
-	 * the 8259 pair plus the APIC, and KVM_CREATE_PIT2 is the 8254. Linux
-	 * programs the PIT for its timekeeping and waits for the IRQ through
-	 * the PIC inside the first second of boot; without these it prints
-	 * nothing at all after the decompressor.
+	 * The interrupt controller and the timer are already up: vm_init()
+	 * creates them, because KVM_CREATE_IRQCHIP must precede the first vCPU
+	 * and vm_init() is where the vCPU is made. Linux programs the PIT for
+	 * its timekeeping and waits for the IRQ through the PIC inside the
+	 * first second of boot; without them it prints nothing at all after the
+	 * decompressor.
 	 */
-	if (kvm_system_cap(&vm.kvm, KVM_CAP_IRQCHIP) != 1) {
-		log_error("this KVM has no in-kernel irqchip "
-			  "(KVM_CAP_IRQCHIP): Linux cannot boot without a PIC");
-		goto out_image;
-	}
-	if (kvm_vm_create_irqchip(&vm.kvmvm) < 0) {
-		log_error("%s", kvm_last_error());
-		goto out_image;
-	}
-	if (kvm_system_cap(&vm.kvm, KVM_CAP_PIT2) != 1) {
-		log_error("this KVM has no KVM_CREATE_PIT2: Linux needs the 8254");
-		goto out_image;
-	}
-	if (kvm_vm_create_pit2(&vm.kvmvm, 0) < 0) {
-		log_error("%s", kvm_last_error());
+	if (!vm_has_irqchip(&vm)) {
+		log_error("no irqchip: the guest cannot keep time");
 		goto out_image;
 	}
 
@@ -529,6 +516,21 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	 * memory map (from fw_cfg, once that exists) and its own entry state.
 	 */
 	if (fw_code != NULL) {
+		/*
+		 * The interrupt hardware was created with the VM (see
+		 * vm_init()); it exists before the first instruction. UEFI's PEI
+		 * phase programs the 8254 to measure the CPU, builds its
+		 * interrupt routing through the IOAPIC, and reads the local
+		 * APIC's spurious-vector register to learn that an APIC exists.
+		 * None of these is optional and none is capability negotiated:
+		 * a firmware boot that finds no PIC does not say so, it waits
+		 * for a timer tick that never arrives.
+		 */
+		if (!vm_has_irqchip(&vm)) {
+			log_error("no irqchip: the firmware will hang waiting "
+				  "for a timer");
+			goto out_vm;
+		}
 		if (firmware_load(&fw, fw_code, fw_vars) < 0)
 			goto out_vm;
 		if (!firmware_reset_vector_ok(&fw))

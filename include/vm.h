@@ -86,6 +86,17 @@ struct vm {
 	unsigned long unhandled_io;
 	unsigned long unhandled_mmio;
 
+	/* Set once KVM_CREATE_IRQCHIP has succeeded, before any vCPU exists.
+	 * The kernel refuses the ioctl afterwards, and an older kernel accepted
+	 * it and gave the vCPU no local APIC at all. */
+	int irqchip_pic;
+
+	/* Set once the in-kernel irqchip and PIT exist. Reported at startup and
+	 * asserted by the firmware acceptance test, because "firmware hung
+	 * waiting for a timer interrupt" and "firmware hung for its own reasons"
+	 * look the same from the guest's output. */
+	int irqchip;
+
 	/* RIP at the last KVM_RUN entry, for exception diagnostics. */
 	uint64_t last_rip;
 
@@ -113,6 +124,30 @@ void vm_destroy(struct vm *vm);
  * Rounded up to a page here, so callers can pass a round MiB count.
  */
 int  vm_set_ram_size(struct vm *vm, uint64_t bytes);
+
+/*
+ * The PC interrupt hardware: an 8259 pair, an IOAPIC and a 8254 PIT.
+ *
+ * Every one of these comes from KVM rather than from this VMM. KVM already has
+ * a correct in-kernel implementation, including the part that is genuinely hard
+ * -- deciding whether a given interrupt should be delivered to the local APIC or
+ * down to the legacy PIC. A second implementation here would be a second set of
+ * bugs, and the guest would find them before we did.
+ *
+ * Why a firmware boot needs this just as much as a Linux boot: UEFI's PEI phase
+ * programs the 8254 to measure the CPU's frequency (TimerLib), programs the
+ * IOAPIC while it builds its interrupt routing, and reads the local APIC's
+ * spurious-vector register to discover that an APIC exists at all. None of that
+ * is optional because none of it is guarded by a capability the firmware asks
+ * about -- it is all "a PC has these".
+ *
+ * Must be called after the vCPU exists (KVM_CREATE_PIT2 ties the PIT to the
+ * vCPU's irqchip) and before the first KVM_RUN.
+ */
+int  vm_create_irqchip(struct vm *vm);
+
+/* 1 if the guest will find an irqchip, 0 if not. Set by vm_create_irqchip(). */
+int  vm_has_irqchip(const struct vm *vm);
 
 int  vm_add_device(struct vm *vm, const struct device_ops *ops, void *data);
 

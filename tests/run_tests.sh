@@ -1188,6 +1188,7 @@ DEBUGCON_UNIT=${15:-build/tests/debugcon_test}
 FW_RESET=${16:-build/guest/fwreset.bin}
 FWCFG_UNIT=${17:-build/tests/fwcfg_test}
 FWCFG_PAYLOAD=${18:-build/guest/fwcfg.bin}
+KVM_ORDER=${19:-build/tests/kvm_order_test}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1389,6 +1390,35 @@ if have_runner && [ -f "$FWCFG_PAYLOAD" ]; then
 	esac
 elif [ -f "$FWCFG_PAYLOAD" ]; then
 	skp "M12 fw_cfg payload (no KVM and no fake shim)"
+fi
+
+# --------------------------------------------------------------- milestone 12d
+# The interrupt hardware. There is nothing to write here -- KVM owns the 8259
+# pair, the IOAPIC and the 8254 -- but there are two ordering rules that decide
+# whether a guest ever sees a timer tick, and neither failure is visible from the
+# guest: it waits instead of complaining.
+# The ordering test needs *a* /dev/kvm; the shim stands in for one here, and
+# implements the same two refusals so that a VMM with the order backwards fails
+# in this suite rather than on someone's hardware.
+if [ -f "$KVM_ORDER" ] && have_runner; then
+	ko=$(env LD_PRELOAD="$FAKE" "$KVM_ORDER" 2>/dev/null)
+	if [ "$real_kvm" -eq 1 ]; then
+		ko=$("$KVM_ORDER" 2>/dev/null)
+	fi
+	if [ $? -eq 0 ]; then
+		pass "M12 interrupt-hardware ordering rules [$label] ($ko)"
+	else
+		bad "M12 interrupt-hardware ordering rules [$label] ($ko)"
+	fi
+	# The VMM must actually have created them, not merely asked: the check
+	# plumbed into both run paths is what turns a missing PIC into a message
+	# instead of a guest that stops printing.
+	vmm_out=$(run_guest "$GUEST" -vv 2>&1 >/dev/null)
+	case "$vmm_out" in
+	*"irqchip: in-kernel 8259 pair"*"8254 PIT"*)
+		pass "[$label] VMM created the irqchip and PIT before running the guest" ;;
+	*)	bad  "[$label] VMM created the irqchip and PIT (got: $(printf '%s' "$vmm_out" | grep -c irqchip) mentions)" ;;
+	esac
 fi
 
 if [ "$real_kvm" -eq 0 ] && have_runner; then

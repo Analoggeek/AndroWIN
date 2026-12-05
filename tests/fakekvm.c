@@ -816,6 +816,15 @@ static enum step_result do_lgdt(void)
 	return STEP_CONTINUE;
 }
 
+/*
+ * Ordering state for the interrupt hardware, mirroring the two rules the kernel
+ * enforces: KVM_CREATE_IRQCHIP must precede the first vCPU, and KVM_CREATE_PIT2
+ * ties the 8254 to an in-kernel PIC that must already exist.
+ */
+static int g_irqchip_created;
+static int g_vcpu_created;
+static int g_pit_created;
+
 static int g_prefix16;  /* a 66 prefix is pending for the next instruction */
 
 /*
@@ -2781,22 +2790,44 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 	if (fd == FAKE_VM_FD) {
 		switch (req) {
 		case KVM_CREATE_IRQCHIP:
-			/* No state to keep: KVM owns the PIC/IOAPIC, and the shim is
-			 * only pretending one exists. Accepting is honest here because
-			 * nothing downstream in the shim depends on it. */
+			/*
+			 * Refuse after a vCPU exists, exactly as the kernel does.
+			 *
+			 * The shim has no PIC to create, so accepting unconditionally
+			 * would be the easy thing and it would be a lie: an ordering
+			 * bug that makes a real /dev/kvm fail with -EINVAL would pass
+			 * here and then fail on hardware, which is the one failure mode
+			 * a fake device must not have. This is not hypothetical -- the
+			 * VMM called KVM_CREATE_IRQCHIP after KVM_CREATE_VCPU and
+			 * nothing noticed until this check existed.
+			 */
+			if (g_vcpu_created) {
+				errno = EINVAL;
+				return -1;
+			}
+			g_irqchip_created = 1;
 			return 0;
 		case KVM_CREATE_PIT2: {
 			struct kvm_pit_config *cfg = arg;
 
-			if (cfg == NULL) {
+			if (cfg == NULL || cfg->flags != 0) {
 				errno = EINVAL;
 				return -1;
 			}
+			/* A PIT with no in-kernel PIC cannot deliver its interrupt
+			 * anywhere, so the kernel refuses it; a shim that accepted
+			 * would hide a VMM that had the order backwards. */
+			if (!g_irqchip_created) {
+				errno = ENOENT;
+				return -1;
+			}
+			g_pit_created = 1;
 			return 0;
 		}
 		case KVM_SET_IDENTITY_MAP_ADDR:
 			return 0;
 		case KVM_CREATE_VCPU:
+			g_vcpu_created = 1;
 			return FAKE_VCPU_FD;
 		case KVM_SET_USER_MEMORY_REGION: {
 			struct kvm_userspace_memory_region *m = arg;

@@ -83,6 +83,14 @@ $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 # different requirement from the shipped guests' byte-identical twins.
 GUEST_DEBUGCON := $(BUILD)/guest/debugcon.bin
 
+# M12 step 4: the interrupt-hardware ordering rules, asserted against whatever
+# /dev/kvm is present.
+KVM_ORDER_TEST := $(BUILD)/tests/kvm_order_test
+
+$(KVM_ORDER_TEST): tests/kvm_order_test.c
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/kvm_order_test.c
+
 # M12 step 3: the fw_cfg unit test, linked against the device and its tables.
 FWCFG_TEST := $(BUILD)/tests/fwcfg_test
 
@@ -274,12 +282,12 @@ check-kvm:
 test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
       $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
-      $(FWCFG_TEST) $(GUEST_FWCFG)
+      $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
 		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
-		$(FWCFG_TEST) $(GUEST_FWCFG)
+		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)
