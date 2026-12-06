@@ -587,6 +587,25 @@ static int run_guest(const char *path, const char *disk, int verbose,
 		}
 		if (firmware_load(&fw, fw_code, fw_vars) < 0)
 			goto out_vm;
+		/*
+		 * CPUID, for the firmware's sake as much as a kernel's.
+		 *
+		 * There is no default: a vCPU that never receives
+		 * KVM_SET_CPUID2 answers zero to every leaf, and a firmware
+		 * that cannot identify its CPU cannot decide what its own
+		 * code may assume. OVMF reads the vendor string, the
+		 * long-mode bit and the extended-leaf maximum before it
+		 * does anything else, and with all three zero it takes
+		 * paths meant for a machine without those features.
+		 *
+		 * The 32-bit address width is what the identity map this
+		 * VMM builds actually covers, so the firmware is told a
+		 * number it can stay inside.
+		 */
+		if (kvm_vcpu_set_cpuid(&vm.kvm, &vm.vcpu, 32) < 0) {
+			log_error("%s", kvm_last_error());
+			goto out_firmware;
+		}
 		if (!firmware_reset_vector_ok(&fw))
 			goto out_firmware;
 		/* Two slots: VARS writable, CODE read-only. See firmware.h for why

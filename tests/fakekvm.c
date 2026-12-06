@@ -584,19 +584,41 @@ static uint16_t gpr_get16(int r) { return (uint16_t)cpu.gpr[r]; }
 
 /* ================================================================== 32-bit stack */
 
+static void lm_wr(uint64_t addr, uint64_t v, int bytes);
+static uint64_t lm_rd(uint64_t gpa, int n);
+#define LM_R_PRE(n) cpu.gpr64[(n) & 0xF]
+
 static void push32(uint32_t v)
 {
-	/* Always four bytes, and never influenced by a pending 0x66: the
+	/*
+	 * Always four bytes, and never influenced by a pending 0x66: the
 	 * prefix belongs to the instruction that is pushing, and its `ret` has
-	 * no prefix of its own to read the value back with. */
+	 * no prefix of its own to read the value back with.
+	 *
+	 * In long mode the stack pointer lives in gpr64[] -- the register the
+	 * long-mode `ret` reads -- so pushing through cpu.gpr[R_SP] here would
+	 * move a register nothing else in that mode looks at, and the return
+	 * address would land at whatever address the 32-bit file still held.
+	 */
+	if (cpu.lm) {
+		LM_R_PRE(R_SP) -= 4;
+		lm_wr(LM_R_PRE(R_SP), v, 4);
+		return;
+	}
 	cpu.gpr[R_SP] -= 4;
 	host_wr32(g_region_gpa + cpu.gpr[R_SP], v);
 }
 
 static uint32_t pop32(void)
 {
-	uint32_t v = host_rd32(g_region_gpa + cpu.gpr[R_SP]);
+	uint32_t v;
 
+	if (cpu.lm) {
+		v = (uint32_t)lm_rd(LM_R_PRE(R_SP), 4);
+		LM_R_PRE(R_SP) += 4;
+		return v;
+	}
+	v = host_rd32(g_region_gpa + cpu.gpr[R_SP]);
 	cpu.gpr[R_SP] += 4;
 	return v;
 }
@@ -662,6 +684,7 @@ static unsigned g_cpuid_nent;
 static void cpuid_execute(void)
 {
 	uint32_t leaf = (uint32_t)cpu.gpr[0];
+
 
 	uint32_t sub = (uint32_t)cpu.gpr[1];
 	unsigned i;
@@ -3455,6 +3478,18 @@ shared:
 		 */
 		if (op2 == 0xA2) {
 			cpuid_execute();
+			/*
+			 * Publish all four results. EBX, ECX and EDX are the
+			 * ones the vendor string, the feature words and the
+			 * extended-family answers live in, and one of them
+			 * being left stale is invisible until the firmware
+			 * branches on it -- OVMF tests EDX here for a
+			 * hypervisor bit and ECX for the extended leaves.
+			 */
+			LM_R(0) = cpu.gpr[0];
+			LM_R(1) = cpu.gpr[1];
+			LM_R(2) = cpu.gpr[2];
+			LM_R(3) = cpu.gpr[3];
 			advance(2);
 			return STEP_CONTINUE;
 		}
@@ -4325,7 +4360,19 @@ shared:
 			uint64_t lin = at();
 
 			rel = (int32_t)host_rd32(lin + 1);
-			push32(lin + 5);
+			/*
+			 * The return address is pushed at the operand size of
+			 * the *caller*: eight bytes in long mode, four in the
+			 * 32-bit path. push32() knows which file to use but not
+			 * how wide the caller's stack slot is, so long mode
+			 * pushes here rather than through it.
+			 */
+			if (cpu.lm) {
+				LM_R_PRE(R_SP) -= 8;
+				lm_wr(LM_R_PRE(R_SP), lin + 5, 8);
+			} else {
+				push32(lin + 5);
+			}
 			set_eip_linear(lin + 5 + (int64_t)rel);
 		}
 		return STEP_CONTINUE;
@@ -4565,13 +4612,32 @@ shared:
 		return STEP_CONTINUE;
 	}
 
-	case 0xF7: { /* group 3, register form: not / neg / mul */
+	/*
+	 * F7 -- group 3: test / not / neg / mul.
+	 *
+	 * /0 is `test r/m32, imm32`, and OVMF runs exactly that -- `test ecx,
+	 * 0x80000000` -- on the CPUID feature word, before the branch that
+	 * decides whether the extended leaves exist. Without /0 the firmware
+	 * stops between CPUID and its own answer, so a CPUID that works
+	 * perfectly looks like one that never ran.
+	 */
+	case 0xF7: {
 		uint8_t modrm = mem_rd((uint32_t)(at() + 1));
 		uint32_t *dst = &cpu.gpr[modrm & 7];
 
 		if ((modrm & 0xC0) != 0xC0)
 			return STEP_INVALID;
 		switch ((modrm >> 3) & 7) {
+		case 0: {                               /* test r/m32, imm32 */
+			uint32_t r = *dst & host_rd32(g_region_gpa +
+						      (uint32_t)(at() + 2));
+
+			cpu.zf = (r == 0);
+			cpu.cf = 0;
+			cpu.sf = (int)((r & 0x80000000u) != 0);
+			advance(6);
+			return STEP_CONTINUE;
+		}
 		case 2: *dst = ~*dst; break;            /* not */
 		case 3: *dst = (uint32_t)(-(int32_t)*dst); break; /* neg */
 		default: return STEP_INVALID;
