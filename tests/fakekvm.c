@@ -184,6 +184,15 @@ static struct {
 	 * (16 bits truncated a boot sector; 32 bits truncates a firmware.)
 	 */
 	uint64_t eip;
+	/*
+	 * IF -- the interrupt-enable flag.
+	 *
+	 * Needed only so the shim knows whether the guest is willing to take a
+	 * timer interrupt. `cli`/`sti` are decoded in both modes and there is
+	 * no EFLAGS image, so this is the one bit of it that anything here
+	 * reads.
+	 */
+	int iflag;
 	int zf;
 	int cf;
 	/*
@@ -1283,6 +1292,15 @@ static enum step_result do_lgdt(void)
 static int g_irqchip_created;
 static int g_vcpu_created;
 static int g_pit_created;
+/* Instructions between timer interrupts, and a PIT counter for the period. */
+static unsigned g_pit_count;
+/*
+ * The RFLAGS image pushed with an interrupt.
+ *
+ * Only bit 1 (the always-set bit) and IF matter to anything here; pushing a
+ * truthful value keeps a handler that inspects RFLAGS from seeing nonsense.
+ */
+static int g_pit_rflags = 0x202;
 
 static int g_prefix16;  /* a 66 prefix is pending for the next instruction */
 
@@ -1334,10 +1352,28 @@ static uint64_t lm_rd(uint64_t addr, int bytes)
 	return v;
 }
 
+/*
+ * FAKEKVM_WATCH=<address>: report writes to one guest address.
+ *
+ * Finding the writer of a variable that never changes is otherwise a matter
+ * of reading disassembly and guessing, and the guess is wrong often enough to
+ * cost an hour each time.
+ */
+static int g_watch_on;
+static uint64_t g_watch_addr;
+static unsigned g_watch_hits;
+
 static void lm_wr(uint64_t addr, uint64_t v, int bytes)
 {
 	int i;
 
+	if (g_watch_on && addr <= g_watch_addr &&
+	    g_watch_addr < addr + (uint64_t)bytes && g_watch_hits < 20) {
+		g_watch_hits++;
+		fprintf(stderr, "watch: write %llx <- %llx (%d bytes) at lin=%llx\n",
+			(unsigned long long)addr, (unsigned long long)v, bytes,
+			(unsigned long long)lin_at());
+	}
 	for (i = 0; i < bytes; i++)
 		host_wr8(addr + (uint64_t)i, (uint8_t)(v >> (8 * i)));
 }
@@ -1511,7 +1547,7 @@ static void lm_byte_set(const struct lm_rex *rex, int reg, uint8_t v)
 }
 
 /* LMTRACE: 1 prints each long-mode instruction, 2 adds register state. */
-static int g_lm_trace;
+static int g_lm_trace = -1;
 
 /*
  * The REX byte of the instruction being decoded, published for
@@ -1776,6 +1812,11 @@ static enum step_result lm_step(void)
 	 * the register state that says why. A stop that reports its address
 	 * but not the values in flight costs an hour of guessing.
 	 */
+	if (g_lm_trace < 0) {
+		const char *t = getenv("LMTRACE");
+
+		g_lm_trace = (t != NULL) ? atoi(t) : 0;
+	}
 	if (g_lm_trace)
 		fprintf(stderr, "TRACE pc=%llx op=%02x n=%d rsp=%llx rbp=%llx rbx=%llx\n",
 			(unsigned long long)pc, op, n,
@@ -1784,10 +1825,66 @@ static enum step_result lm_step(void)
 			(unsigned long long)LM_R(3));
 
 	switch (op) {
-	case 0x90: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xF8:
+	case 0x90: case 0xFC: case 0xFD: case 0xF8:
 		advance(1);
 		lm_opsize16 = 0;
 		return STEP_CONTINUE;
+
+	case 0xFA:                      /* cli */
+		cpu.iflag = 0;
+		advance(1);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+
+	case 0xFB:                      /* sti */
+		cpu.iflag = 1;
+		advance(1);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+
+	/*
+	 * CF -- iretq.
+	 *
+	 * The return from an interrupt: pop RIP, CS and RFLAGS, and if the
+	 * privilege level changes, RSP and SS as well. Everything here runs at
+	 * ring 0, so the four-register form is the only one that occurs, but
+	 * the frame is the real one -- an interrupt delivered by this shim
+	 * pushes exactly what this pops, and iret is the reason interrupt
+	 * delivery is worth having at all: without it a handler has no way
+	 * back to what it interrupted.
+	 */
+	case 0xCF: {
+		uint64_t rsp = LM_R(R_SP);
+
+		LM_R(0) = lm_rd(rsp + 0, 8);
+		{
+			uint16_t cs = (uint16_t)lm_rd(rsp + 8, 8);
+			uint64_t flags = lm_rd(rsp + 16, 8);
+
+			g_sregs.cs.selector = cs;
+			cpu.iflag = (int)((flags >> 9) & 1);
+		}
+		rsp += 24;
+		{
+			/*
+			 * A frame that also carries RSP/SS is one that crossed
+			 * a privilege boundary. Nothing here runs below ring 0,
+			 * but if the saved CS says ring 3 the extra pair is on
+			 * the stack and reading it as if it were not would
+			 * corrupt the stack silently.
+			 */
+			uint16_t cs = (uint16_t)lm_rd(LM_R(R_SP) + 8, 8);
+
+			if ((cs & 3) != 0) {
+				rsp = lm_rd(rsp, 8);
+				rsp += 16;
+			}
+		}
+		set_eip_linear(LM_R(0));
+		LM_R(R_SP) = rsp;
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
 
 	/*
 	 * C9 -- leave. `mov rbp, rsp; pop rbp`, the half of the frame
@@ -4627,6 +4724,50 @@ static void raise_mmio_exit(int is_write, uint64_t addr, int len,
 			g_run->mmio.data[i] = (uint8_t)(value >> (8 * i));
 }
 
+/*
+ * Interrupt delivery.
+ *
+ * A real CPU, with IF set and a PIT tick pending, pushes a frame and jumps
+ * through the IDT gate before executing the next instruction. Emulating that
+ * is what lets a guest poll a tick counter that only an interrupt handler
+ * updates -- OVMF's timer library, and everything built on it.
+ *
+ * The frame is the long-mode one, pushed in hardware order:
+ *
+ *   [rsp-8]  SS        (only on a privilege change)
+ *   [rsp-16] RSP       (only on a privilege change)
+ *   [rsp-24] RFLAGS
+ *   [rsp-32] CS
+ *   [rsp-40] RIP
+ *
+ * Everything here runs at ring 0 with no TSS, so the short form is used, and
+ * iretq pops exactly these three. The error-code slot is present for the
+ * vectors that have one; IRQ0 does not, and pushing one anyway would put the
+ * handler's stack off by eight bytes.
+ *
+ * Returns 1 if a frame was pushed and the guest is now in its handler.
+ */
+static int deliver_irq(unsigned vec, uint64_t push_rflags)
+{
+	uint64_t rsp, gate;
+	uint16_t cs;
+
+	if (!g_idt_valid || !guest_has_gate(vec))
+		return 0;
+	gate = gate_offset(vec);
+	cs = (uint16_t)host_rd16(g_idt_base + (uint64_t)vec * gate_size() + 2);
+	if (cs == 0)
+		cs = g_sregs.cs.selector;
+	rsp = LM_R(R_SP) - 24;
+	lm_wr(rsp + 0, lin_at(), 8);
+	lm_wr(rsp + 8, cs, 8);
+	lm_wr(rsp + 16, push_rflags, 8);
+	LM_R(R_SP) = rsp;
+	g_sregs.cs.selector = cs;
+	set_eip_linear((uint32_t)gate);
+	return 1;
+}
+
 static int fake_run(void)
 {
 	if (getenv("FAKEKVM_OPLOG"))
@@ -4693,6 +4834,14 @@ static int fake_run(void)
 	 * 0 disables the check.
 	 */
 	unsigned long long spin_limit = 60000000ULL;
+	{
+		const char *w = getenv("FAKEKVM_WATCH");
+
+		if (w != NULL) {
+			g_watch_on = 1;
+			g_watch_addr = strtoull(w, NULL, 0);
+		}
+	}
 	const char *sl = getenv("FAKEKVM_SPIN_LIMIT");
 
 	if (sl != NULL)
@@ -4701,13 +4850,34 @@ static int fake_run(void)
 	for (;;) {
 		enum step_result r;
 
+		/*
+		 * Tick the PIT.
+		 *
+		 * The guest programs the PIT divisor itself; the shim does not
+		 * read it back, because the only thing that matters here is
+		 * that ticks arrive at a steady rate relative to instruction
+		 * count. A period of 4096 instructions is fast enough that a
+		 * polling loop sees the counter move quickly and slow enough
+		 * that the handler's own cost does not dominate.
+		 *
+		 * Only delivered when IF is set: a guest that has done `cli`
+		 * expects no interrupts, and delivering one anyway is the kind
+		 * of inaccuracy that shows up as a mystery double fault.
+		 */
+		if (g_pit_created && cpu.lm && cpu.iflag &&
+		    (++g_pit_count & 0xFFFu) == 0)
+			deliver_irq(0, (uint64_t)g_pit_rflags);
+
 		if (spin_limit != 0 && ++spin_total > spin_limit) {
+			uint64_t pc = lin_at();
+
 			fprintf(stderr,
 				"fakekvm: stopping after %llu instructions in one "
 				"KVM_RUN, at lin=0x%llx\n"
 				"fakekvm: the guest is waiting for an interrupt, and "
 				"this shim cannot inject one\n",
-				spin_total, (unsigned long long)lin_at());
+				spin_total, (unsigned long long)pc);
+
 			g_run->exit_reason = KVM_EXIT_HLT;
 			return 0;
 		}

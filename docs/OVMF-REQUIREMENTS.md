@@ -256,11 +256,26 @@ fakekvm: stopping after N instructions in one KVM_RUN, at lin=0xfffcc3bc
 fakekvm: the guest is waiting for an interrupt, and this shim cannot inject one
 ```
 
-`FAKEKVM_SPIN_LIMIT=N` changes the budget and `0` disables the check. To get
-past this point the shim needs interrupt delivery -- IDT gate selection, an
-exception/IRQ frame, stack switching, and `iret`. That is the next piece of
-work, and it is a larger one than any single opcode: nothing after it can be
-tested until it exists.
+`FAKEKVM_SPIN_LIMIT=N` changes the budget and `0` disables the check.
+
+**Interrupt delivery is now implemented and is not the blocker.** The shim
+pushes the long-mode frame, selects the gate, and decodes `iretq`; it also
+ticks IRQ0 every 4096 instructions when IF is set. What stops the run is that
+the firmware is *not yet asking for an interrupt*:
+
+* the IDT the guest loaded has `base=0, limit=0` -- no gate is present at all,
+  so there is nowhere to deliver to;
+* `IF` is 0, because the spin loop runs with interrupts disabled;
+* the counter at `0xfffdab64` is never written by any instruction the guest
+  executes.
+
+So this is a genuine wait on state that only initialization would change, and
+it happens *before* DXE installs its IDT. The next step is to find which
+installation step OVMF is waiting on -- the `0xfffdab64` symbol and its
+writer -- rather than to add more decoder coverage.
+
+`FAKEKVM_WATCH=<address>` reports writes to one guest address, which is what
+found that nothing writes this one.
 
 It is worth recording how the earlier wall was misdiagnosed. What looked like
 "the shim's address space is `uint32_t`, so a 64-bit read above 4 GiB comes back
