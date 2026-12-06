@@ -148,10 +148,23 @@ $(KVM_ORDER_TEST): tests/kvm_order_test.c
 FWCFG_TEST := $(BUILD)/tests/fwcfg_test
 
 $(FWCFG_TEST): tests/fwcfg_test.c src/devices/fwcfg.c src/devices/fwcfg_files.c \
-		$(wildcard include/*.h)
+		src/devices/acpi.c $(wildcard include/*.h)
 	@mkdir -p $(BUILD)/tests
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/fwcfg_test.c \
-		src/devices/fwcfg.c src/devices/fwcfg_files.c src/log.c
+		src/devices/fwcfg.c src/devices/fwcfg_files.c src/devices/acpi.c \
+		src/log.c
+
+# M13 step 3: the ACPI table unit test. Byte-level, because every field here
+# fails silently in a different way -- a bad checksum makes a guest skip the
+# table, a short Length makes OVMF walk into the middle of the next one.
+ACPI_TEST := $(BUILD)/tests/acpi_test
+
+$(ACPI_TEST): tests/acpi_test.c src/devices/acpi.c src/devices/fwcfg.c \
+		src/devices/fwcfg_files.c $(wildcard include/*.h)
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/acpi_test.c \
+		src/devices/acpi.c src/devices/fwcfg.c src/devices/fwcfg_files.c \
+		src/log.c
 
 # M12 step 3 payload: reads fw_cfg the way OVMF's PEI library does.
 GUEST_FWCFG := $(BUILD)/guest/fwcfg.bin
@@ -192,6 +205,17 @@ else
 endif
 
 # The menu-navigation payload: a sequence of keystrokes, arrows included.
+# M13 step 3: a guest that finds the ACPI tables the way an OS does -- scan the
+# ROM window for the RSDP, validate it, follow the XSDT, count CPUs.
+GUEST_ACPISCAN := $(BUILD)/guest/acpiscan.bin
+
+$(GUEST_ACPISCAN): guest/acpiscan_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/acpiscan.o guest/acpiscan_gas.s
+	ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/acpiscan.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+
 $(GUEST_BOOTMENU): guest/bootmenu_gas.s
 	@mkdir -p $(BUILD)/guest
 	as --32 -o $(BUILD)/guest/bootmenu.o guest/bootmenu_gas.s
@@ -372,13 +396,15 @@ test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
       $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
       $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
-      $(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042) $(GUEST_BOOTMENU)
+      $(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042) $(GUEST_BOOTMENU) \
+      $(ACPI_TEST) $(GUEST_ACPISCAN)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
 		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
 		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
-		$(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042) $(GUEST_BOOTMENU)
+		$(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042) $(GUEST_BOOTMENU) \
+		$(ACPI_TEST) $(GUEST_ACPISCAN)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)

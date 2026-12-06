@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "acpi.h"
 #include "bootimage.h"
 #include "bootinfo.h"
 #include "pci.h"
@@ -464,12 +465,32 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	 * guest cannot see two different answers to "how much memory is there".
 	 * The tables are filled in once the RAM size is known and before the
 	 * first instruction runs.
+	 *
+	 * `ncpu` is the number of processors this VM describes, and it is the
+	 * one place that number lives. It reaches the guest by two routes:
+	 * FW_CFG_NB_CPUS, which OVMF reads to size the firmware's own tables,
+	 * and the Local APIC entries of the ACPI MADT, which an OS reads. A
+	 * single hardcoded literal in each call site is how those two come to
+	 * disagree -- a firmware that believes in one CPU and a MADT that
+	 * describes four is not a cosmetic mismatch: the OS brings up three
+	 * processors that never run, or ignores three that do.
 	 */
-	fwcfg_init(&fwcfg, (uint64_t)vm.ram_size, 1);
-	if (vm_add_device(&vm, &fwcfg_ops, &fwcfg) < 0)
-		goto out_vm;
-	if (fwcfg_add_default_files(&fwcfg) < 0)
-		goto out_vm;
+	{
+		const unsigned ncpu = 1;   /* the VMM drives a single vCPU */
+
+		fwcfg_init(&fwcfg, (uint64_t)vm.ram_size, ncpu);
+		if (vm_add_device(&vm, &fwcfg_ops, &fwcfg) < 0)
+			goto out_vm;
+		if (fwcfg_add_default_files(&fwcfg) < 0)
+			goto out_vm;
+		/*
+		 * The ACPI tables have to be in memory as well as in fw_cfg: the
+		 * RSDP carries a guest-physical address, so OVMF installing it is
+		 * only useful if the tables are actually at that address.
+		 */
+		if (acpi_place_in_ram(vm.ram, vm.ram_size, ncpu) < 0)
+			goto out_vm;
+	}
 
 	/*
 	 * The host bridge must exist before the disk, or a guest scanning the

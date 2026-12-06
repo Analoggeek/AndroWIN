@@ -1207,6 +1207,8 @@ AHCI_TEST=${21:-build/tests/ahci_test}
 I8042_TEST=${22:-build/tests/i8042_test}
 I8042_GUEST=${23:-build/guest/i8042.bin}
 BOOTMENU_GUEST=${24:-build/guest/bootmenu.bin}
+ACPI_TEST=${25:-build/tests/acpi_test}
+ACPISCAN_GUEST=${26:-build/guest/acpiscan.bin}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1299,6 +1301,47 @@ if have_runner && [ -f "$I8042_GUEST" ]; then
 	kbd_case space 39
 else
 	skp "[$label] M13 keyboard payload (build/guest/i8042.bin not built)"
+fi
+
+# The ACPI tables, byte by byte. This runs before the firmware checks because a
+# bad table does not fail there -- it makes a guest skip the table and report a
+# machine with no ACPI, one layer away from the mistake.
+if [ -f "$ACPI_TEST" ]; then
+	# stdout only: the negative "RAM too small" case logs to stderr on
+	# purpose, and folding that in makes a passing test look like a failure.
+	if out=$("$ACPI_TEST" 2>/dev/null); then
+		pass "M13 ACPI tables ($out)"
+	else
+		bad "M13 ACPI tables (got: $(printf '%s' "$out" | grep FAIL | head -1))"
+	fi
+else
+	skp "M13 ACPI tables (build/tests/acpi_test not built)"
+fi
+
+# The tables the VMM builds are only useful if a guest can *find* them. This
+# payload does what an OS does -- scans 0xE0000-0xFFFFF for "RSD PTR ", verifies
+# both checksums, follows the XSDT, and counts the Local APIC entries in the
+# MADT -- and prints one byte per step on port 0xE9.
+#
+# The expected transcript is "RCVXSM<count>FD!": every signature matched, every
+# checksum verified, the FADT's DSDT pointer landed on a DSDT, and <count> is
+# the number of CPUs the machine advertises. For this VMM that must be 0x01.
+# Comparing the count byte against the VMM's own value is the CPU-count half of
+# the acceptance test; there is no OVMF here, so a firmware log line cannot be
+# the evidence.
+#
+# A short transcript names the step that failed: R=RSDP, C=low checksum,
+# V=revision, X=extended checksum, S=XSDT, M=MADT, F=FADT, D=DSDT.
+if have_runner && [ -f "$ACPISCAN_GUEST" ]; then
+	want=$(printf 'RCVXSM\001FD!')
+	out=$(run_guest "$ACPISCAN_GUEST" 2>&1 | sed -n 's/.*dbgport: //p' | tr -d '\n')
+	if [ "$out" = "$want" ]; then
+		pass "M13 ACPI discovery (acpiscan: RCVXSM 1cpu FD!, all steps verified)"
+	else
+		bad "M13 ACPI discovery (acpiscan: got '$out', want 'RCVXSM\001FD!')"
+	fi
+else
+	skp "M13 ACPI discovery (payload or runner unavailable)"
 fi
 
 # A boot menu is navigated, not typed at: several keystrokes in a row, with the

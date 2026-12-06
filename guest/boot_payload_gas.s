@@ -35,12 +35,22 @@
         .set VIO_BLK,   0xFE000000      /* assigned by the MBR              */
         .set VIO_KBD,   0xFE004000      /* the next 16 KiB window           */
 
-        /* Keyboard ring memory, in RAM nothing has written. Same trick as the
-         * MBR: zeroed rings cost no clearing pass. */
-        .set KDESC,     0xE0000
-        .set KAVAIL,    0xE0040
-        .set KUSED,     0xE0080
-        .set KEVENT,    0xE0100         /* one 8-byte event buffer           */
+        /*
+         * Keyboard ring memory, in RAM nothing has written. Same trick as the
+         * MBR: zeroed rings cost no clearing pass.
+         *
+         * These used to live at 0xE0000, which is the conventional home of the
+         * ACPI tables -- an OS scans the 0xE0000-0xFFFFF window for the RSDP
+         * signature there, and so does the firmware that installs it. A VMM
+         * that generates ACPI tables therefore writes over these rings, and
+         * the symptom is this payload reading stale descriptor bytes as key
+         * codes. 0xF0000 is above the ACPI window and below the 0x9F000 stack
+         * guard, so it is the next free block that nothing else claims.
+         */
+        .set KDESC,     0xF0000
+        .set KAVAIL,    0xF0040
+        .set KUSED,     0xF0080
+        .set KEVENT,    0xF0100         /* one 8-byte event buffer           */
         .set EVQ_SIZE,  4               /* four buffers = one whole keypress */
 
 payload:

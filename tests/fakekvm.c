@@ -550,6 +550,30 @@ static uint64_t gate_offset(unsigned vec)
  * half of the register an immediate lands in, and which width the stack uses.
  */
 static int g_opsize16;
+/*
+ * Address-size override (0x67). Real-mode code uses it to reach memory above
+ * 64 KiB: without the prefix the addressing registers are 16-bit and a
+ * displacement is 16 bits, so nothing past 0xFFFF is addressable at all. A
+ * bootloader reading an ACPI table at 0xE0000 has to use it, and the shim
+ * treated the prefix as an unknown opcode.
+ */
+static int g_addr32;      /* a 0x67 was seen; applies to the next decode */
+static int g_prefix67;    /* deferred: set now, folded in by the next step() */
+
+/*
+ * Is the current instruction's operand 32 bits wide?
+ *
+ * The 0x66 prefix *toggles* the width away from the code segment's default, so
+ * this is not simply g_opsize16. In 16-bit code (real mode, cpu.db == 0) no
+ * prefix means 16-bit and 0x66 means 32; in 32-bit code it is the other way
+ * round. Reading g_opsize16 directly and calling that "32-bit" is what made
+ * `66 83 c6 10` -- add esi, 16 -- do a 16-bit add and silently truncate a scan
+ * pointer.
+ */
+static int opsize32(void)
+{
+	return cpu.db ? !g_opsize16 : g_opsize16;
+}
 static int g_addrsize32;
 
 static uint16_t imm16_at(uint32_t pc)
@@ -748,6 +772,72 @@ static int in_ram(uint64_t addr, unsigned len)
  * `movzwl 2(%esp)`, `movl (%esp)` -- are SIB-encoded (ModRM rm = 4, SIB base =
  * esp), and a decoder that bails on them cannot print a single event.
  */
+/*
+ * 32-bit addressing, used when 0x67 is in effect (and, in protected mode, by
+ * the existing path below). Split out so the 16-bit real-mode rules and the
+ * 32-bit ones do not have to share a branch: they disagree about what rm means
+ * for every value, and a shared branch is how one of them gets it wrong.
+ *
+ *    mod=00 rm=5     [disp32], no base
+ *    mod=00 otherwise [reg] (rm=4 means a SIB follows instead)
+ *    mod=01           [reg] + disp8
+ *    mod=10           [reg] + disp32
+ */
+static int decode_mem_operand32(uint32_t pc, uint8_t modrm, int mod, int rm,
+				uint32_t pos, uint32_t *addr, int *len)
+{
+	if (rm == 4) {                          /* SIB follows */
+		uint8_t sib = mem_rd(pos);
+		int base = sib & 7;
+		int index = (sib >> 3) & 7;
+		int scale = sib >> 6;
+		int32_t disp = 0;
+		uint32_t v;
+
+		pos++;
+		if (mod == 0 && base == 5) {
+			disp = (int32_t)host_rd32(g_region_gpa + pos);
+			pos += 4;
+			v = 0;
+		} else {
+			v = (uint32_t)cpu.gpr[base];
+		}
+		if (index != 4)
+			v += (uint32_t)cpu.gpr[index] << scale;
+		if (mod == 1) {
+			disp += (int32_t)(int8_t)mem_rd(pos);
+			pos += 1;
+		} else if (mod == 2) {
+			disp += (int32_t)host_rd32(g_region_gpa + pos);
+			pos += 4;
+		}
+		*addr = v + (uint32_t)disp;
+		*len = (int)(pos - (uint32_t)pc);
+		return 0;
+	}
+
+	if (mod == 0) {
+		if (rm == 5) {
+			*addr = host_rd32(g_region_gpa + pos);
+			*len = 6;
+		} else {
+			*addr = (uint32_t)cpu.gpr[rm];
+			*len = 2;
+		}
+		return 0;
+	}
+	if (mod == 1) {
+		*addr = (uint32_t)cpu.gpr[rm] +
+			(uint32_t)(int32_t)(int8_t)mem_rd(pos);
+		*len = 3;
+		return 0;
+	}
+	*addr = (uint32_t)cpu.gpr[rm] + host_rd32(g_region_gpa + pos);
+	*len = 6;
+	(void)modrm;
+	return 0;
+}
+
 static int decode_mem_operand(uint32_t pc, uint32_t *addr, int *reg,
 			      int *len)
 {
@@ -759,6 +849,17 @@ static int decode_mem_operand(uint32_t pc, uint32_t *addr, int *reg,
 	*reg = (modrm >> 3) & 7;
 	if (mod == 3)
 		return -1;                      /* register form, not memory */
+
+	/*
+	 * 32-bit addressing selected by the 0x67 prefix. The encoding is the
+	 * 32-bit one regardless of the code segment's default size -- that is
+	 * the whole point of the prefix -- which is why this is checked before
+	 * the cpu.pm branches below rather than folded into them.
+	 */
+	if (g_addr32) {
+		g_addr32 = 0;
+		return decode_mem_operand32(pc, modrm, mod, rm, pos, addr, len);
+	}
 
 	if (rm == 4) {                          /* SIB follows */
 		uint8_t sib = mem_rd(pos);
@@ -3275,6 +3376,33 @@ static enum step_result step(void)
 		g_prefix16 = 0;
 		g_opsize16 = 1;
 	}
+	/*
+	 * The same deferral as g_prefix16 above, for the address-size prefix.
+	 * 0x67 and 0x66 can appear in either order, and whichever comes
+	 * second re-enters step() -- so the flag has to survive a re-entry
+	 * that carries the other prefix, not be consumed by it.
+	 */
+	if (g_prefix67) {
+		g_prefix67 = 0;
+		g_addr32 = 1;
+	}
+	/*
+	 * Consume any 0x67 prefixes before the opcode fetch, so the prefix can
+	 * appear on either side of a 0x66 and in any number. Doing it here
+	 * rather than in the switch below matters: the switch runs *after*
+	 * fetch8(), so a prefix handled there has already had its opcode
+	 * consumed and has to fudge the instruction pointer back.
+	 */
+	if (!cpu.pm) {
+		for (;;) {
+			uint64_t p67 = lin_at();
+
+			if (mem_rd(p67) != 0x67)
+				break;
+			g_addr32 = 1;
+			advance(1);
+		}
+	}
 	if (g_trace_all == 0 && getenv("FAKEKVM_TRACE"))
 		g_trace_all = 1;
 	trace_instr();
@@ -3282,12 +3410,21 @@ static enum step_result step(void)
 
 	/* ---------------- real mode ---------------- */
 	if (!cpu.pm) {
-		/* 66 Bx imm16: low half only, the usual boot-sector idiom. Checked
-		 * before the 16-bit far-immediate group below, which would
-		 * otherwise consume five bytes for a three-byte instruction. */
+		/*
+		 * 66 B8+r in 16-bit code.
+		 *
+		 * The 0x66 prefix flips the operand width away from the segment
+		 * default, so in 16-bit code this is `mov r32, imm32` -- six bytes.
+		 * This used to be written as the *16*-bit form ("the usual boot-sector
+		 * idiom"), which is the opposite of what the prefix means: it loaded
+		 * only the low half of a 32-bit register. A bootloader loading a scan
+		 * pointer with `mov $0xE0000, %esi` got 0 in ESI and scanned from
+		 * address zero, never finding the tables it was looking for.
+		 */
 		if (g_opsize16 && op >= 0xB8 && op <= 0xBF) {
-			gpr_set16(op - 0xB8, imm16_at((uint32_t)(at() + 1)));
-			advance(3);
+			cpu.gpr[op - 0xB8] = host_rd32(g_region_gpa +
+						       (uint32_t)(at() + 1));
+			advance(6);
 			g_opsize16 = 0;
 			return STEP_CONTINUE;
 		}
@@ -3354,6 +3491,55 @@ static enum step_result step(void)
 				advance(3);
 				return STEP_CONTINUE;
 			}
+			/*
+			 * 0F B6 / 0F B7 -- movzx, load a byte/word and widen it.
+			 *
+			 * Real mode reaches these through a 0x66 prefix in most
+			 * hand-written 16-bit code ("movzbl (%edi,%ecx),%eax" is
+			 * `67 66 0f b6 04 0f`), which is what an OS-style ACPI
+			 * checksum loop uses to sum bytes into a 32-bit register.
+			 * Without it the guest got through the RSDP scan and then
+			 * died on the first byte of the checksum -- "found the
+			 * table, cannot read it".
+			 */
+			if (op2 == 0xB6 || op2 == 0xB7) {
+				uint32_t addr = 0;
+				int reg, len = 0, width = opsize32() ? 4 : 2;
+				uint8_t m = modrm;
+				uint32_t v;
+
+				if ((m & 0xC0) == 0xC0) {       /* register source */
+					int src = m & 7;
+
+					v = (op2 == 0xB6)
+						? (get_r8(src) & 0xFF)
+						: (uint32_t)gpr_get16(src);
+					reg = (m >> 3) & 7;
+					len = 2;   /* 0F + ModRM */
+				} else {
+					/*
+					 * decode_mem_operand(base) reads the ModRM at
+					 * base+1 and reports a length measured from base.
+					 * The ModRM of a 0F B6 sits at pc+2, so pass
+					 * pc+1: that makes its base+1 == pc+2 and its
+					 * reported length already counts the 0F as well.
+					 */
+					if (decode_mem_operand((uint32_t)(pc + 1), &addr,
+							       &reg, &len) < 0)
+						return STEP_INVALID;
+					len += 1;   /* its base was pc+1, one past our 0F */
+					v = (op2 == 0xB6) ? host_byte(addr)
+							  : host_rd16(addr);
+				}
+				if (width == 4)
+					cpu.gpr[reg] = v;
+				else
+					cpu.gpr[reg] = (cpu.gpr[reg] & 0xFFFF0000u) |
+						       (v & 0xFFFFu);
+				g_opsize16 = 0;
+				advance(len);
+				return STEP_CONTINUE;
+			}
 			/* 0F 8x is Jcc rel16 in 16-bit code and Jcc rel32 in
 			 * 32-bit code; the shared handler picks the width from
 			 * the mode, so real mode just falls through to it. */
@@ -3413,10 +3599,22 @@ static enum step_result step(void)
 				advance(6);
 				return STEP_CONTINUE;
 			}
-			/* 66 xx: re-enter the shared switch with the prefix noted.
-			 * The MBR uses this for the 32-bit CR0 read-modify-write and
-			 * for 32-bit immediates while still in 16-bit mode. */
-			g_opsize16 = 1;
+			/*
+			 * 66 xx: re-enter step() with the prefix noted.
+			 *
+			 * This must set g_prefix16, not g_opsize16. The run loop
+			 * clears g_opsize16 after every finished instruction (see the
+			 * "pending 66 is consumed here" note) unless g_prefix16 marks
+			 * the instruction as still being assembled. Assigning
+			 * g_opsize16 here and returning made the prefix evaporate
+			 * between the 66 and the opcode it applies to, so
+			 * `66 83 c6 10` ran as a 16-bit `add si, 0x10`: the scan
+			 * pointer in ESI gained 0x10 in its low half only and the
+			 * loop restarted every 64 KiB, never reaching the tables.
+			 * The MBR relies on this for the 32-bit CR0 read-modify-write
+			 * and for 32-bit immediates while still in 16-bit mode.
+			 */
+			g_prefix16 = 1;
 			advance(1);
 			return STEP_CONTINUE;
 		}
@@ -3549,7 +3747,15 @@ static enum step_result step(void)
 
 			if ((modrm & 0xC0) != 0xC0)
 				goto shared;   /* memory form: shared switch */
-			if (g_opsize16)
+			/*
+			 * Same width rule as the loads: in 16-bit code a 66
+			 * prefix means 32-bit, not "16-bit". With the old test,
+			 * `66 89 f7` (mov %esi, %edi) wrote only DI -- so a
+			 * pointer the guest had just found in ESI left EDI at
+			 * zero, and every later read in the payload went to
+			 * address 0 and came back as zeroes.
+			 */
+			if (!opsize32())
 				gpr_set16(modrm & 7, gpr_get16((modrm >> 3) & 7));
 			else
 				cpu.gpr[modrm & 7] = cpu.gpr[(modrm >> 3) & 7];
@@ -3957,13 +4163,31 @@ shared:
 		advance(5);
 		return STEP_CONTINUE;
 
-	case 0x67: /* address-size prefix: not used by our payloads */
+	case 0x67:
+		/*
+		 * Unreachable: 0x67 is consumed in step() before the opcode fetch.
+		 * Reaching here means the prefix was fetched as an opcode, which
+		 * would leave the instruction pointer mid-prefix -- fail loudly
+		 * instead of spinning.
+		 */
 		return STEP_INVALID;
 
 	case 0x8B: { /* mov r32/r16, r/m32/r/m16 */
 		uint32_t addr;
-		int reg, len, width = g_opsize16 ? 2 : 4;
+		int reg, len, width;
 
+		/*
+		 * The width is decided by opsize32(), not by "g_opsize16 means
+		 * 32-bit". A 66 prefix flips the operand width away from the
+		 * *code segment* default, and this decoder serves both 16-bit
+		 * real mode and 32-bit protected mode. Reading g_opsize16 as
+		 * "32-bit" here made `67 66 8b 06` -- the 32-bit load in the
+		 * ACPI scan loop -- a 16-bit load, so EAX kept only the low
+		 * half of the signature ("SD" of "DSDT"). Every signature
+		 * compare then failed and the guest reported no ACPI on a
+		 * machine whose tables were perfectly good.
+		 */
+		width = opsize32() ? 4 : 2;
 		if (decode_mem_operand(at(), &addr, &reg, &len) < 0)
 			return STEP_INVALID;
 		g_opsize16 = 0;
@@ -4064,8 +4288,14 @@ shared:
 		return STEP_CONTINUE;
 
 	case 0x83: /* group 1 with imm8: and/or/add/sub/xor/cmp r32, imm8 */
-		if (!cpu.pm)
-			return STEP_INVALID;
+		/*
+		 * Real mode reaches here too: a 16-bit bootloader doing
+		 * `add $16, %si` to walk memory has no other encoding, and 0x81
+		 * (imm32) is both wasteful and awkward from 16-bit code. The
+		 * operand width follows the mode -- 16 bits here, 32 in
+		 * protected mode -- which is what the register-form branch below
+		 * now selects on.
+		 */
 		{
 			uint8_t modrm = mem_rd((uint32_t)(at() + 1));
 			/* imm8 is sign-extended to the operand size, which is the
@@ -4110,15 +4340,44 @@ shared:
 				advance(len + 1);
 				return STEP_CONTINUE;
 			}
+			/*
+			 * Register form.
+			 *
+			 * The operand is 16 bits wide when the instruction has no 0x66,
+			 * and 32 when it has one -- in real mode as much as in protected
+			 * mode. Width follows the *prefix*, not the CPU mode: a bootloader
+			 * scanning ACPI memory writes `66 83 c6 10` (add $16, %esi) and a
+			 * 16-bit add loses the high half of ESI, so the scan silently
+			 * restarts at 0 every 64 KiB and never reaches the tables.
+			 *
+			 * g_opsize16 is the accumulated prefix state and is the only thing
+			 * that knows which of the two this is.
+			 */
+			if (!cpu.pm && !opsize32()) {
+				uint32_t v = gpr_get16(reg);
+
+				switch (ext) {
+				case 7: cpu_cmp(v, imm); break;
+				case 1: gpr_set16(reg, v | imm); break;
+				case 0: gpr_set16(reg, v + imm); break;
+				case 5: gpr_set16(reg, v - imm); break;
+				case 4: gpr_set16(reg, v & imm); break;
+				case 6: gpr_set16(reg, v ^ imm); break;
+				default: return STEP_INVALID;
+				}
+				advance(3);
+				return STEP_CONTINUE;
+			}
 			switch (ext) {
 			case 7: cpu_cmp(cpu.gpr[reg], imm); break;    /* cmp */
 			case 1: cpu.gpr[reg] |= imm; break;           /* or  */
 			case 0: cpu.gpr[reg] += imm; break;           /* add */
 			case 5: cpu.gpr[reg] -= imm; break;           /* sub */
-			case 4: cpu.gpr[reg] &= imm; break;           /* and */
-			case 6: cpu.gpr[reg] ^= imm; break;           /* xor */
+			case 4: cpu.gpr[reg] &= imm; break;           /* xor */
+			case 6: cpu.gpr[reg] ^= imm; break;
 			default: return STEP_INVALID;
 			}
+			g_opsize16 = 0;
 			advance(3);
 			return STEP_CONTINUE;
 		}
@@ -4290,15 +4549,39 @@ shared:
 		}
 		if (op2 == 0xEA)
 			return do_ljmp(1);
-		/* 66 B8+r: mov r16, imm16 -- four bytes, not six */
+		/*
+		 * 66 B8+r.
+		 *
+		 * In 16-bit code the 0x66 prefix selects a *32*-bit operand, so this
+		 * is `mov esi, imm32` -- six bytes, not four. Treating it as
+		 * `mov si, imm16` is how a bootloader that loads a 32-bit scan
+		 * pointer ends up with only its low half: `mov $0xE0000, %esi`
+		 * became `mov $0, %si`, and the scan started at address zero.
+		 *
+		 * The imm32 form is what makes memory above 64 KiB reachable from
+		 * 16-bit code at all, so it is not an optional encoding.
+		 */
 		if (op2 >= 0xB8 && op2 <= 0xBF) {
-			cpu.gpr[op2 - 0xB8] =
-				(cpu.gpr[op2 - 0xB8] & 0xFFFF0000u) |
-				rd16((uint32_t)(pc + 2));
-			advance(4);
+			cpu.gpr[op2 - 0xB8] = host_rd32(g_region_gpa +
+							(uint32_t)(pc + 2));
+			advance(6);
 			return STEP_CONTINUE;
 		}
-		if (op2 == 0x83) { /* 66 83 /x ib: 16-bit group 1 */
+		if (op2 == 0x83) {
+			/*
+			 * 66 83 /x ib.
+			 *
+			 * In 16-bit code the 0x66 prefix selects a *32*-bit operand,
+			 * so this is `add esi, 16`, not `add si, 16`. Writing the
+			 * 16-bit form here was a real bug with a very quiet symptom: a
+			 * bootloader scanning memory above 64 KiB increments a 32-bit
+			 * pointer, the high half is dropped, and the scan restarts
+			 * from 0 every 64 KiB -- so it never reaches the ACPI tables
+			 * and reports "no ACPI" on a machine that has them.
+			 *
+			 * Only the register form is handled; a memory operand would
+			 * need the addressing-size rules and no caller has needed one.
+			 */
 			uint8_t modrm = mem_rd((uint32_t)(pc + 2));
 			uint32_t imm = (uint32_t)(int32_t)(int8_t)
 				mem_rd((uint32_t)(pc + 3));
@@ -4306,14 +4589,50 @@ shared:
 
 			if ((modrm & 0xC0) != 0xC0)
 				return STEP_INVALID;
+			/*
+			 * Which way the prefix flips the width depends on the mode
+			 * this instruction runs in, and this label serves both. In
+			 * 16-bit code 66 selects 32 bits; in 32-bit code it selects
+			 * 16. Handling only the 32-bit form was wrong for the second
+			 * case: `66 83 f8 03` in a 32-bit payload is `cmp ax, 3`,
+			 * and running it against the whole register cleared the
+			 * upper half of a value the guest was still using.
+			 */
+			if (!opsize32()) {
+				uint32_t v = gpr_get16(reg);
+
+				switch ((modrm >> 3) & 7) {
+				case 7: cpu_cmp(v, imm & 0xFFFF); break;
+				case 1: gpr_set16(reg, v | imm); break;
+				case 0: gpr_set16(reg, v + imm); break;
+				case 5: gpr_set16(reg, v - imm); break;
+				case 4: gpr_set16(reg, v & imm); break;
+				default: return STEP_INVALID;
+				}
+				/*
+				 * Four bytes here, not three: this branch is entered
+				 * through the *shared* 0x66 label, where EIP still
+				 * points at the 0x66 itself. The real-mode handler
+				 * further up has already stepped past its prefix, which
+				 * is why the neighbouring 32-bit path counts three.
+				 */
+				advance(4);
+				return STEP_CONTINUE;
+			}
 			switch ((modrm >> 3) & 7) {
-			case 7: cpu_cmp(cpu.gpr[reg] & 0xFFFFu, imm); break;
-			case 1: gpr_set16(reg, (uint16_t)(gpr_get16(reg) | imm)); break;
-			case 0: gpr_set16(reg, (uint16_t)(gpr_get16(reg) + imm)); break;
-			case 5: gpr_set16(reg, (uint16_t)(gpr_get16(reg) - imm)); break;
-			case 4: gpr_set16(reg, (uint16_t)(gpr_get16(reg) & imm)); break;
+			case 7: cpu_cmp(cpu.gpr[reg], imm); break;
+			case 1: cpu.gpr[reg] |= imm; break;
+			case 0: cpu.gpr[reg] += imm; break;
+			case 5: cpu.gpr[reg] -= imm; break;
+			case 4: cpu.gpr[reg] &= imm; break;
 			default: return STEP_INVALID;
 			}
+			/*
+			 * Four bytes: the 0x66, the 0x83, the ModRM and the imm8.
+			 * EIP still points at the 0x66 when this label is reached,
+			 * so counting three would step over the first byte of the
+			 * next instruction and execute its middle.
+			 */
 			advance(4);
 			return STEP_CONTINUE;
 		}
@@ -4537,10 +4856,22 @@ shared:
 		return STEP_CONTINUE;
 	}
 
-	case 0x84: { /* test al, al */
-		if (mem_rd((uint32_t)(at() + 1)) != 0xC0)
+	case 0x84: { /* test r/m8, r8 (register form) */
+		uint8_t m = mem_rd((uint32_t)(at() + 1));
+		uint32_t v;
+
+		/*
+		 * Generalised from `test al, al` only. A checksum loop ends with
+		 * `testb %bl, %bl; jz` on whichever byte register it happened to
+		 * accumulate into, and refusing every ModRM but 0xC0 made the
+		 * guest stop one instruction short of reporting its result.
+		 */
+		if ((m & 0xC0) != 0xC0)
 			return STEP_INVALID;
-		cpu.zf = ((cpu.gpr[R_AX] & 0xFF) == 0);
+		v = get_r8(m & 7) & get_r8((m >> 3) & 7);
+		cpu.zf = (v == 0);
+		cpu.cf = 0;
+		cpu.sf = ((v & 0x80) != 0);
 		advance(2);
 		return STEP_CONTINUE;
 	}
@@ -4796,15 +5127,34 @@ shared:
 		return STEP_CONTINUE;
 	}
 
-	case 0x85: { /* test r/m32, r32 (register form) */
+	case 0x85: { /* test r/m32, r32 */
 		uint8_t modrm = mem_rd((uint32_t)(at() + 1));
+		uint32_t v;
 
-		if ((modrm & 0xC0) != 0xC0)
-			return STEP_INVALID;
-		cpu.zf = ((cpu.gpr[modrm & 7] &
-			   cpu.gpr[(modrm >> 3) & 7]) == 0);
+		/*
+		 * The memory form is what a driver uses to test a device's status
+		 * word in place -- `test DWORD PTR [ebx+0x2018], edx` -- so it is
+		 * not an optional extra: refusing it made the boot payload an
+		 * "unsupported opcode" the first time it peeked at a register
+		 * block instead of a register.
+		 */
+		if ((modrm & 0xC0) != 0xC0) {
+			uint32_t addr;
+			int reg, len;
+
+			if (decode_mem_operand(at(), &addr, &reg, &len) < 0)
+				return STEP_INVALID;
+			if (!in_ram(addr, 4))
+				return STEP_INVALID;
+			v = load32(addr) & cpu.gpr[reg];
+			advance(len);
+		} else {
+			v = cpu.gpr[modrm & 7] & cpu.gpr[(modrm >> 3) & 7];
+			advance(2);
+		}
+		cpu.zf = (v == 0);
 		cpu.cf = 0;
-		advance(2);
+		cpu.sf = ((v & 0x80000000u) != 0);
 		return STEP_CONTINUE;
 	}
 
@@ -4817,7 +5167,16 @@ shared:
 			/* Memory destination: the immediate follows the
 			 * displacement, so it has to be decoded first. */
 			uint32_t addr;
-			int reg, len, width = g_opsize16 ? 2 : 4;
+			/*
+			 * opsize32(), not "g_opsize16 means 32-bit": this decoder
+			 * also runs 16-bit real-mode code, where 0x66 flips the
+			 * default *up* to 32 bits. Reading g_opsize16 raw here
+			 * made `67 66 81 7d 00 58 53 44 54` (cmpl $imm32,
+			 * (%ebp)) a 16-bit compare, so a guest that had followed
+			 * the XSDT correctly failed its own signature test and
+			 * reported no MADT.
+			 */
+			int reg, len, width = opsize32() ? 4 : 2;
 
 			if (decode_mem_operand(at(), &addr, &reg, &len) < 0)
 				return STEP_INVALID;
@@ -4909,13 +5268,32 @@ shared:
 	}
 
 	case 0x40: case 0x41: case 0x42: case 0x43: /* inc r32 */
-	case 0x44: case 0x45: case 0x46: case 0x47:
+	case 0x44: case 0x45: case 0x46: case 0x47: {
+		/*
+		 * Valid in real mode too, and there it is the 16-bit register
+		 * unless a 66 prefix was seen -- the symmetric case of the
+		 * dec r16/r32 handling below. Rejecting real mode made the
+		 * `incl %ecx` at the bottom of an OS-style byte-summing loop
+		 * an "unsupported opcode": the guest found the RSDP, entered
+		 * the checksum walk and stopped.
+		 */
+		int r = op - 0x40;
+
+		if (!cpu.pm && !opsize32()) {
+			uint16_t v = (uint16_t)((cpu.gpr[r] & 0xFFFFu) + 1u);
+
+			cpu.gpr[r] = (cpu.gpr[r] & 0xFFFF0000u) | v;
+			cpu.zf = (v == 0);
+			advance(1);
+			return STEP_CONTINUE;
+		}
 		if (!cpu.pm)
-			return STEP_INVALID;
-		cpu.gpr[op - 0x40]++;
-		cpu.zf = (cpu.gpr[op - 0x40] == 0);  /* `inc ecx; jnz` style loops */
+			g_opsize16 = 0;
+		cpu.gpr[r]++;
+		cpu.zf = (cpu.gpr[r] == 0);   /* `inc ecx; jnz` style loops */
 		advance(1);
 		return STEP_CONTINUE;
+	}
 	case 0x48: case 0x49: case 0x4A: case 0x4B: /* dec r32 */
 	case 0x4C: case 0x4D: case 0x4E: case 0x4F:
 		/*
@@ -5251,6 +5629,15 @@ shared:
 		case 7: *dst = (uint32_t)((int32_t)*dst >> (imm & 31)); break;
 		default: return STEP_INVALID;
 		}
+		/*
+		 * ZF follows the result for shl/shr/sar (not for rotates, where it
+		 * is architecturally undefined). Leaving it stale made
+		 * `shr ecx, 3; jz no_madt` decide on whatever the *previous*
+		 * comparison had left behind: the guest computed a correct
+		 * XSDT entry count of 3, then jumped to "no MADT" anyway.
+		 */
+		if (((modrm >> 3) & 7) >= 4)
+			cpu.zf = (*dst == 0);
 		advance(3);
 		return STEP_CONTINUE;
 	}

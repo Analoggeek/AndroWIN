@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "acpi.h"
 #include "fwcfg.h"
 #include "log.h"
 
@@ -145,12 +146,24 @@ int fwcfg_add_default_files(struct fwcfg_dev *d)
 		return -1;
 	if (build_reserved_end(d) < 0)
 		return -1;
-	/* Deliberately absent for now: etc/smbios/smbios-tables, etc/acpi/tables
-	 * and etc/acpi/rsdp. Each one is a hardware-specific table, and a stub
-	 * table is worse than no table: OVMF installs the SMBIOS protocol from
-	 * whatever is there, so a malformed entry-on-board record is installed
-	 * at face value and then walked by every OS that boots afterwards. They
-	 * are empty in the sense that the files do not exist, which OVMF treats
-	 * as "this machine has none", and the boot continues. */
+	/*
+	 * ACPI tables. Registered here rather than by the caller so that every
+	 * firmware boot has them, and so that the CPU count in the MADT and the
+	 * one in FW_CFG_NB_CPUS come from the same field.
+	 *
+	 * A failure is logged and survived: a firmware boot without ACPI tables
+	 * is the behaviour this VMM had before them -- OVMF installs its own
+	 * minimal set and a single-processor machine boots. Refusing to start
+	 * would turn a degraded machine into no machine.
+	 */
+	if (acpi_add_fwcfg_files(d, d->cpu_count) < 0)
+		log_warn("fw_cfg: no ACPI tables, the firmware will install its "
+			 "own and the guest will see one processor");
+
+	/* Deliberately absent: etc/smbios/smbios-tables. A stub table is worse
+	 * than no table -- OVMF installs the SMBIOS protocol from whatever is
+	 * there, so a malformed entry-on-board record is installed at face
+	 * value and then walked by every OS that boots afterwards. An absent
+	 * file means "this machine has none", and the boot continues. */
 	return 0;
 }
