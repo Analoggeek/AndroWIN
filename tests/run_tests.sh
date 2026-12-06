@@ -90,7 +90,7 @@ if [ -n "$nasm_bin" ] && command -v as >/dev/null 2>&1 && \
 	srcdir=$(dirname "$0")/../guest
 	tmpd=${TMPDIR:-/tmp}/vmmon-twins.$$
 	mkdir -p "$tmpd" || tmpd=
-	for twin in hello serial16; do
+	for twin in hello serial16 i8042; do
 		[ -n "$tmpd" ] || break
 		if [ ! -f "$srcdir/${twin}.asm" ] || [ ! -f "$srcdir/${twin}_gas.s" ]; then
 			bad "twin $twin: missing source or GAS twin"
@@ -1204,6 +1204,8 @@ KVM_ORDER=${19:-build/tests/kvm_order_test}
 PCISCAN=${20:-build/guest/pciscan.bin}
 BOOTIMG=${11:-build/guest/boot.img}
 AHCI_TEST=${21:-build/tests/ahci_test}
+I8042_TEST=${22:-build/tests/i8042_test}
+I8042_GUEST=${23:-build/guest/i8042.bin}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1228,6 +1230,74 @@ if [ -f "$DEBUGCON_UNIT" ]; then
 	fi
 else
 	skp "M12 debugcon unit test (build/tests/debugcon_test not built)"
+fi
+
+# The PS/2 keyboard controller. Unit test only when no firmware is present: what
+# the kernel's own boot menu makes of it is an acceptance test that needs OVMF.
+if [ -f "$I8042_TEST" ]; then
+	if out=$("$I8042_TEST" 2>/dev/null); then
+		pass "M13 i8042 unit test ($out)"
+	else
+		bad "M13 i8042 unit test (got: $(printf '%s' "$out" | grep FAIL | head -1))"
+	fi
+else
+	skp "M13 i8042 unit test (build/tests/i8042_test not built)"
+fi
+
+# The keyboard, end to end: the host types, the controller queues a scan code,
+# the run loop raises IRQ 1, the guest's handler reads 0x60 and acknowledges.
+# This is the path a boot menu depends on, driven without a firmware.
+if have_runner && [ -f "$I8042_GUEST" ]; then
+	# `--keys` releases a key only after the guest has enabled the keyboard
+	# interrupt, so each run is a real "the user pressed a key while the
+	# machine was waiting" rather than typeahead left in the buffer at boot.
+	kbd_case() { # kbd_case <--keys token> <expected scan code, hex>
+		o=$(env LD_PRELOAD="$FAKE" FAKEKVM_IRQ_REPORT=1 \
+			"$BIN" -g "$I8042_GUEST" --keys "$1" 2>&1)
+		rc=$?
+		if [ "$rc" -eq 0 ]; then
+			pass "[$label] M13 keyboard payload completed (key $1)"
+		else
+			bad "[$label] M13 keyboard payload completed (key $1, exit $rc)"
+		fi
+		# The payload prints S (self-test), C (config round trip),
+		# K (a complete keystroke was read) then the scan code.
+		# Exactly one C: a second one meant the run loop replayed an
+		# absorbed I/O exit, which is a real bug and not a typo.
+		if printf '%s' "$o" | grep -q "dbgport: SCK"; then
+			pass "[$label] M13 key $1: controller self-test and config round trip"
+		else
+			bad "[$label] M13 key $1: controller self-test and config round trip"
+		fi
+		line=$(printf '%s' "$o" | sed -n 's/.*dbgport: //p' | tail -1)
+		hex=$(printf '%s' "$line" | od -An -tx1 | tr -d ' \n')
+		# The payload has already printed S C K, so the code arrives
+		# last: ...4b <code> 0a. Matching the tail rather than the
+		# whole line keeps the assertion about the scan code.
+		case "$hex" in
+		*4b"$2") pass "[$label] M13 key $1 delivered scan code 0x$2 over IRQ 1" ;;
+		*)        bad "[$label] M13 key $1 delivered scan code 0x$2 over IRQ 1 (got $hex)" ;;
+		esac
+		if printf '%s' "$o" | grep -q "irq raises:.*1="; then
+			pass "[$label] M13 IRQ 1 was raised for the keypress"
+		else
+			bad "[$label] M13 IRQ 1 was raised for the keypress"
+		fi
+		# The handler acknowledges; without it exactly one key would ever
+		# arrive, because the PIC would hold the line in service. The
+		# typist sends a press and a release, so more than one EOI is
+		# expected -- what must not happen is zero.
+		if printf '%s' "$o" | grep -qE "eois=[1-9]"; then
+			pass "[$label] M13 the handler sent an end-of-interrupt"
+		else
+			bad "[$label] M13 the handler sent an end-of-interrupt"
+		fi
+	}
+	kbd_case A 1e
+	kbd_case Return 1c
+	kbd_case space 39
+else
+	skp "[$label] M13 keyboard payload (build/guest/i8042.bin not built)"
 fi
 
 if have_runner && [ -f "$DEBUGCON_GUEST" ]; then

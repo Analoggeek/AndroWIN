@@ -33,7 +33,15 @@
 #define VM_GUEST_BASE 0x00000000u     /* guest physical address of RAM       */
 #define VM_ENTRY_ADDR 0x00007C00u     /* 0000:7C00, classic load address     */
 #define VM_BOOT_SECTOR_SIZE 512u      /* only the MBR is entered in real mode */
-#define VM_MAX_DEVICES 8
+/*
+ * Room for the full machine a firmware boot gets: serial, debugport, debugcon,
+ * fw_cfg, PCI host, virtio-blk, virtio-input, AHCI, the i8042 and the
+ * current slot. Eight was exactly enough until the PS/2 controller arrived and
+ * the last device silently failed to register -- which showed up as "the boot
+ * disk is missing", not as "the keyboard took its slot", because devices are
+ * added in order and the one that ran out of room was added last.
+ */
+#define VM_MAX_DEVICES 12
 #define VM_MAX_MMIO_WINDOWS 8
 
 /* The firmware ROM slot. RAM is slot 0; a second slot is the only way to have
@@ -80,6 +88,11 @@ struct vm {
 
 	struct device_ops *devs[VM_MAX_DEVICES];
 	void *dev_data[VM_MAX_DEVICES];
+	/*
+	 * The current level of each slot's legacy IRQ line, so a level-triggered
+	 * device is raised once and held rather than pulsed. See vm_service_irq().
+	 */
+	int irq_asserted[VM_MAX_DEVICES];
 	int ndevs;
 
 	/*

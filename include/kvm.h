@@ -132,6 +132,21 @@ int kvm_vm_create_irqchip(struct kvm_vm *vm);
  * defined bit and we do not want it. */
 int kvm_vm_create_pit2(struct kvm_vm *vm, uint32_t flags);
 
+/*
+ * Assert or deassert a legacy IRQ line.
+ *
+ * This is the device side of the irqchip: a device that has something for the
+ * guest raises its line and lets KVM do the delivery. `irq` is 0..23 for the
+ * ISA lines (1 is the PS/2 keyboard, 4 is COM1). The vCPU takes the interrupt
+ * when its own state allows -- IF set, not masked in the PIC, not in service
+ * already -- so raising a line the guest is not ready for is harmless and
+ * correct, unlike injecting a vector directly.
+ *
+ * Needs KVM_CREATE_IRQCHIP to have succeeded; without an in-kernel irqchip
+ * there is no line to raise.
+ */
+int kvm_vm_set_irq_line(struct kvm_vm *vm, uint32_t irq, int level);
+
 /* Does this KVM have `cap` (a KVM_CAP_* number)? 1 yes, 0 no, -1 error. */
 int kvm_system_cap(struct kvm_system *sys, int cap);
 

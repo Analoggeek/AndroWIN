@@ -16,6 +16,9 @@
 #include "bootinfo_build.h"
 #include "log.h"
 #include "pci.h"
+#include <stdlib.h>
+
+#include "hostinput.h"
 #include "vm.h"
 
 /*
@@ -867,11 +870,20 @@ static int handle_pio(struct vm *vm, const struct kvm_run *run)
 		uint32_t b;
 
 		/*
-		 * A device that declares a port window owns it outright. Only a
-		 * device with no window (0,0) is offered everything, which is the
-		 * old behaviour and is now reserved for devices that really do
-		 * decode by port value themselves.
+		 * A device that declares a port window owns it outright. A
+		 * device with no window (0,0) is offered everything, which is
+		 * reserved for devices that really do decode by port value
+		 * themselves.
+		 *
+		 * A device with no port handler at all is skipped outright: it
+		 * cannot answer, and pretending it might is not harmless,
+		 * because a multi-byte OUT is replayed per byte and a windowless
+		 * "device" that never sets handled leaves every exit looking
+		 * unhandled. virtio-input is an MMIO PCI function and has no
+		 * business being offered port 0xE9.
 		 */
+		if (d->pio_in == NULL && d->pio_out == NULL)
+			continue;
 		if (d->pio_count != 0 &&
 		    (io->port < d->pio_base ||
 		     io->port + io->size * io->count > (unsigned)d->pio_base +
@@ -997,6 +1009,129 @@ static void vm_report_unhandled(const struct vm *vm)
 			 vm->unhandled_io, vm->unhandled_mmio);
 }
 
+/*
+ * Raise the line of any device that has an interrupt waiting.
+ *
+ * Called once per loop iteration, just before KVM_RUN. A device sets its
+ * pending flag when it queues something the guest should notice; the flag is
+ * cleared here once the line has been raised, because the level stays asserted
+ * in the irqchip until the guest's handler acknowledges it. Re-raising on every
+ * iteration would work too -- the line is level-triggered -- but it would also
+ * keep asserting after the guest had read the byte, which turns a single
+ * keystroke into an interrupt storm on a guest that is slow to acknowledge.
+ */
+/*
+ * How many consecutive HLT exits with nothing to do before the run is declared
+ * over. A guest that halts with interrupts enabled and no device producing one
+ * is genuinely stuck; the limit just stops the loop spinning forever on it.
+ */
+#define VM_IDLE_LIMIT 2000000
+
+static unsigned long vm_idle_rounds;
+
+/*
+ * Is the guest waiting for an interrupt rather than finished?
+ *
+ * RFLAGS.IF set means the guest has said it is willing to be interrupted, so a
+ * halt is a sleep. With IF clear a halt can only be woken by a non-maskable
+ * interrupt or reset, which is "the guest stopped" in every case this VMM
+ * cares about.
+ */
+static void vm_service_irq(struct vm *vm);
+
+static int vm_guest_is_idle(struct vm *vm)
+{
+	struct kvm_regs regs;
+
+	if (kvm_vcpu_get_regs(&vm->vcpu, &regs) < 0)
+		return 0;
+	return (regs.rflags & 0x200) != 0;
+}
+
+/*
+ * One round of "the guest is asleep": service everything that could wake it,
+ * give the vCPU a chance to take the interrupt, and report whether anything
+ * happened.
+ *
+ * Returning 1 means the guest is still idle, 0 means it was woken (or nothing
+ * can ever wake it), -1 means this run should end.
+ */
+static int vm_idle_step(struct vm *vm)
+{
+	int di;
+
+	if (++vm_idle_rounds > VM_IDLE_LIMIT) {
+		log_warn("vm: guest has been idle for %lu rounds with no device "
+			 "producing an interrupt", vm_idle_rounds);
+		return -1;
+	}
+	vm_service_irq(vm);
+	vm_hostinput_pump(vm);
+	for (di = 0; di < vm->ndevs; di++) {
+		const struct device_ops *dop = vm->devs[di];
+
+		if (dop != NULL && dop->pump != NULL)
+			dop->pump(vm->dev_data[di]);
+	}
+	/*
+	 * Re-enter the vCPU. Whatever comes back is a real exit that the main
+	 * loop must handle exactly once: returning 0 here means "leave the idle
+	 * path", and the caller's switch then dispatches it.
+	 *
+	 * This used to run the vCPU and *also* let the main loop handle an exit
+	 * it had not seen, which meant an I/O exit produced by the woken guest
+	 * was processed twice -- one `out 0xE9` delivered its byte twice, and a
+	 * stop-bit test that counted output saw a duplicated character.
+	 */
+	if (kvm_vcpu_run(&vm->vcpu) < 0) {
+		log_error("%s", kvm_last_error());
+		return -1;
+	}
+	return 1;
+}
+
+static void vm_service_irq(struct vm *vm)
+{
+	int i;
+
+	if (!vm->irqchip)
+		return;
+	for (i = 0; i < vm->ndevs; i++) {
+		const struct device_ops *ops = vm->devs[i];
+		int want;
+
+		if (ops == NULL || ops->irq < 0 || ops->irq_pending == NULL)
+			continue;
+		/*
+		 * Level-triggered, and the level is the device's own state.
+		 *
+		 * A PS/2 controller holds IRQ 1 up until its output buffer is
+		 * read; it does not pulse it once and hope. Pulsing here lost
+		 * the second byte of every extended key: the line went up, the
+		 * PIC would not deliver it because the handler for the first
+		 * byte was still in service, the device cleared its pending
+		 * flag anyway, and by the time the handler acknowledged, there
+		 * was nothing left to re-assert. Arrows only ever delivered
+		 * their 0xE0 prefix.
+		 *
+		 * So the flag is not cleared here. The device clears it when the
+		 * reason for it is gone (the buffer empties), and this loop only
+		 * tracks whether the line is currently up so it is not re-raised
+		 * on every iteration for no reason.
+		 */
+		want = ops->irq_pending(vm->dev_data[i]) ? 1 : 0;
+		if (want == vm->irq_asserted[i])
+			continue;
+		if (kvm_vm_set_irq_line(&vm->kvmvm, (uint32_t)ops->irq,
+					want) < 0) {
+			log_warn("vm: could not %s IRQ %d for %s",
+				 want ? "raise" : "lower", ops->irq, ops->name);
+			continue;
+		}
+		vm->irq_asserted[i] = want;
+	}
+}
+
 int vm_run(struct vm *vm)
 {
 	static const char *const exit_names[] = {
@@ -1020,12 +1155,55 @@ int vm_run(struct vm *vm)
 	for (;;) {
 		struct kvm_regs regs;
 
+		/*
+		 * Give the guest any interrupt a device is holding for it
+		 * before entering the vCPU again.
+		 *
+		 * This is the whole of the "device wants an interrupt" contract:
+		 * a device sets irq_pending, and the line is raised here, once
+		 * the guest has finished whatever it was doing and is about to
+		 * run again. Raising it in the middle of servicing the I/O exit
+		 * that queued the byte would be driven from the device's own
+		 * call stack inside handle_pio(); doing it here means the guest
+		 * sees the interrupt only after it has completed the OUT it was
+		 * executing, which is the ordering a real chip enforces.
+		 */
+		vm_service_irq(vm);
+
+		/*
+		 * Host keys, if this build has them. Between exits is the only
+		 * safe point: the guest is not running, so queueing into a
+		 * device cannot race with the device servicing itself.
+		 */
+		vm_hostinput_pump(vm);
+
+		/* Devices with work to do between exits: a scripted typist
+		 * releasing the next keystroke, for example. */
+		{
+			int di;
+
+			for (di = 0; di < vm->ndevs; di++) {
+				const struct device_ops *dop = vm->devs[di];
+
+				if (dop != NULL && dop->pump != NULL)
+					dop->pump(vm->dev_data[di]);
+			}
+		}
+
 		/* RIP before entry: the guest's faulting instruction is the one
 		 * that was about to run, and after KVM_RUN the registers are
 		 * already past it. Best effort -- a failure just prints 0. */
 		if (kvm_vcpu_get_regs(&vm->vcpu, &regs) == 0)
 			vm->last_rip = regs.rip;
 
+		/*
+		 * Raise any line a device wants BEFORE entering, and do not
+		 * raise another while the guest is still inside an I/O exit: a
+		 * handler that writes the end-of-interrupt command caused a
+		 * second interrupt to be taken before its own `iret`, so the
+		 * outer frame was abandoned. The flag is level-triggered, so
+		 * anything missed here is raised on the next pass.
+		 */
 		if (kvm_vcpu_run(&vm->vcpu) < 0) {
 			log_error("%s", kvm_last_error());
 			return -1;
@@ -1037,13 +1215,54 @@ int vm_run(struct vm *vm)
 			break;
 
 		case KVM_EXIT_HLT:
-			/* Reporting the mode here is what turns "the guest printed
-			 * nothing" into a one-line answer: if this says 32-bit, the
-			 * guest never completed the long-mode transition. */
-			log_debug("exit %d: HLT in %s", KVM_EXIT_HLT,
-				  kvm_vcpu_mode_name(&vm->vcpu));
-			vm_report_unhandled(vm);
-			return 0;
+			/*
+			 * A halted guest with interrupts enabled is *idle*, not
+			 * finished.
+			 *
+			 * This is the difference between a machine that waits
+			 * for its keyboard and one that gives up: real firmware
+			 * spends most of its life at `sti; hlt` waiting for the
+			 * next interrupt, and a boot menu that has drawn itself
+			 * and stopped is exactly this state. Treating HLT as
+			 * "the guest is done" ended the run at the first idle
+			 * moment, and the naive fix -- polling from the guest
+			 * instead -- never works either, because a guest busy in
+			 * registers produces no exits, so no device is ever
+			 * serviced and the key is never delivered.
+			 *
+			 * Here the run loop stays in control: it services
+			 * devices, raises any line a device wants, and re-enters
+			 * the vCPU. KVM_RUN on a halted vCPU with an interrupt
+			 * pending returns almost immediately, which is what makes
+			 * this a wait rather than a spin. When nothing can wake
+			 * the guest, kvm_idle_once() reports it and the run ends
+			 * for the old reason.
+			 */
+			log_debug("exit %d: HLT in %s (guest idle if IF is set)",
+				  KVM_EXIT_HLT, kvm_vcpu_mode_name(&vm->vcpu));
+			if (!vm_guest_is_idle(vm)) {
+				vm_report_unhandled(vm);
+				return 0;
+			}
+			if (vm_idle_step(vm) < 0) {
+				vm_report_unhandled(vm);
+				return 0;
+			}
+			/*
+			 * vm_idle_step() has already re-entered the vCPU, so its
+			 * exit must be handled now, not on a fresh iteration. In
+			 * practice it is either the same HLT (nothing woke the
+			 * guest) or the I/O exit of a handler that is now running.
+			 */
+			if (vm->vcpu.run->exit_reason == KVM_EXIT_IO) {
+				handle_pio(vm, vm->vcpu.run);
+				continue;
+			}
+			if (vm->vcpu.run->exit_reason != KVM_EXIT_HLT) {
+				vm_report_unhandled(vm);
+				return 0;
+			}
+			continue;
 
 		case KVM_EXIT_SHUTDOWN:
 		case KVM_EXIT_INTERNAL_ERROR:

@@ -1178,6 +1178,18 @@ static enum step_result do_desc32(int is_idt)
 	if (mod == 0 && rm == 5) {          /* [disp32] */
 		operand = host_rd32(pc + 3);
 		len = 7;
+	} else if (mod == 0 && rm == 6 && !cpu.pm && !cpu.lm) {
+		/*
+		 * [disp16] -- the real-mode form, and the one GAS emits for a
+		 * symbolic operand (`lidt idt_desc` assembles to 0F 01 1E + a
+		 * 16-bit displacement). ModRM 0x1E is mod=00 rm=110, which in
+		 * 16-bit addressing is an absolute disp16, not the [esi] the
+		 * 32-bit rules would make of it. Decoding it as [esi] advanced
+		 * the guest one byte short and resumed in the middle of the
+		 * next instruction.
+		 */
+		operand = host_rd16(pc + 3);
+		len = 5;
 	} else {
 		uint64_t ea = 0;
 		int need_sib = (rm == 4), disp = 0;
@@ -1325,6 +1337,21 @@ static unsigned g_pit_count;
  * truthful value keeps a handler that inspects RFLAGS from seeing nonsense.
  */
 static int g_pit_rflags = 0x202;
+
+/*
+ * Legacy IRQ bookkeeping for KVM_IRQ_LINE.
+ *
+ * A device that interrupts the guest is only correct if it asks for the line at
+ * the right moments, and "the guest got bytes" does not prove that: a polling
+ * guest reads 0x60 without ever enabling the interrupt. Counting the raises
+ * lets a test tell the two apart.
+ */
+static unsigned long g_irq_raised[32];
+static unsigned g_irq_level_now;
+static unsigned long g_kbd_irqs;
+static unsigned long g_pic_eois;
+static int g_irq_report_hooked;
+void fakekvm_report_irqs(void);
 
 static int g_prefix16;  /* a 66 prefix is pending for the next instruction */
 
@@ -3242,6 +3269,18 @@ static enum step_result step(void)
 		case 0xFA: /* cli */
 			advance(1);
 			return STEP_CONTINUE;
+		/*
+		 * sti in 16-bit mode. Long mode already models it; real mode did
+		 * not, so a 16-bit guest that re-enabled interrupts before
+		 * waiting for one was told "unsupported opcode" and stopped. The
+		 * shim's own interrupt delivery is gated on cpu.iflag, so
+		 * without this a real-mode guest could not have been
+		 * interrupted at all.
+		 */
+		case 0xFB: /* sti */
+			cpu.iflag = 1;
+			advance(1);
+			return STEP_CONTINUE;
 		case 0x90: /* nop */
 			advance(1);
 			return STEP_CONTINUE;
@@ -4099,6 +4138,7 @@ shared:
 		 * before the generic "the next opcode is 16-bit" branch below. */
 		if (op2 == 0xEF) {
 			g_io_width = 2;
+			g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 			advance(2);
 			return STEP_IO_OUT;
 		}
@@ -4106,6 +4146,7 @@ shared:
 				    * must not be left pending for the next
 				    * instruction's decode */ 
 			g_io_width = 1;
+			g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 			g_io_in_target = R_AX;
 			g_opsize16 = 0;
 			advance(2);
@@ -4113,6 +4154,7 @@ shared:
 		}
 		if (op2 == 0xED) { /* 66 ED: in eax, dx */
 			g_io_width = 4;
+			g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 			g_io_in_target = R_AX;
 			g_opsize16 = 0;
 			advance(2);
@@ -4120,6 +4162,7 @@ shared:
 		}
 		if (op2 == 0xEE) {
 			g_io_width = 1;
+			g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 			advance(2);
 			return STEP_IO_OUT;
 		}
@@ -4303,9 +4346,22 @@ shared:
 				mem_rd((uint32_t)(at() + 2)),
 				mem_rd((uint32_t)(at() + 3)),
 				mem_rd((uint32_t)(at() + 4)));
-		/* moffs forms: [disp32] with no ModRM. GAS picks these for
-		 * absolute addresses like `movb 0x9300f, %al`. */
-		uint32_t addr = host_rd32((uint32_t)(at() + 1));
+		/*
+		 * moffs forms: an absolute address with no ModRM.
+		 *
+		 * The address size is the operand size here: 16 bits by default in
+		 * real mode, 32 bits in protected or long mode unless 67 overrides
+		 * it. Always reading four bytes made `movb got, %al` (A0 with a
+		 * 16-bit displacement) swallow the following opcode as the top
+		 * half of its address, and the guest then jumped into data. The
+		 * displacement size and the instruction length move together --
+		 * 3 bytes for A0..A3 with a disp16, 5 with a disp32 -- so both
+		 * are chosen from the same condition.
+		 */
+		int addr16 = !cpu.pm && !cpu.lm && !g_addrsize32;
+		uint32_t addr = addr16 ? (uint32_t)host_rd16((uint32_t)(at() + 1))
+				       : host_rd32((uint32_t)(at() + 1));
+		int insn_len = addr16 ? 3 : 5;
 		int width = (g_opsize16 ? 2 : 4);
 
 		g_opsize16 = 0;
@@ -4323,7 +4379,7 @@ shared:
 					       host_byte(addr);
 			else
 				host_wr8(addr, (uint8_t)cpu.gpr[R_AX]);
-			advance(5);
+			advance(insn_len);
 			return STEP_CONTINUE;
 		}
 		if (!in_ram(addr, (unsigned)width)) {
@@ -4438,6 +4494,44 @@ shared:
 
 	/* push/pop r32: all eight registers, because a real routine saves
 	 * whatever it clobbers and the payload uses ebx/edi as well as eax/edx. */
+	/*
+	 * iret in real mode. An interrupt handler ends with it, and without it
+	 * the shim walked into the handler's own bytes on return.
+	 *
+	 * The frame deliver_irq() pushes is IP, CS, FLAGS as 16-bit words -- the
+	 * same three the real instruction pops, which is why injecting an
+	 * interrupt into 16-bit code works at all here.
+	 */
+	case 0xCF: {
+		uint16_t sp = (uint16_t)(cpu.gpr[R_SP] & 0xFFFFu);
+		uint16_t ip = host_rd16(sp);
+		uint16_t cs = host_rd16((uint16_t)(sp + 2u));
+		uint16_t fl = host_rd16((uint16_t)(sp + 4u));
+
+		cpu.gpr[R_SP] = (cpu.gpr[R_SP] & 0xFFFF0000u) |
+				(uint16_t)(sp + 6u);
+		cpu.zf = (fl >> 6) & 1;
+		cpu.cf = fl & 1;
+		cpu.sf = (fl >> 7) & 1;
+		cpu.of = (fl >> 11) & 1;
+		cpu.iflag = (fl >> 9) & 1;
+		/*
+		 * The frame holds a *segment offset* in real mode and a linear
+		 * address in protected/long mode. set_eip_linear() subtracts the
+		 * current CS base, so the real-mode case has to add the base the
+		 * restored selector will have: 16 * selector.
+		 */
+		if (!cpu.pm && !cpu.lm) {
+			g_sregs.cs.selector = cs;
+			g_sregs.cs.base = (uint64_t)cs * 16u;
+			set_eip_linear((uint32_t)ip);
+		} else {
+			g_sregs.cs.selector = cs;
+			set_eip_linear(ip);
+		}
+		return STEP_CONTINUE;
+	}
+
 	case 0x50: case 0x51: case 0x52: case 0x53:
 	case 0x54: case 0x55: case 0x56: case 0x57:
 	case 0x58: case 0x59: case 0x5A: case 0x5B:
@@ -4446,6 +4540,30 @@ shared:
 		 * whatever it clobbers, and in real mode the shim keeps a 32-bit
 		 * stack anyway (push32/pop32), so the width does not depend on the
 		 * mode here -- only the register number does. */
+		/*
+		 * In 16-bit code these are two-byte pushes and pops. Pushing
+		 * four bytes there leaves the stack pointer two bytes below
+		 * where the guest's own `ret`/`iret` expects to find the frame,
+		 * and the interrupt stub that saves AX with `push %ax` is the
+		 * most common place it happens.
+		 */
+		if (!cpu.pm && !cpu.lm && !g_opsize16) {
+			if (op < 0x58) {
+				uint16_t sp = (uint16_t)((cpu.gpr[R_SP] & 0xFFFFu) - 2u);
+
+				cpu.gpr[R_SP] = (cpu.gpr[R_SP] & 0xFFFF0000u) | sp;
+				host_wr16(sp, (uint16_t)cpu.gpr[op - 0x50]);
+			} else {
+				uint16_t sp = (uint16_t)(cpu.gpr[R_SP] & 0xFFFFu);
+				uint16_t v = host_rd16(sp);
+
+				cpu.gpr[R_SP] = (cpu.gpr[R_SP] & 0xFFFF0000u) |
+						(uint16_t)(sp + 2u);
+				cpu.gpr[op - 0x58] = (cpu.gpr[op - 0x58] & 0xFFFF0000u) | v;
+			}
+			advance(1);
+			return STEP_CONTINUE;
+		}
 		if (op < 0x58)
 			push32(cpu.gpr[op - 0x50]);
 		else
@@ -4473,7 +4591,21 @@ shared:
 			uint64_t lin = at();
 
 			rel = (int32_t)(int16_t)rd16(lin + 1);
-			push32(lin + 3);
+			/*
+			 * A 16-bit call pushes two bytes, so `ret` -- which pops
+			 * a word in 16-bit code -- finds the return address.
+			 * push32() here left two extra bytes between the return
+			 * address and the caller's frame.
+			 */
+			if (!cpu.pm && !cpu.lm) {
+				uint16_t sp = (uint16_t)((cpu.gpr[R_SP] & 0xFFFFu) - 2u);
+
+				cpu.gpr[R_SP] =
+					(cpu.gpr[R_SP] & 0xFFFF0000u) | sp;
+				host_wr16(sp, (uint16_t)(lin + 3 - g_sregs.cs.base));
+			} else {
+				push32(lin + 3);
+			}
 			set_eip_linear(lin + 3 + (int64_t)rel);
 			return STEP_CONTINUE;
 		}
@@ -4700,8 +4832,25 @@ shared:
 		return STEP_CONTINUE;
 	case 0x48: case 0x49: case 0x4A: case 0x4B: /* dec r32 */
 	case 0x4C: case 0x4D: case 0x4E: case 0x4F:
-		if (!cpu.pm)
-			return STEP_INVALID;
+		/*
+		 * Valid in real mode too. In 16-bit code the register is the
+		 * 16-bit one, and the flag update is on the 16-bit result --
+		 * which matters because the idiom this serves is a countdown
+		 * loop that must stop when the low 16 bits reach zero. Rejecting
+		 * real mode here made every `dec ax; jnz` loop in a boot-sector
+		 * guest an "unsupported opcode"; masking only the low half does
+		 * not work either, because an instruction that appears to change
+		 * nothing leaves the loop running forever.
+		 */
+		if (!cpu.pm) {
+			uint16_t v = (uint16_t)((cpu.gpr[op - 0x48] & 0xFFFFu) - 1u);
+
+			cpu.gpr[op - 0x48] =
+				(cpu.gpr[op - 0x48] & 0xFFFF0000u) | v;
+			cpu.zf = (v == 0);
+			advance(1);
+			return STEP_CONTINUE;
+		}
 		cpu.gpr[op - 0x48]--;
 		cpu.zf = (cpu.gpr[op - 0x48] == 0);  /* the key poll loop's exit */
 		advance(1);
@@ -4840,6 +4989,23 @@ shared:
 	}
 
 	case 0xC3: /* ret: both modes, for the same reason as call/push/pop */
+		/*
+		 * In 16-bit code the return address is two bytes. Popping four
+		 * leaves SP two bytes low for every return, so a helper called
+		 * from a boot-sector guest corrupts the caller's stack a little
+		 * more with each call -- and the symptom is not "the stack is
+		 * wrong", it is a loop running its body twice because the
+		 * instruction after the call is reached with a stray word on top.
+		 */
+		if (!cpu.pm && !cpu.lm && !g_opsize16) {
+			uint16_t sp = (uint16_t)(cpu.gpr[R_SP] & 0xFFFFu);
+			uint16_t t = host_rd16(sp);
+
+			cpu.gpr[R_SP] = (cpu.gpr[R_SP] & 0xFFFF0000u) |
+					(uint16_t)(sp + 2u);
+			set_eip_linear((uint32_t)g_sregs.cs.base + t);
+			return STEP_CONTINUE;
+		}
 		set_eip_linear(pop32());
 		return STEP_CONTINUE;
 
@@ -4872,13 +5038,27 @@ shared:
 	case 0xEE: /* out dx, al */
 	case 0xEF: /* out dx, eax */
 		g_io_width = (op == 0xEF) ? (g_opsize16 ? 2 : 4) : 1;
+		g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 		advance(1);
 		return STEP_IO_OUT;
 
 	case 0xE6: /* out imm8, al */
 	case 0xE7: /* out imm8, eax */
 		g_io_width = (op == 0xE7) ? (g_opsize16 ? 2 : 4) : 1;
+		/*
+		 * Record the port in g_io_port as well as in DX.
+		 *
+		 * `out imm8` has no DX operand, so a handler that only wrote DX
+		 * left g_io_port holding whatever the previous DT instruction
+		 * used. Everything downstream -- raise_io_exit(), and the VMM's
+		 * own device lookup -- reads g_io_port, so the access was
+		 * attributed to the wrong port: the guest wrote 0x21 and the
+		 * VMM was told 0x64. Copying the immediate into DX keeps the
+		 * register file looking like a real CPU's would, but the port
+		 * still has to be recorded separately.
+		 */
 		cpu.gpr[R_DX] = mem_rd((uint32_t)(at() + 1));
+		g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 		advance(2);
 		return STEP_IO_OUT;
 
@@ -4887,6 +5067,7 @@ shared:
 		g_io_width = (op == 0xE5) ? (g_opsize16 ? 2 : 4) : 1;
 		g_io_in_target = R_AX;
 		cpu.gpr[R_DX] = mem_rd((uint32_t)(at() + 1));
+		g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 		advance(2);
 		return STEP_IO_IN;
 
@@ -4894,6 +5075,7 @@ shared:
 	case 0xED: /* in eax, dx */
 		g_io_width = (op == 0xED) ? (g_opsize16 ? 2 : 4) : 1;
 		g_io_in_target = R_AX;
+		g_io_port = (uint16_t)(cpu.gpr[R_DX] & 0xFFFF);
 		advance(1);
 		return STEP_IO_IN;
 
@@ -5007,6 +5189,13 @@ shared:
 		return STEP_CONTINUE;
 
 	case 0xF4: /* hlt */
+		/*
+		 * HLT is a one-byte instruction and the interrupt return address
+		 * is the instruction after it (Intel SDM: on a wake-up from HLT
+		 * the saved RIP is the following instruction), so advancing here
+		 * is right and `iret` resumes at `dec`/`jmp` rather than
+		 * re-executing the halt.
+		 */
 		advance(1);
 		return STEP_HLT;
 
@@ -5025,12 +5214,27 @@ static void raise_io_exit(int is_in, int width, uint32_t value)
 	g_run->io.direction = is_in ? KVM_EXIT_IO_IN : KVM_EXIT_IO_OUT;
 	g_run->io.size = (__u8)width;
 	/*
-	 * The port comes from the register file the decoder that raised the exit
-	 * used. In long mode that is gpr64; reading cpu.gpr[R_DX] there reports
-	 * port 0 for every access, which looks like "the device model is
-	 * missing" rather than "the interpreter looked in the wrong array".
+	 * Port from the register file the decoder used, or from g_io_port when
+	 * it set that instead.
+	 *
+	 * DX is where a real CPU keeps the port for `out dx, al` and where
+	 * `out imm8` copies its immediate, so it is right for both. The
+	 * long-mode decoder keeps its own copy (lm_io_is_64bit), which is why the
+	 * first read has to pick the array rather than cpu.gpr[] unconditionally.
+	 * g_io_port is the fallback for the paths that record it directly and
+	 * leave DX alone.
 	 */
-	g_run->io.port = (uint16_t)(lm_io_is_64bit ? LM_R(R_DX) : cpu.gpr[R_DX]);
+	/*
+	 * The port is what the decoder recorded.
+	 *
+	 * g_io_port is set by every I/O decode path -- the 16-bit one, the
+	 * 32-bit one and the long-mode one each assign it, and `out imm8` copies
+	 * its immediate there as well as into DX. Reading DX instead is wrong
+	 * for `test al,2` (A8), which raises no exit but left a stale DX behind:
+	 * the *previous* port then got reported again, which is how one `out 0xE9`
+	 * came to be delivered three times.
+	 */
+	g_run->io.port = g_io_port;
 	g_run->io.count = 1;
 	g_run->io.data_offset = (__u8)off;
 	if (!is_in)
@@ -5076,6 +5280,75 @@ static void raise_mmio_exit(int is_write, uint64_t addr, int len,
  *
  * Returns 1 if a frame was pushed and the guest is now in its handler.
  */
+/*
+ * Report the legacy IRQ counts at exit, when asked. Printed to stderr so it
+ * cannot pollute the guest's stdout, which tests compare byte for byte.
+ */
+void fakekvm_report_irqs(void)
+{
+	int i;
+
+	if (getenv("FAKEKVM_IRQ_REPORT") == NULL)
+		return;
+	fprintf(stderr, "fakekvm: irq raises:");
+	for (i = 0; i < 32; i++)
+		if (g_irq_raised[i] != 0)
+			fprintf(stderr, " %d=%lu", i, g_irq_raised[i]);
+	fprintf(stderr, "  eois=%lu\n", g_pic_eois);
+}
+
+/*
+ * Master/slave 8259 interrupt mask registers, as a guest programs them.
+ *
+ * The shim raises lines but has no PIC, so without this a guest that unmasks
+ * IRQ 1 in the real PIC and waits would still be told nothing arrived -- and,
+ * worse, a guest that *masks* everything expects no interrupt, which a shim that
+ * ignored the mask cannot honour. Only the mask register (port base+1) is
+ * modelled: that is the one piece of PIC state an interrupt test observes.
+ */
+#define FAKE_PIC1_CMD  0x20
+#define FAKE_PIC1_MASK 0x21
+#define FAKE_PIC2_CMD  0xA0
+#define FAKE_PIC2_MASK 0xA1
+
+static uint8_t g_pic_mask1 = 0xFF;   /* everything masked, as after reset */
+static uint8_t g_pic_mask2 = 0xFF;
+
+static int pic_line_unmasked(unsigned irq)
+{
+	if (irq < 8)
+		return (g_pic_mask1 & (1u << irq)) == 0;
+	return (g_pic_mask2 & (1u << (irq - 8))) == 0;
+}
+
+/*
+ * The in-service register.
+ *
+ * A real 8259 latches the line it delivered and refuses a second interrupt on
+ * the same line until the handler writes the end-of-interrupt command. Without
+ * that bit this shim delivered a nested interrupt on top of a running handler:
+ * the second frame was pushed at the same gate, the guest read the second scan
+ * code inside what it thought was one handler invocation, and its own `iret`
+ * then unwound the wrong frame. A two-byte extended key (0xE0, then the code)
+ * is exactly the sequence that triggers it, which is why every plain key worked
+ * and no arrow key did.
+ */
+static int g_pic_in_service;    /* bit N set: IRQ N is being handled */
+/*
+ * The stack pointer captured when the current frame was pushed. A handler that
+ * has not executed `iret` yet leaves SP below this value (the stack grows down),
+ * and delivering another interrupt there nests inside the handler.
+ */
+static uint32_t g_frame_sp;
+static unsigned g_pic_isr_irq;
+/* Which lines are currently held high by their device. */
+static unsigned g_pic_line_high;
+
+static int pic_line_servicing(unsigned irq)
+{
+	return (g_pic_in_service & (1 << (irq & 7))) != 0;
+}
+
 static int deliver_irq(unsigned vec, uint64_t push_rflags)
 {
 	uint64_t rsp, gate;
@@ -5084,14 +5357,60 @@ static int deliver_irq(unsigned vec, uint64_t push_rflags)
 	if (!g_idt_valid || !guest_has_gate(vec))
 		return 0;
 	gate = gate_offset(vec);
-	cs = (uint16_t)host_rd16(g_idt_base + (uint64_t)vec * gate_size() + 2);
-	if (cs == 0)
-		cs = g_sregs.cs.selector;
-	rsp = LM_R(R_SP) - 24;
-	lm_wr(rsp + 0, lin_at(), 8);
-	lm_wr(rsp + 8, cs, 8);
-	lm_wr(rsp + 16, push_rflags, 8);
-	LM_R(R_SP) = rsp;
+	/*
+	 * The frame records the *interrupted* code's CS, not the gate's: `iret`
+	 * returns to the selector that was running, which is what makes a
+	 * handler able to return to its caller at all. Pushing the gate's
+	 * selector (0x08 in every guest here) instead sent every return into the
+	 * flat 16-bit descriptor at 0x08 -- and since set_eip_linear() subtracts
+	 * the CS base, the guest resumed at an address that only looked right
+	 * when the base happened to be the same.
+	 */
+	cs = g_sregs.cs.selector;
+	/*
+	 * The frame is the width of the *code* that was interrupted, not of the
+	 * host. Three slots either way, but in 16-bit code each is a word: the
+	 * handler ends with `iret`, which pops IP, CS and FLAGS as words, and a
+	 * frame of three qwords makes it pop the high halves as the next
+	 * instruction pointer. That is how an injected IRQ 1 returned to
+	 * 0x00091dfa instead of to the halted guest.
+	 */
+	/*
+	 * The interrupted code's CS is the selector the frame carries. In real
+	 * mode deliver_irq() sets g_sregs.cs.selector and relies on set_eip_linear
+	 * to apply it, but set_eip_linear() takes the base from the *current* CS
+	 * (apply_cs_left) -- so setting the selector first is what makes the
+	 * handler run at the right address. Without it the gate offset was
+	 * interpreted in the caller's segment and the handler ran from 0008.
+	 */
+	if (!cpu.pm && !cpu.lm && !g_opsize16) {
+		uint16_t sp = (uint16_t)((cpu.gpr[R_SP] & 0xFFFFu) - 6u);
+
+		/* EIP is already an offset inside CS in real mode, so the return
+		 * slot is cpu.eip itself -- not lin_at(), which would push the
+		 * linear address. */
+		host_wr16(sp, (uint16_t)cpu.eip);
+		host_wr16((uint16_t)(sp + 2u), cs);
+		host_wr16((uint16_t)(sp + 4u), (uint16_t)push_rflags);
+		/*
+		 * cpu.gpr[], not LM_R(): the long-mode register file (gpr64[]) and
+		 * the 16/32-bit one (gpr[]) are separate, and a real-mode guest
+		 * only ever writes the latter. Reading the stack pointer from the
+		 * long-mode file here saw zero and pushed the interrupt frame to
+		 * address 0xFFFFFFFA, so the handler ran on a stack that was not
+		 * there.
+		 */
+		cpu.gpr[R_SP] = (cpu.gpr[R_SP] & 0xFFFF0000u) | sp;
+	} else {
+		rsp = (cpu.lm ? LM_R(R_SP) : (uint64_t)cpu.gpr[R_SP]) - 24;
+		lm_wr(rsp + 0, lin_at(), 8);
+		lm_wr(rsp + 8, cs, 8);
+		lm_wr(rsp + 16, push_rflags, 8);
+		if (cpu.lm)
+			LM_R(R_SP) = rsp;
+		else
+			cpu.gpr[R_SP] = (uint32_t)rsp;
+	}
 	g_sregs.cs.selector = cs;
 	set_eip_linear((uint32_t)gate);
 	return 1;
@@ -5251,6 +5570,72 @@ static int fake_run(void)
 				v &= 0xFFu;
 			else if (g_io_width == 2)
 				v &= 0xFFFFu;
+			/*
+			 * The 8259 mask registers are absorbed here rather than
+			 * forwarded. This shim has no PIC (KVM provides the real
+			 * one on hardware), so a guest's `out 0x21` would reach
+			 * the VMM's device table, find nothing, and be counted as
+			 * an unhandled access -- and more to the point, the shim
+			 * would keep delivering an interrupt the guest had just
+			 * masked. Recording the mask is the smallest model that
+			 * makes "the guest unmasked IRQ 1" observable and
+			 * "the guest masked it" honoured.
+			 */
+			if (g_io_width == 1) {
+				/*
+				 * Use the port the decoder recorded, not DX: the
+				 * 16-bit and long-mode paths each keep their own
+				 * copy, and in the 16-bit path DX is not touched
+				 * at all for `out imm8` -- reading it there gives
+				 * whatever the last `mov %dx` left behind, which is
+				 * how this absorption first failed to match 0x21
+				 * and the mask write leaked through to the VMM.
+				 */
+				uint16_t port = g_io_port;
+
+				if (port == FAKE_PIC1_MASK) {
+					g_pic_mask1 = (uint8_t)v;
+					lm_io_is_64bit = 0;
+					continue;
+				}
+				if (port == FAKE_PIC2_MASK) {
+					g_pic_mask2 = (uint8_t)v;
+					lm_io_is_64bit = 0;
+					continue;
+				}
+				/*
+				 * End-of-interrupt. There is no in-service register
+				 * here, so the write is absorbed and counted: a handler
+				 * that acknowledges is what tells a test the interrupt
+				 * path ran to completion, and leaving it to reach the
+				 * VMM would report it as an unhandled access.
+				 */
+				if (port == FAKE_PIC1_CMD || port == FAKE_PIC2_CMD) {
+					/*
+					 * Only OCW2-shaped bytes are an
+					 * end-of-interrupt. The PIC is
+					 * initialised by writing ICW1
+					 * (0x11: bit 4 set) to the same
+					 * port, and counting that as an
+					 * acknowledgement made a single
+					 * keystroke look like two.
+					 */
+					if ((v & 0xE0u) != 0x20u) {
+						lm_io_is_64bit = 0;
+						continue;
+					}
+					g_pic_eois++;
+					/* Any end-of-interrupt command releases
+					 * the line that was in service. The exact
+					 * encoding (specific/non-specific, rotate)
+					 * does not change what this shim has to
+					 * know: the handler is done. */
+					g_pic_in_service = 0;
+					g_pic_isr_irq = 0;
+					lm_io_is_64bit = 0;
+					continue;
+				}
+			}
 			/* raise_io_exit() reads the flag to pick the register
 			 * file for the *port*, so it is cleared after the call,
 			 * not before. */
@@ -5259,6 +5644,35 @@ static int fake_run(void)
 			return 0;
 		}
 		if (r == STEP_IO_IN) {
+			/*
+			 * Reading the 8259 mask registers is answered here, from
+			 * the modelled mask, for the same reason the write is
+			 * absorbed: there is no PIC in the shim, the VMM has no
+			 * device at 0x21, and a guest that reads 0xFF back would
+			 * think every line was masked and give up on the
+			 * interrupt before it ever enabled it.
+			 */
+			if (g_io_width == 1 &&
+			    (g_io_port == FAKE_PIC1_MASK ||
+			     g_io_port == FAKE_PIC2_MASK)) {
+				uint32_t v = (g_io_port == FAKE_PIC1_MASK)
+					     ? g_pic_mask1 : g_pic_mask2;
+
+				/*
+				 * Written into the register file here, not
+				 * staged for the next call: this answer comes
+				 * from the shim itself, so there is no round
+				 * trip through the VMM to wait for.
+				 * g_io_in_reg stays -1 so the next fake_run()
+				 * does not overwrite this with stale io.data.
+				 */
+				cpu.gpr[g_io_in_target] =
+					(cpu.gpr[g_io_in_target] & 0xFFFFFF00u) |
+					(v & 0xFFu);
+				g_io_in_reg = -1;
+				lm_io_is_64bit = 0;
+				continue;
+			}
 			g_io_in_reg = g_io_in_target;
 			raise_io_exit(1, g_io_width, 0);
 			return 0;
@@ -5275,9 +5689,64 @@ static int fake_run(void)
 			return 0;
 		}
 		if (r == STEP_HLT) {
-			/* Publish the mode through the vCPU state the VMM reads
-			 * back with KVM_GET_SREGS, so the VMM's own mode report
-			 * is what the test asserts on. */
+			/*
+			 * A halted guest is the idle point, and the only place a
+			 * level-triggered interrupt may be delivered from.
+			 *
+			 * Delivering after every exit looks more faithful and is
+			 * wrong here: an I/O exit resumes this loop inside the
+			 * handler that caused it, so the next delivery landed
+			 * before that handler's own `iret` -- the outer frame was
+			 * abandoned and the guest resumed in the middle of its own
+			 * epilogue. With IF set and HLT executed, the guest has
+			 * explicitly said "I am idle, wake me"; anywhere else it is
+			 * still busy.
+			 *
+			 * If a line is up and unmasked, deliver and continue --
+			 * that is a wake-up, not a shutdown. Otherwise report the
+			 * halt, because nothing is going to wake this guest.
+			 */
+			/*
+			 * Wait until the handler that is already running has
+			 * returned. SP above the frame it pushed means `iret`
+			 * has run and the guest is back in the code it
+			 * interrupted; anything else and a delivery here would
+			 * nest a second frame inside the first handler, whose
+			 * own `iret` then pops the wrong one.
+			 */
+			if (g_pic_in_service != 0 &&
+			    (cpu.gpr[R_SP] & 0xFFFFu) <= g_frame_sp) {
+				g_sregs.cs.l = cpu.lm;
+				g_sregs.cs.db = cpu.db;
+				g_run->exit_reason = KVM_EXIT_HLT;
+				return 0;
+			}
+			if (cpu.iflag && g_pic_line_high != 0) {
+				unsigned irq;
+				int woke = 0;
+
+				for (irq = 0; irq < 8; irq++) {
+					unsigned bit = 1u << irq;
+
+					if ((g_pic_line_high & bit) == 0)
+						continue;
+					if (!pic_line_unmasked(irq))
+						continue;
+					if (pic_line_servicing(irq))
+						continue;
+					if (!deliver_irq(0x20u + irq,
+							 (uint64_t)g_pit_rflags))
+						continue;
+					g_pic_in_service |= (int)bit;
+					g_pic_isr_irq = irq;
+					if (irq == 1)
+						g_kbd_irqs++;
+					woke = 1;
+					break;
+				}
+				if (woke)
+					continue;
+			}
 			g_sregs.cs.l = cpu.lm;
 			g_sregs.cs.db = cpu.db;
 			g_run->exit_reason = KVM_EXIT_HLT;
@@ -5658,6 +6127,17 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 				return -1;
 			}
 			g_irqchip_created = 1;
+			/*
+			 * Report the legacy IRQ counts when the process ends.
+			 * Registered here rather than in a constructor because
+			 * this is the first moment there can be anything to
+			 * report, and atexit runs after the guest has finished
+			 * with stderr.
+			 */
+			if (!g_irq_report_hooked) {
+				g_irq_report_hooked = 1;
+				atexit(fakekvm_report_irqs);
+			}
 			return 0;
 		case KVM_CREATE_PIT2: {
 			struct kvm_pit_config *cfg = arg;
@@ -5674,6 +6154,54 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 				return -1;
 			}
 			g_pit_created = 1;
+			return 0;
+		}
+		case KVM_IRQ_LINE: {
+			struct kvm_irq_level *l = arg;
+
+			if (l == NULL) {
+				errno = EINVAL;
+				return -1;
+			}
+			if (!g_irqchip_created) {
+				errno = ENOENT;
+				return -1;
+			}
+			/*
+			 * Record every raise so a test can assert that a device
+			 * asked for its interrupt at all -- and for a level
+			 * trigger, count them, because a device that raises on
+			 * every exit produces a storm that a test which only
+			 * looks for "at least one" would call correct.
+			 */
+			if (l->irq < 32) {
+				if (l->level)
+					g_pic_line_high |= 1u << (l->irq & 31);
+				else
+					g_pic_line_high &= ~(1u << (l->irq & 31));
+			}
+			if (l->level) {
+				if (l->irq < 32)
+					g_irq_raised[(unsigned)l->irq & 31u]++;
+				g_irq_level_now = (unsigned)l->irq;
+				/*
+				 * Deliver it the way the irqchip would: the PIC
+				 * maps IRQ 1 to vector 0x21 (master base 0x20).
+				 * Only when the guest has an IDT gate for it and
+				 * IF is set, which is the condition the guest
+				 * itself can observe.
+				 */
+				/*
+				 * Delivery is NOT done here. The ioctl only records
+				 * the line level; the stepping loop delivers while
+				 * the line is high, which is what a level-triggered
+				 * 8259 does. Delivering at the moment of the edge
+				 * meant the second byte of an extended key was
+				 * announced while the first byte's handler was still
+				 * in service, the delivery was refused, and nothing
+				 * ever retried it.
+				 */
+			}
 			return 0;
 		}
 		case KVM_SET_IDENTITY_MAP_ADDR:
@@ -5775,6 +6303,20 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			g_regs.rdi = cpu.gpr[R_DI];
 			g_regs.rbp = cpu.gpr[R_BP];
 			g_regs.rsp = cpu.gpr[R_SP];
+			/*
+			 * Publish RFLAGS.IF in the architectural bit 9.
+			 *
+			 * The VMM reads this to decide whether a HLT is a sleep or
+			 * a stop: with IF set the guest is waiting to be
+			 * interrupted, and the run loop keeps servicing devices.
+			 * Leaving rflags at zero made every halted guest look
+			 * finished, so the idle path never ran and no key was ever
+			 * delivered.
+			 */
+			if (cpu.iflag)
+				g_regs.rflags |= 0x200;
+			else
+				g_regs.rflags &= ~0x200ull;
 			memcpy(arg, &g_regs, sizeof(g_regs));
 			return 0;
 		case KVM_SET_REGS:

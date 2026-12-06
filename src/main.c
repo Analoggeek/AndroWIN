@@ -31,6 +31,8 @@
 #include "vm.h"
 #include "ahci.h"
 #include "virtio_blk.h"
+#include "hostinput.h"
+#include "i8042.h"
 #include "virtio_input.h"
 #include "vmmon.h"
 
@@ -49,7 +51,8 @@ static void usage(FILE *out, const char *argv0)
 		"  -m, --mem MIB         guest RAM for --kernel, 16..1024 (default 128)\n"
 		"  -i, --initrd PATH     initramfs (cpio, optionally gzipped) to hand\n"
 		"                        to the kernel as its initial ramdisk\n"
-		"  -k, --keys STRING     scripted keystrokes for the virtio keyboard\n"
+		"  -k, --keys STRING     scripted keystrokes (both keyboards)\n"
+		"      --no-window       never open the SDL host window\n"
 		"  -b, --baud RATE       COM1 line rate; 0 (default) is unthrottled and\n"
 		"                        makes LSR.THRE read as a constant, any other\n"
 		"                        value makes a driver poll for it\n"
@@ -377,7 +380,7 @@ out_vm:
 static int run_guest(const char *path, const char *disk, int verbose,
 		     const char *keys, unsigned baud,
 		     const char *fw_code, const char *fw_vars,
-		     uint64_t mem_mb)
+		     uint64_t mem_mb, int no_window)
 {
 	struct vm vm;
 	struct serial_dev serial;
@@ -391,6 +394,7 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	struct ahci_dev ahci;
 	struct pci_device ahci_pci;
 	struct virtio_input kbd;
+	struct i8042_dev i8042;
 	struct pci_device kbd_pci;
 	void *image = NULL;
 	size_t image_len = 0;
@@ -536,14 +540,49 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	kbd_pci.mmio_data = &kbd;
 	kbd_pci.mmio_bar = 0;
 
+	/*
+	 * The PS/2 keyboard controller, ports 0x60/0x64.
+	 *
+	 * Registered unconditionally and before any guest code runs: a firmware
+	 * looks for it during its own early keyboard init, and by the time DXE
+	 * reaches the boot menu the controller must already be answering. It is
+	 * not a PCI function and has no driver load step, which is the entire
+	 * reason the boot menu needs it -- the virtio keyboard below is only
+	 * reachable once a guest driver is running.
+	 */
+	i8042_init(&i8042);
+	if (vm_add_device(&vm, &i8042_ops, &i8042) < 0)
+		goto out_vm;
+
 	/* Scripted keystrokes: a VMM has no keyboard of its own, so the test
 	 * harness (and `--keys`) is the typist. */
 	if (keys != NULL) {
-		for (const char *k = keys; *k; k++) {
+		/*
+		 * `--keys` types into both keyboards.
+		 *
+		 * They are not alternatives: a firmware boot menu is driven by
+		 * the PS/2 controller, while a guest with a virtio driver uses
+		 * the PCI function, and the same script should drive whichever
+		 * one is listening. Feeding both costs nothing when one of them
+		 * has no reader -- the bytes queue and are never read.
+		 *
+		 * A character is also turned into a make/break scan code pair,
+		 * so the guest sees a complete keystroke rather than a key that
+		 * never comes back up.
+		 */
+		/*
+		 * The virtio keyboard is fed here and now: its queue is a ring
+		 * the guest drains at its leisure, and a byte nobody reads costs
+		 * nothing. The PS/2 controller is not fed here (see
+		 * struct i8042_typist): a byte sitting in its buffer at boot is
+		 * typeahead that corrupts the firmware's own self-test reads.
+		 */
+		for (const char *k = keys; *k; k++)
 			if (virtio_input_feed(&kbd, *k) < 0)
-				log_warn("keys: '%c' is not in the key map, "
-					 "ignored", *k);
-		}
+				log_debug("keys: '%c' has no virtio key code",
+					  *k);
+		if (i8042_typist_set(&i8042, keys) < 0)
+			log_debug("keys: empty PS/2 script");
 	}
 
 	/*
@@ -654,8 +693,21 @@ static int run_guest(const char *path, const char *disk, int verbose,
 	if (vm_setup_real_mode(&vm, 0x0000, VM_ENTRY_ADDR) < 0)
 		goto out_vm;
 
-	if (vm_run(&vm) < 0)
-		goto out_vm;
+	/*
+	 * Host input comes up just before the guest runs and goes down right
+	 * after. Starting it earlier would open a window over a VMM that is
+	 * still about to fail its own setup, which looks like the window
+	 * caused the failure.
+	 */
+	if (vm_hostinput_start(&vm, !no_window) < 0) {
+		log_warn("host input unavailable, continuing without it");
+	} else {
+		if (vm_run(&vm) < 0) {
+			vm_hostinput_stop(&vm);
+			goto out_vm;
+		}
+		vm_hostinput_stop(&vm);
+	}
 
 	rc = VMMON_OK;
 out_firmware:
@@ -675,6 +727,7 @@ int main(int argc, char **argv)
 	const char *guest = NULL;
 	const char *disk = NULL;
 	const char *keys = NULL;
+	int no_window = 0;
 	const char *kernel = NULL;
 	const char *initrd = NULL;
 	const char *append = NULL;
@@ -812,6 +865,10 @@ int main(int argc, char **argv)
 			keys = arg + 7;
 			continue;
 		}
+		if (strcmp(arg, "--no-window") == 0) {
+			no_window = 1;
+			continue;
+		}
 		if (strcmp(arg, "-b") == 0 || strcmp(arg, "--baud") == 0) {
 			if (i + 1 >= argc) {
 				log_error("%s needs a line rate", arg);
@@ -901,5 +958,5 @@ int main(int argc, char **argv)
 		return VMMON_EUSAGE;
 	}
 	return run_guest(guest, disk, verbose, keys, baud, fw_code, fw_vars,
-			 mem_mb);
+			 mem_mb, no_window);
 }

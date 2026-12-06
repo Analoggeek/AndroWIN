@@ -20,6 +20,36 @@ CFLAGS   += -std=c11 -Wall -Wextra -Wshadow -Wpointer-arith \
 LDFLAGS  +=
 LDLIBS   +=
 
+# SDL2 for host keyboard input, if the host has it.
+#
+# Autodetected because the VMM's job does not depend on it: a boot menu can be
+# driven with --keys and a headless CI host has no window server at all. `make
+# SDL2=1` forces it on (and fails loudly if the headers are missing, which is
+# what a packager wants), `make SDL2=0` forces it off.
+ifeq ($(SDL2),1)
+SDL2_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
+SDL2_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null)
+ifeq ($(strip $(SDL2_LIBS)),)
+$(error SDL2=1 requested but SDL2 development files were not found)
+endif
+else ifeq ($(SDL2),0)
+SDL2_CFLAGS :=
+SDL2_LIBS   :=
+else
+SDL2_LIBS := $(shell pkg-config --libs sdl2 2>/dev/null)
+ifeq ($(strip $(SDL2_LIBS)),)
+SDL2_CFLAGS :=
+SDL2_LIBS   :=
+else
+SDL2_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
+endif
+endif
+
+ifneq ($(strip $(SDL2_LIBS)),)
+CPPFLAGS += -DHAVE_SDL2 $(SDL2_CFLAGS)
+LDLIBS   += $(SDL2_LIBS)
+endif
+
 SRC_DIRS := src src/devices
 SRCS     := $(foreach d,$(SRC_DIRS),$(wildcard $(d)/*.c))
 OBJS     := $(patsubst %.c,$(BUILD)/%.o,$(SRCS))
@@ -82,6 +112,7 @@ $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 # is to exercise port 0x402 under both KVM and the fakekvm shim, which is a
 # different requirement from the shipped guests' byte-identical twins.
 GUEST_DEBUGCON := $(BUILD)/guest/debugcon.bin
+GUEST_I8042    := $(BUILD)/guest/i8042.bin
 
 # M12 step 5 payload: scan PCI config space the way firmware does.
 GUEST_PCISCAN := $(BUILD)/guest/pciscan.bin
@@ -139,6 +170,22 @@ $(GUEST_FWRESET): guest/fwreset_gas.s
 	ld -m elf_i386 -Ttext 0 -e _start --oformat binary \
 		-o $@ $(BUILD)/guest/fwreset.o
 	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+
+# The PS/2 keyboard payload: programs the controller, unmasks IRQ 1, installs
+# a handler, and sleeps in `sti; hlt` until a host key arrives. NASM is
+# authoritative (guest/i8042.asm); guest/i8042_gas.s is the byte-identical
+# fallback, the same arrangement as the guests built by GUEST_RULE above.
+$(GUEST_I8042): $(if $(NASM),guest/i8042.asm,guest/i8042_gas.s)
+	@mkdir -p $(BUILD)/guest
+ifneq ($(NASM),)
+	nasm -f bin -o $@ guest/i8042.asm
+	@echo "  NASM    $@ ($$(wc -c < $@) bytes)"
+else
+	as --32 -o $(BUILD)/guest/i8042.o guest/i8042_gas.s
+	ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/i8042.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
+endif
 
 $(GUEST_DEBUGCON): guest/debugcon_gas.s
 	@mkdir -p $(BUILD)/guest
@@ -224,6 +271,18 @@ $(DEBUGCON_TEST): tests/debugcon_test.c src/devices/debugcon.c \
 		src/devices/debugcon.c src/log.c
 	@echo "  CC      $@"
 
+# Unit test for the PS/2 keyboard controller. No KVM needed and no firmware:
+# the register contract (0x64 is status, 0x60 is data, the command byte round
+# trips) is the part a guest-level test can only reach through a real driver.
+I8042_TEST := $(BUILD)/tests/i8042_test
+
+$(I8042_TEST): tests/i8042_test.c src/devices/i8042.c \
+               include/i8042.h include/devices.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/i8042_test.c \
+		src/devices/i8042.c src/log.c
+	@echo "  CC      $@"
+
 # The boot image is two separately assembled halves (see guest/boot_mbr.asm for
 # why): the MBR is linked at 0x7C00, the payload at 0x80000. The VMM maps only
 # the first sector and enters it at 0x7C00; the MBR reads sector 1 off the disk
@@ -301,17 +360,21 @@ test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
       $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
       $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
-      $(AHCI_TEST)
+      $(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
 		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
 		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
-		$(AHCI_TEST)
+		$(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)
 	@$(LINUXBOOT_TEST)
+
+# The keyboard controller unit test on its own.
+i8042-test: $(I8042_TEST)
+	@$(I8042_TEST)
 
 # The debug console unit test on its own.
 debugcon-test: $(DEBUGCON_TEST)

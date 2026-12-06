@@ -395,6 +395,30 @@ int kvm_vm_create_irqchip(struct kvm_vm *vm)
 			 "KVM_CREATE_IRQCHIP");
 }
 
+/*
+ * Raise or lower a legacy interrupt line.
+ *
+ * With an in-kernel irqchip this is how a device tells KVM "the PIC's IRQ 1 is
+ * asserted". KVM then decides when the vCPU actually takes it -- it is masked
+ * in the PIC, or IF is clear, or a higher-priority interrupt is in service --
+ * and delivers it through the same path a PIT or a real ISA card would use.
+ * That decision is exactly what a VMM should not reimplement: getting the
+ * in-service and priority rules wrong shows up as a lost keystroke rather than
+ * an error.
+ *
+ * The irq field is 0..23 for the legacy lines; 1 is the PS/2 keyboard.
+ */
+int kvm_vm_set_irq_line(struct kvm_vm *vm, uint32_t irq, int level)
+{
+	struct kvm_irq_level line;
+
+	if (vm == NULL || vm->fd < 0)
+		return -1;
+	line.irq = irq;
+	line.level = level ? 1 : 0;
+	return kvm_ioctl(vm->fd, KVM_IRQ_LINE, &line, "KVM_IRQ_LINE");
+}
+
 int kvm_vm_create_pit2(struct kvm_vm *vm, uint32_t flags)
 {
 	struct kvm_pit_config pit;

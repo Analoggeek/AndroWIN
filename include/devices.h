@@ -67,6 +67,34 @@ struct device_ops {
 	void (*mmio_write)(struct vm *vm, void *dev, uint64_t addr, int width,
 			   uint32_t value);
 
+	/*
+	 * A legacy IRQ this device drives, or -1 for none.
+	 *
+	 * KVM's in-kernel irqchip is raised one line at a time, so a device
+	 * that can interrupt the guest has to name the line it is wired to.
+	 * The run loop polls `irq_pending` after every exit and raises this
+	 * line when it is set, then clears the flag. Interrupt numbers are
+	 * ISA lines: 1 is the PS/2 keyboard, 4 is COM1.
+	 *
+	 * This is deliberately not a callback the device calls: a device that
+	 * invoked KVM itself would run inside another device's exit handler,
+	 * and the guest would take the interrupt while it was still in the
+	 * middle of the instruction that caused it.
+	 */
+	int irq;
+	int (*irq_pending)(void *dev);
+	void (*irq_clear)(void *dev);
+
+	/*
+	 * Called once per run-loop iteration, between exits.
+	 *
+	 * A scripted input device -- one with no host behind it -- produces its
+	 * bytes here rather than at startup, because when a byte may arrive is
+	 * part of what it emulates. NULL for devices that have nothing to do
+	 * between exits.
+	 */
+	void (*pump)(void *dev);
+
 	/* Called on teardown, reverse order of init. */
 	void (*destroy)(struct vm *vm, void *dev);
 };
