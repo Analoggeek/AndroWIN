@@ -1,22 +1,29 @@
-# Gradle / Android
-.gradle/
-build/
-local.properties
-*.iml
+# build output
+/build/
+*.o
+*.d
+*.a
+*.so
+
+# disk images / guest artifacts (never commit these)
+*.img
+*.qcow2
+*.iso
+*.vhd
+*.vhd/**
+
+# editor / tooling
+compile_commands.json
+.vscode/
 .idea/
-captures/
-.externalNativeBuild/
-.cxx/
+*.swp
+tags
+tools/kvmcheck/kvmcheck
 
-# Signing — never commit keystores
-*.jks
-*.keystore
+# guest payload build output (regenerate with make)
+/guest/*.bin
+/guest/*.o
 
-# Native engine build outputs (large binaries stay out of git)
-native-engine/qemu/
-native-engine/edk2/
-native-engine/out/
-dist/
-
-# OS noise
-.DS_Store
+# initramfs images are build output
+*.cpio
+*.cpio.gz
