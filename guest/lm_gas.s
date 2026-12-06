@@ -75,17 +75,68 @@ lm64:
         movw    %ax, %ss
         movl    $0x7C00, %esp
 
-        movl    $0x7C00 + (msg - _start), %esi
+        /*
+         * Operand-size-prefixed immediates, before anything else can go
+         * wrong. Both of these are mis-sized by a decoder that assumes
+         * the immediate width from the opcode alone, and the failure is
+         * silent: the instruction consumes its own successor's bytes, so
+         * the next branch is skipped and the guest runs on at the wrong
+         * offset. `66 C7 85 disp32 imm16` is what OVMF's AmdSev path
+         * executes two bytes before the call that decides whether SEV-ES
+         * is active -- it is not a synthetic case.
+         */
+        movw    $0x1234, %ax
+        pushq   %rax                   /* scratch slot at -8(%rbp) */
+        movq    %rsp, %rbp
+        /* 66 C7 45 F8 imm16 -- movw imm16, -8(%rbp) */
+        .byte   0x66, 0xC7, 0x45, 0xF8
+        .word   0xABCD
+        cmpw    $0xABCD, -8(%rbp)
+        jne     bad_imm
+        /* 66 81 7D F8 imm16 -- cmpw imm16, -8(%rbp), ZF set */
+        .byte   0x66, 0x81, 0x7D, 0xF8
+        .word   0xABCD
+        jne     bad_imm
+        /* the unprefixed form must still take four bytes of immediate,
+         * so 0x0000ABCD is what the 32-bit compare sees here */
+        .byte   0x81, 0x7D, 0xF8, 0xCD, 0xAB, 0x00, 0x00
+        popq    %rax
+        movl    $0x7C00 + (imm_ok - _start), %esi
+        jmp     say
+
+bad_imm:
+        popq    %rax
+        movl    $0x7C00 + (imm_bad - _start), %esi
+
+/*
+ * The verdict goes to COM1 first, on its own line, and the guest then
+ * prints the greeting the milestone-4 test pins. Two lines rather than
+ * one: an operand-size bug here makes the decoder resume mid-instruction,
+ * so the failure shows up as a wrong greeting or no greeting at all, and
+ * a run that says exactly which check broke is worth the extra bytes.
+ */
+say:
         movw    $0x3F8, %dx
 1:      lodsb
         testb   %al, %al
         jz      2f
         outb    %al, %dx
         jmp     1b
-2:      hlt
-        jmp     2b
+2:      movl    $0x7C00 + (msg - _start), %esi
+3:      lodsb
+        testb   %al, %al
+        jz      4f
+        outb    %al, %dx
+        jmp     3b
+4:      hlt
+        jmp     4b
 
-msg:    .ascii  "Hello from 64-bit long mode\n\0"
+imm_ok: .ascii  "long-mode immediates ok\n"
+        .byte   0
+imm_bad:.ascii  "long-mode immediates BROKEN\n"
+        .byte   0
+msg:    .ascii  "Hello from 64-bit long mode\n"
+        .byte   0
 
 /* ------------------------------------------------------------------ GDTs */
         .balign 8

@@ -706,7 +706,6 @@ static void cpuid_execute(void)
 			cpu.gpr[3] = e->ebx;
 			cpu.gpr[1] = e->ecx;
 			cpu.gpr[2] = e->edx;
-
 			return;
 		}
 	}
@@ -1893,6 +1892,53 @@ static enum step_result lm_step(void)
 		return STEP_CONTINUE;
 
 	/*
+	 * 9C/9D -- pushfq and popfq.
+	 *
+	 * The flag word has to be assembled from the individual booleans this
+	 * shim tracks rather than from a saved value: CF/ZF/SF/OF/IF live in
+	 * separate fields and nothing else in long mode ever needs them
+	 * packed, so until now there was no packer and a pushfq had no
+	 * correct answer to give.
+	 *
+	 * Bit 1 is set because the architecture says it always reads as 1,
+	 * and a firmware that checks for that is checking something real.
+	 * PF is not modelled here and reads as 0; a caller that only wants
+	 * to distinguish it from a saved flags word will not be fooled.
+	 *
+	 * OVMF's SevEsIsEnabled() is exactly `pushfq; pop rax; shr $9,ax;
+	 * and $1,eax; ret` -- it reads IF to decide whether SEV-ES is
+	 * active -- so this is on the path that mattered.
+	 */
+	case 0x9C: {                    /* pushfq */
+		uint64_t f = 0x2;
+
+		if (cpu.cf) f |= 0x001;
+		if (cpu.zf) f |= 0x040;
+		if (cpu.sf) f |= 0x080;
+		if (cpu.of) f |= 0x800;
+		if (cpu.iflag) f |= 0x200;
+		LM_R_PRE(R_SP) -= 8;
+		lm_wr(LM_R_PRE(R_SP), f, 8);
+		advance(1);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	case 0x9D: {                    /* popfq */
+		uint64_t f = lm_rd(LM_R_PRE(R_SP), 8);
+
+		LM_R_PRE(R_SP) += 8;
+		cpu.cf = (int)(f & 0x001);
+		cpu.zf = (int)((f >> 6) & 1);
+		cpu.sf = (int)((f >> 7) & 1);
+		cpu.of = (int)((f >> 11) & 1);
+		cpu.iflag = (int)((f >> 9) & 1);
+		advance(1);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	/*
 	 * CF -- iretq.
 	 *
 	 * The return from an interrupt: pop RIP, CS and RFLAGS, and if the
@@ -2347,8 +2393,6 @@ static enum step_result lm_step(void)
 			 */
 			if (g_lm_rep)
 				LM_R(R_CX) = LM_R(R_CX) - 1;
-			if (lm_opsize16) {
-					}
 			LM_R(0) = (LM_R(0) & ~0xFFull) | (v & 0xFF);
 			if (bytes == 2)
 				LM_R(0) = (LM_R(0) & ~0xFFFFull) | (v & 0xFFFF);
@@ -2562,7 +2606,19 @@ static enum step_result lm_step(void)
 	 */
 	case 0xC6: case 0xC7: {
 		int bytes = (op == 0xC6) ? 1 : n;
-		int iplen = (op == 0xC6) ? 1 : 4;
+		/*
+		 * The immediate's width follows the operand size, not opcode
+		 * table habit. `C7 /0` takes an imm16 under a 66 prefix and
+		 * an imm32 otherwise, and never an imm64 even with REX.W --
+		 * there REX.W only sign-extends the imm32.
+		 *
+		 * Hardcoding imm32 here made `66 c7 85 disp32 imm16` consume
+		 * ten bytes instead of eight: the guest then executed the
+		 * last two bytes of its own immediate as an instruction and
+		 * everything after them was decoded at the wrong offset, so
+		 * a perfectly good `call` two bytes later never ran.
+		 */
+		int iplen = (op == 0xC6) ? 1 : (lm_opsize16 ? 2 : 4);
 		int reg, is_reg, len;
 		uint64_t addr, imm, v;
 		uint8_t rmext;
@@ -2575,8 +2631,11 @@ static enum step_result lm_step(void)
 		if (op == 0xC6) {
 			imm = host_byte(pc + 1 + (uint64_t)len);
 		} else {
-			imm = (uint64_t)(int64_t)(int32_t)(uint32_t)
-				lm_rd(pc + 1 + (uint64_t)len, 4);
+			if (iplen == 2)
+				imm = lm_rd(pc + 1 + (uint64_t)len, 2);
+			else
+				imm = (uint64_t)(int64_t)(int32_t)(uint32_t)
+					lm_rd(pc + 1 + (uint64_t)len, 4);
 			if (bytes == 2)
 				imm &= 0xFFFF;
 		}
@@ -2609,7 +2668,16 @@ static enum step_result lm_step(void)
 		 * half. The stack then points somewhere unmapped and the failure
 		 * surfaces much later as a write to a bogus address.
 		 */
-		iplen = (op == 0x83) ? 1 : (op == 0x81 ? 4 : bytes);
+		/*
+		 * 0x80 takes an imm8, 0x83 a sign-extended imm8, and 0x81 an
+		 * immediate the width of the operand -- imm32 normally, but
+		 * imm16 under a 66 prefix. That prefix is the difference
+		 * between `66 81 fb 57 0d` (cmp $0xd57,%bx, five bytes) and
+		 * a nine-byte read that swallows the following `je` and
+		 * dispatches through its displacement bytes.
+		 */
+		iplen = (op == 0x83) ? 1
+			: (op == 0x81) ? (lm_opsize16 ? 2 : 4) : bytes;
 		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, iplen) < 0)
 			return STEP_INVALID;
 		ext = reg;
@@ -5467,6 +5535,22 @@ static int fake_set_cpuid2(struct kvm_cpuid2 *cpuid)
 			break;
 		}
 	}
+	/*
+	 * Store the model this vCPU was actually given.
+	 *
+	 * The CPUID instruction must answer with exactly what the VMM set, not
+	 * with what KVM_GET_SUPPORTED_CPUID advertised and not with zero. Not
+	 * copying here is a shim that logs the model and then executes a
+	 * different one: the guest sees every leaf unsupported, and a
+	 * firmware that cannot identify its CPU takes paths for a machine
+	 * without long mode. It looked exactly like a CPUID that was never
+	 * configured, which sent me looking at the VMM's call site for far
+	 * too long.
+	 */
+	g_cpuid_nent = cpuid->nent < FAKE_CPUID_MAX ? cpuid->nent
+						  : FAKE_CPUID_MAX;
+	memcpy(g_cpuid_entries, cpuid->entries,
+	       g_cpuid_nent * sizeof(g_cpuid_entries[0]));
 	return 0;
 }
 

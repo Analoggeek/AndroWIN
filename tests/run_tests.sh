@@ -366,9 +366,21 @@ fi
 
 if have_runner && [ -f "$GUEST_LM" ]; then
 	out=$(run_guest "$GUEST_LM" 2>/dev/null); rc=$?
-	want="Hello from 64-bit long mode"
+	greeting="Hello from 64-bit long mode"
+	# The guest prints an operand-size self-check before the greeting. It
+	# is there because `66 C7`/`66 81` immediates are sized from a prefix
+	# rather than the opcode, and getting that wrong makes the decoder
+	# resume on the last byte of the immediate -- silently skipping
+	# whatever branch came next instead of failing loudly.
+	verdict=$(printf '%s\n' "$out" | head -n 1)
+	if [ "$verdict" = "long-mode immediates ok" ]; then
+		pass "[$label] M4 operand-size-prefixed immediates decoded correctly"
+	else
+		bad "[$label] M4 operand-size-prefixed immediates (got: $verdict)"
+	fi
+	want=$(printf 'long-mode immediates ok\nHello from 64-bit long mode')
 	if [ "$out" = "$want" ]; then
-		pass "[$label] M4 stdout is exactly '$want'"
+		pass "[$label] M4 stdout is exactly the self-check plus '$greeting'"
 	else
 		bad "[$label] M4 stdout (got: $(printf '%s' "$out" | od -An -c | tr -s ' '))"
 	fi

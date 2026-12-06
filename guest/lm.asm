@@ -80,7 +80,34 @@ lm64:
     mov ss, ax
     mov esp, 0x7C00
 
-    mov esi, msg
+    ; Operand-size-prefixed immediates, before anything else can go wrong.
+    ; A decoder that takes the immediate width from the opcode alone
+    ; mis-sizes `66 C7 45 F8 imm16` and `66 81 7D F8 imm16`, consumes its
+    ; own successor's bytes, and skips the branch that follows. OVMF's
+    ; AmdSev path executes exactly the first of these two bytes before the
+    ; call that decides whether SEV-ES is active.
+    mov ax, 0x1234
+    push rax                            ; scratch slot at -8(%rbp)
+    mov rbp, rsp
+    db 0x66, 0xC7, 0x45, 0xF8
+    dw 0xABCD                           ; movw imm16, -8(%rbp)
+    cmp word [rbp - 8], 0xABCD
+    jne .bad_imm
+    db 0x66, 0x81, 0x7D, 0xF8
+    dw 0xABCD                           ; cmpw imm16, -8(%rbp)
+    jne .bad_imm
+    db 0x81, 0x7D, 0xF8                 ; cmpl imm32, -8(%rbp)
+    dd 0x0000ABCD
+    jne .bad_imm
+    pop rax
+    mov esi, imm_ok
+    jmp .say
+
+.bad_imm:
+    pop rax
+    mov esi, imm_bad
+
+.say:
     mov dx, 0x3F8
 .loop:
     lodsb
@@ -89,9 +116,19 @@ lm64:
     out dx, al
     jmp .loop
 .done:
+    mov esi, msg
+.loop2:
+    lodsb
+    test al, al
+    jz .halt
+    out dx, al
+    jmp .loop2
+.halt:
     hlt
-    jmp .done
+    jmp .halt
 
+imm_ok:  db 'long-mode immediates ok', 10, 0
+imm_bad: db 'long-mode immediates BROKEN', 10, 0
 msg: db 'Hello from 64-bit long mode', 10, 0
 
 ; ------------------------------------------------------------------ GDTs

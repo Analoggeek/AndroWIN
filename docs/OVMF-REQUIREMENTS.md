@@ -475,35 +475,46 @@ Two smaller things fell out of this step:
 
 ### Where real OVMF stops now, and why
 
-The reset vector is fully modelled and observed:
+It runs real DXE code. The reset vector, the long-mode transition, the
+decompression of the DXE volume, `DebugPrint`, the PCI config scan on
+`0xCF8`/`0xCFC` and the SEV-ES probes all execute, and the firmware writes to
+the debug console. What it reaches is an `ASSERT` in `AmdSev.c`, and the run
+then sits in `CpuDeadLoop` at `0xfffcc3b1`.
+
+Getting that far took three decoder bugs, each of which had the same shape:
+the shim sized an instruction from the opcode alone and ignored the `66`
+operand-size prefix.
 
 ```
-bf 66 ea ...            far jump into the flat segment at 0xFFFFF000
-0f 20 c0                mov %cr0,%eax      (32-bit, runs)
-a8 01                   test $1,%al        -> ZF=1, CR0.PE clear
-74 05                   je  +5             -> linear 0xFFFFFFFC
-e9 f1 fe 90             jmp -0x10F         -> into the body
+66 c7 85 ce ee ff ff ff 0f     movw $0xfff, -0x1132(%rbp)   10 bytes, not 8
+66 81 fb 57 0d                 cmpw $0xd57, %bx              5 bytes, not 9
+66 81 7d f8 cd ab              cmpw $0xabcd, -8(%rbp)        5 bytes, not 9
 ```
 
-Both branches land where the opcode says they should. What stops it is that the
-*body* is 64-bit code (`mov %cr0` with a REX prefix, `retfq`, eight-byte loads),
-and `tests/fakekvm.c` has no REX prefix and no 64-bit operand support. Reading
-past the top of RAM at `0x100000000` then returns zeroes, which decode as `add
-[bx+si],al` and run off into nothing.
+The failure is quiet by construction. Over-reading by two bytes puts the guest
+two bytes past the end of the real instruction, which in `66 c7 85 ...` is
+exactly the `ff 0f` that ends its immediate; those two bytes happen to decode as
+`dec (%rdi)` followed by the start of a `call`, so the run continues at a
+plausible offset and skips whatever branch came next. In this case it stepped
+over `call SevEsIsEnabled` entirely, so the SEV-ES check silently never ran and
+the code took the SEV branch on a machine that has no SEV at all. Nothing
+reports a decode problem -- the only symptom is a firmware that reaches an
+assert nobody asked for.
 
-That is a limit of the *test double*, not a gap in the VMM, and the distinction
-matters: the VMM's ROM window, reset state, far-jump handling and identity map
-are all exercised here. What is not is a 64-bit interpreter, which would be a
-second CPU implementation and is not the milestone. Reaching a UEFI shell is
-therefore a real-`/dev/kvm` observation; until this environment has one, step 7
-stays unobserved rather than predicted.
+`9C`/`9D` (`pushfq`/`popfq`) were missing for the same underlying reason: the
+shim keeps CF/ZF/SF/OF/IF in separate fields and had no packer, so
+`SevEsIsEnabled`'s `pushfq; pop rax; shr $9,ax; and $1,eax` had no correct
+answer to give.
 
-The AHCI disk does not change this. OVMF's own AHCI driver
-(`MdeModulePkg/Bus/Ata/AtaAtapiPassThru`) is 64-bit code in the same way the rest
-of DXE is, so the boot manager still cannot be reached here for the reason above
-— the disk is now a device the firmware *would* find, but the interpreter stops
-before the firmware looks. That is why the AHCI acceptance is a 42-check unit
-test against the device's real command path plus the attached-device assertions
-in milestones 12e/12f, and not a "disk appears in the boot manager" screenshot:
-the second claim is not observable in this environment, and saying otherwise
-would be handing off an acceptance criterion as verified.
+`guest/lm_gas.s` now exercises all three encodings and prints
+`long-mode immediates ok` before its greeting, so the M4 test catches a
+regression here instead of leaving it to a firmware run to notice.
+
+The AHCI disk does not change any of this. OVMF's own AHCI driver
+(`MdeModulePkg/Bus/Ata/AtaAtapiPassThru`) is reached only after the boot manager
+runs, which is past the assert; the disk is a device the firmware *would* find.
+That is why the AHCI acceptance is a 42-check unit test against the device's
+real command path plus the attached-device assertions in milestones 12e/12f,
+and not a "disk appears in the boot manager" screenshot: the second claim is
+not observable in this environment, and saying otherwise would be handing off
+an acceptance criterion as verified.
