@@ -107,17 +107,35 @@ void i8042_queue_scancode2(struct i8042_dev *d, uint8_t b0, uint8_t b1)
 	i8042_queue_scancodes(d, two, b1 == 0 ? 1 : 2);
 }
 
-void i8042_queue_type(struct i8042_dev *d, const uint8_t *bytes, int n)
+/*
+ * The make (press) half alone. Separated from i8042_queue_type because a host
+ * keyboard is not a scripted typist: SDL reports a physical press and a
+ * physical release as two independent events, and a key held down for a while
+ * must stay held in the guest for that same while. Emitting make+break
+ * together on the press makes every keypress a tap, which the firmware's key
+ * repeat cannot distinguish from a release.
+ */
+void i8042_queue_make(struct i8042_dev *d, const uint8_t *bytes, int n)
+{
+	if (d == NULL || bytes == NULL || n <= 0 || n > 2)
+		return;
+	i8042_queue_scancodes(d, bytes, n);
+}
+
+/*
+ * The break (release) half: the make sequence with bit 7 set on the final byte,
+ * and the 0xE0 prefix repeated for an extended key. A guest that only ever sees
+ * make codes sees a keyboard with every key held down, and the boot menu's key
+ * repeat then runs away -- which looks like "the arrow moved thirty entries"
+ * rather than a missing break code.
+ */
+void i8042_queue_break(struct i8042_dev *d, const uint8_t *bytes, int n)
 {
 	uint8_t seq[4];
 	int i, m = 0;
 
 	if (d == NULL || bytes == NULL || n <= 0 || n > 2)
 		return;
-	/* make */
-	for (i = 0; i < n; i++)
-		seq[m++] = bytes[i];
-	/* break: same prefix, final byte with bit 7 set */
 	for (i = 0; i < n; i++) {
 		if (i == n - 1)
 			seq[m++] = (uint8_t)(bytes[i] | 0x80);
@@ -125,6 +143,14 @@ void i8042_queue_type(struct i8042_dev *d, const uint8_t *bytes, int n)
 			seq[m++] = bytes[i];
 	}
 	i8042_queue_scancodes(d, seq, m);
+}
+
+void i8042_queue_type(struct i8042_dev *d, const uint8_t *bytes, int n)
+{
+	if (d == NULL || bytes == NULL || n <= 0 || n > 2)
+		return;
+	i8042_queue_make(d, bytes, n);
+	i8042_queue_break(d, bytes, n);
 }
 
 /* ------------------------------------------------- scan code set 1 table */

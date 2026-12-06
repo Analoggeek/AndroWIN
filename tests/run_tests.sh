@@ -1206,6 +1206,7 @@ BOOTIMG=${11:-build/guest/boot.img}
 AHCI_TEST=${21:-build/tests/ahci_test}
 I8042_TEST=${22:-build/tests/i8042_test}
 I8042_GUEST=${23:-build/guest/i8042.bin}
+BOOTMENU_GUEST=${24:-build/guest/bootmenu.bin}
 
 if [ -f "$DEBUGCON_GUEST" ]; then
 	pass "M12 debugcon payload built ($DEBUGCON_GUEST)"
@@ -1298,6 +1299,46 @@ if have_runner && [ -f "$I8042_GUEST" ]; then
 	kbd_case space 39
 else
 	skp "[$label] M13 keyboard payload (build/guest/i8042.bin not built)"
+fi
+
+# A boot menu is navigated, not typed at: several keystrokes in a row, with the
+# arrows arriving as 0xE0-prefixed extended pairs and every press followed by a
+# release. "Down,Down,Return" is the shortest script that exercises all three
+# things at once -- a sequence, an extended key, and the press/release pairing.
+#
+# What this is NOT: there is no UEFI firmware in this environment, so this does
+# not drive a real OVMF menu. It drives the layer underneath -- the controller,
+# IRQ 1, and the guest's own handler -- which is the part that can be wrong
+# independently of the firmware.
+if have_runner && [ -f "$BOOTMENU_GUEST" ]; then
+	menu=$(env LD_PRELOAD="$FAKE" "$BIN" -g "$BOOTMENU_GUEST" \
+		--keys "Down,Down,Return" 2>&1); rc=$?
+	if [ "$rc" -eq 0 ]; then
+		pass "[$label] M13 menu payload completed (Down,Down,Return)"
+	else
+		bad "[$label] M13 menu payload completed (exit $rc)"
+	fi
+	# One byte per make code, prefix and break codes excluded. The
+	# expectation is the three codes a menu would act on, in order.
+	# The trailing newline is its own write, so it lands on its own
+	# dbgport line; the keys are on the line before it.
+	mline=$(printf '%s' "$menu" | sed -n 's/.*dbgport: //p' | grep -v '^$' | tail -1)
+	mhex=$(printf '%s' "$mline" | od -An -tx1 | tr -d ' \n')
+	case "$mhex" in
+	4d50501c)
+		pass "[$label] M13 menu saw Down, Down, Return as 50 50 1c" ;;
+	*)
+		bad "[$label] M13 menu saw Down, Down, Return as 50 50 1c (got $mhex)" ;;
+	esac
+	# A guest that reported the 0xE0 prefix or a break code as a key would
+	# print more than three codes plus the lead-in and the newline.
+	if [ "${#mhex}" -eq 8 ]; then
+		pass "[$label] M13 menu reported no prefixes or break codes as keys"
+	else
+		bad "[$label] M13 menu reported no prefixes or break codes as keys (got $mhex)"
+	fi
+else
+	skp "[$label] M13 menu payload (build/guest/bootmenu.bin not built)"
 fi
 
 if have_runner && [ -f "$DEBUGCON_GUEST" ]; then

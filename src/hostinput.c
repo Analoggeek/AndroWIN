@@ -164,22 +164,106 @@ void vm_hostinput_stop(struct vm *vm)
  * no-SDL2 build has no unused function.
  */
 #ifdef HAVE_SDL2
-static void deliver_named(const char *name)
-{
-	uint8_t sc[2];
-	int n, i;
 
-	n = i8042_scancode_for(name, sc);
-	if (n > 0) {
-		for (i = 0; i < g_hi.nkb; i++)
-			i8042_queue_type(g_hi.kb[i], sc, n);
-	}
+/*
+ * Keys currently held down, keyed by SDL scancode rather than keycode.
+ *
+ * SDL scancodes are physical positions, which is the right identity for
+ * tracking a release: the keycode can change between the press and the
+ * release (a shift state change, a different keyboard layout loaded
+ * mid-run), and a release that no longer matches its press would leave a
+ * break code unsent -- the guest then thinks the key is still down.
+ *
+ * The bit set is what makes a lost KEYUP recoverable: if the release never
+ * arrives, the next press of the same key would otherwise emit a second make
+ * with no break in between, and the firmware's key repeat sees a stuck key.
+ */
+struct held_key {
+	SDL_Scancode scancode;
+	uint8_t bytes[2];
+	int n;
+	int down;
+};
+
+#define MAX_HELD_KEYS 32
+static struct held_key g_held[MAX_HELD_KEYS];
+
+static struct held_key *held_find(SDL_Scancode sc)
+{
+	int i;
+
+	for (i = 0; i < MAX_HELD_KEYS; i++)
+		if (g_held[i].down && g_held[i].scancode == sc)
+			return &g_held[i];
+	return NULL;
+}
+
+static struct held_key *held_alloc(SDL_Scancode sc)
+{
+	int i;
+
+	for (i = 0; i < MAX_HELD_KEYS; i++)
+		if (!g_held[i].down) {
+			g_held[i].scancode = sc;
+			g_held[i].down = 1;
+			return &g_held[i];
+		}
+	return NULL;
+}
+
+/* A press: make codes only, so the key stays down in the guest until KEYUP. */
+static void deliver_press(const char *name, SDL_Scancode sc)
+{
+	uint8_t sc_bytes[2];
+	int n, i;
+	struct held_key *h;
+
+	n = i8042_scancode_for(name, sc_bytes);
+	if (n <= 0)
+		return;
 	/*
-	 * The virtio keyboard takes characters, not key names. Only the
-	 * printable ones can be forwarded; an arrow key has no virtio
-	 * equivalent in this device's single-character feed, and pretending
-	 * otherwise would type a stray letter into a guest.
+	 * A release we never saw leaves the slot occupied. Re-pressing the same
+	 * physical key means the guest believes it is already down, so send the
+	 * break first to resynchronise rather than emitting two makes.
 	 */
+	h = held_find(sc);
+	if (h != NULL) {
+		for (i = 0; i < g_hi.nkb; i++)
+			i8042_queue_break(g_hi.kb[i], h->bytes, h->n);
+		h->down = 0;
+	}
+	h = held_alloc(sc);
+	if (h != NULL) {
+		h->bytes[0] = sc_bytes[0];
+		h->bytes[1] = n > 1 ? sc_bytes[1] : 0;
+		h->n = n;
+	}
+	for (i = 0; i < g_hi.nkb; i++)
+		i8042_queue_make(g_hi.kb[i], sc_bytes, n);
+}
+
+/* A release: break codes only. */
+static void deliver_release(SDL_Scancode sc)
+{
+	struct held_key *h = held_find(sc);
+	int i;
+
+	if (h == NULL)
+		return;
+	for (i = 0; i < g_hi.nkb; i++)
+		i8042_queue_break(g_hi.kb[i], h->bytes, h->n);
+	h->down = 0;
+}
+
+/*
+ * The virtio keyboard takes characters, not key names, and only has somewhere
+ * to put a printable one. Called on the press only: it feeds a character into
+ * the guest's input queue, which has no notion of a held key.
+ */
+static void deliver_virtio(const char *name)
+{
+	int i;
+
 	if (name[1] == '\0') {
 		char c = name[0];
 
@@ -187,9 +271,7 @@ static void deliver_named(const char *name)
 			(void)virtio_input_feed(g_hi.virt[i], c);
 	}
 }
-#endif /* HAVE_SDL2 */
 
-#ifdef HAVE_SDL2
 static void ensure_window(void)
 {
 	if (g_hi.window_open || !g_hi.want_window)
@@ -244,31 +326,44 @@ void vm_hostinput_pump(struct vm *vm)
 			return;
 		case SDL_KEYDOWN: {
 			const char *name;
+			char one[2];
 
 			/*
 			 * Only the initial press. SDL sends repeats while a key
 			 * is held, and forwarding those makes the boot menu
 			 * scroll at the host key-repeat rate rather than one
-			 * entry per press.
+			 * entry per press. The guest's own key repeat takes
+			 * over from the make code we send below -- which is
+			 * the whole reason the break code on KEYUP matters.
 			 */
 			if (ev.key.repeat)
 				break;
 			name = name_for_sym(ev.key.keysym.sym);
-			if (name != NULL) {
-				deliver_named(name);
-				break;
+			if (name == NULL) {
+				/* A printable key: build a one-character name so
+				 * the same table lookup handles it. */
+				if (ev.key.keysym.sym >= 0x20 &&
+				    ev.key.keysym.sym < 0x7F) {
+					one[0] = (char)ev.key.keysym.sym;
+					one[1] = '\0';
+					name = one;
+				} else {
+					break;
+				}
 			}
-			/* A printable key: build a one-character name so the
-			 * same table lookup handles it. */
-			if (ev.key.keysym.sym >= 0x20 && ev.key.keysym.sym < 0x7F) {
-				char one[2];
-
-				one[0] = (char)ev.key.keysym.sym;
-				one[1] = '\0';
-				deliver_named(one);
-			}
+			deliver_press(name, ev.key.keysym.scancode);
+			deliver_virtio(name);
 			break;
 		}
+		case SDL_KEYUP:
+			/*
+			 * The break code. Without this the guest's firmware
+			 * sees a key that never comes up: the boot menu's key
+			 * repeat runs away and every subsequent arrow press
+			 * is treated as a repeat of the first.
+			 */
+			deliver_release(ev.key.keysym.scancode);
+			break;
 		default:
 			break;
 		}

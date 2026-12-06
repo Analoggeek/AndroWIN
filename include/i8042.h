@@ -156,8 +156,21 @@ void i8042_queue_scancode2(struct i8042_dev *d, uint8_t b0, uint8_t b1);
  * A guest that only ever sees make codes sees a keyboard with every key held
  * down. The boot menu's key repeat then runs away, which looks like "the arrow
  * key moved thirty entries" rather than a missing break code.
+ *
+ * This is the scripted typist's primitive: one call is one tap. Host input does
+ * NOT use it -- SDL reports the press and the release as separate events, so
+ * it uses i8042_queue_make on keydown and i8042_queue_break on keyup.
  */
 void i8042_queue_type(struct i8042_dev *d, const uint8_t *bytes, int n);
+
+/* The make (press) half alone: the bytes as given. */
+void i8042_queue_make(struct i8042_dev *d, const uint8_t *bytes, int n);
+
+/*
+ * The break (release) half alone: bit 7 set on the final byte, the 0xE0 prefix
+ * repeated for an extended key.
+ */
+void i8042_queue_break(struct i8042_dev *d, const uint8_t *bytes, int n);
 
 /*
  * Arm the scripted typist. Characters are typed one per call to

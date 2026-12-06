@@ -808,20 +808,51 @@ static int decode_mem_operand(uint32_t pc, uint32_t *addr, int *reg,
 			}
 			return 0;
 		}
-		if (rm != 5)
+		/*
+		 * 16-bit addressing with mod=00 has one absolute form and it is
+		 * rm=6, not rm=5: `mov [0x7df6], imm8` assembles to C6 06 F6 7D.
+		 * rm=5 is [di], a base register with no displacement. Rejecting
+		 * rm != 5 here meant the direct-address form -- the one a 16-bit
+		 * assembly programmer reaches for first -- was reported as an
+		 * unsupported opcode.
+		 *
+		 * `len` is the count from the ModRM byte to the end of the
+		 * operand, so the direct form (ModRM + disp16) is 3, not 6. Six
+		 * is the 32-bit disp32 form's length and silently swallowed the
+		 * two bytes of the immediate after it.
+		 */
+		if (rm == 6) {
+			*addr = host_rd16(g_region_gpa + pos);
+			*len = 4;       /* opcode + ModRM + disp16 */
+			return 0;
+		}
+		if (rm > 3)
 			return -1;
-		*addr = host_rd16(g_region_gpa + pos);
-		*len = 6;
+		*addr = (uint32_t)gpr_get16(rm);
+		*len = 2;               /* opcode + ModRM */
 		return 0;
 	}
 	if (mod == 1) {
-		*addr = (uint32_t)cpu.gpr[rm] +
+		*addr = (cpu.pm ? (uint32_t)cpu.gpr[rm]
+			       : (uint32_t)gpr_get16(rm)) +
 			(uint32_t)(int32_t)(int8_t)mem_rd(pos);
-		*len = 3;
+		*len = 3;               /* opcode + ModRM + disp8 */
 		return 0;
 	}
-	*addr = (uint32_t)cpu.gpr[rm] + host_rd32(g_region_gpa + pos);
-	*len = 6;
+	/*
+	 * mod=2 is a displacement, and its width follows the *addressing* size,
+	 * not the operand size: disp16 in real mode, disp32 in 32-bit
+	 * protected mode. Using disp16 unconditionally consumed two bytes too
+	 * few in protected mode, which is a decoder that reads the next
+	 * instruction halfway through this one.
+	 */
+	if (cpu.pm) {
+		*addr = (uint32_t)cpu.gpr[rm] + host_rd32(g_region_gpa + pos);
+		*len = 6;       /* opcode + ModRM + disp32 */
+		return 0;
+	}
+	*addr = (uint32_t)gpr_get16(rm) + host_rd16(g_region_gpa + pos);
+	*len = 4;               /* opcode + ModRM + disp16 */
 	return 0;
 }
 
@@ -3461,11 +3492,33 @@ static enum step_result step(void)
 			 * forms we do not model. */
 			return STEP_INVALID;
 		}
+		/*
+		 * C6 /0 and C7 /0 with a memory operand are ordinary stores, and a
+		 * real CPU has no trouble with them in real mode. Both were missing
+		 * here: the register form was implemented and the memory form fell
+		 * through to the default and was reported as an unsupported opcode,
+		 * which reads as a decoder gap on the guest's side when it is on
+		 * ours. The shared switch below already implements both, so route
+		 * them there rather than duplicating the operand decode.
+		 */
+		case 0xC6: { /* mov r/m8, imm8 */
+			uint8_t modrm = mem_rd((uint32_t)(at() + 1));
+
+			if ((modrm & 0xC0) != 0xC0 || ((modrm >> 3) & 7) != 0)
+				goto shared;
+			cpu.gpr[modrm & 7] =
+				(cpu.gpr[modrm & 7] & 0xFFFFFF00u) |
+				mem_rd((uint32_t)(at() + 2));
+			advance(3);
+			return STEP_CONTINUE;
+		}
 		case 0xC7: { /* mov r/m16/32, imm16/32 (register form) */
 			uint8_t modrm = mem_rd((uint32_t)(at() + 1));
 			int reg = modrm & 7;
 
-			if ((modrm & 0xC0) != 0xC0 || ((modrm >> 3) & 7) != 0)
+			if ((modrm & 0xC0) != 0xC0)
+				goto shared;   /* memory form: shared switch */
+			if (((modrm >> 3) & 7) != 0)
 				return STEP_INVALID;
 			if (g_opsize16) {
 				gpr_set16(reg, imm16_at((uint32_t)(at() + 2)));
@@ -3516,6 +3569,39 @@ static enum step_result step(void)
 shared:
 	/* ---------------- 32-bit protected mode ---------------- */
 	switch (op) {
+	/*
+	 * FE -- group 4: inc/dec on a byte operand. Missing entirely, so
+	 * `incb count` was an unsupported opcode; FF (group 5, below) covers
+	 * the 16/32-bit width but not this one. Only /0 and /1 are defined.
+	 */
+	case 0xFE: {
+		uint8_t modrm = mem_rd((uint32_t)(at() + 1));
+		int ext = (modrm >> 3) & 7;
+
+		if (ext > 1)
+			return STEP_INVALID;
+		if ((modrm & 0xC0) == 0xC0) {
+			uint8_t v = (uint8_t)cpu.gpr[modrm & 7];
+
+			v = (uint8_t)(ext == 0 ? v + 1 : v - 1);
+			cpu.gpr[modrm & 7] = (cpu.gpr[modrm & 7] & 0xFFFFFF00u) | v;
+			advance(2);
+			return STEP_CONTINUE;
+		} else {
+			uint32_t addr, v;
+			int reg, len;
+
+			if (decode_mem_operand(at(), &addr, &reg, &len) < 0)
+				return STEP_INVALID;
+			if (!in_ram(addr, 1))
+				return STEP_INVALID;
+			v = mem_rd(addr);
+			v = (uint8_t)(ext == 0 ? v + 1 : v - 1);
+			host_wr8(addr, (uint8_t)v);
+			advance(len);
+			return STEP_CONTINUE;
+		}
+	}
 	case 0xFA: /* cli */
 		advance(1);
 		return STEP_CONTINUE;

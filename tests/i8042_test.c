@@ -95,6 +95,78 @@ static void test_type_produces_make_and_break(void)
 	check(rd(&d, I8042_DATA_PORT) == 0xC8, "Up break code C8");
 }
 
+/*
+ * Host input splits a keystroke: SDL_KEYDOWN queues the make, SDL_KEYUP queues
+ * the break, and how long the key is held in the guest is however long the host
+ * held it. This is the path a person at a real keyboard takes, and it is not
+ * the same as i8042_queue_type -- so it gets its own check rather than being
+ * assumed to follow from the typist's.
+ */
+static void test_make_and_break_are_separable(void)
+{
+	struct i8042_dev d;
+	uint8_t down[2] = { 0xE0, 0x50 };
+	uint8_t r[1] = { 0x1C };
+
+	i8042_init(&d);
+
+	/* A press alone leaves the key down: make only, no break yet. */
+	i8042_queue_make(&d, down, 2);
+	check(rd(&d, I8042_DATA_PORT) == 0xE0, "make: Down prefix E0");
+	check(rd(&d, I8042_DATA_PORT) == 0x50, "make: Down code 50");
+	check((rd(&d, I8042_STATUS_PORT) & I8042_ST_OBF) == 0,
+	      "make alone leaves nothing queued -- no break invented");
+
+	/* The release arrives later, as its own event. */
+	i8042_queue_break(&d, down, 2);
+	check(rd(&d, I8042_DATA_PORT) == 0xE0, "break: Down prefix E0");
+	check(rd(&d, I8042_DATA_PORT) == 0xD0, "break: Down code D0 (bit 7)");
+
+	/* The one-byte case: Return 0x1C / 0x9C. */
+	i8042_queue_make(&d, r, 1);
+	check(rd(&d, I8042_DATA_PORT) == 0x1C, "make: Return 1C");
+	i8042_queue_break(&d, r, 1);
+	check(rd(&d, I8042_DATA_PORT) == 0x9C, "break: Return 9C");
+
+	/*
+	 * A break with nothing down is harmless, which matters because a KEYUP
+	 * can arrive for a key whose press was dropped by a full queue or was
+	 * pressed before the window opened.
+	 */
+	i8042_queue_break(&d, r, 1);
+	check(rd(&d, I8042_DATA_PORT) == 0x9C,
+	      "stray break is still well formed, not a crash");
+
+	/*
+	 * Both halves ask for IRQ 1, but the command byte gates it: a key
+	 * pressed while the guest has the keyboard interrupt disabled stays in
+	 * the buffer and raises nothing. That is not an accident of the queue --
+	 * the guest has said it does not want an interrupt yet, and raising one
+	 * before it has an IDT gate for vector 0x21 is a spurious interrupt it
+	 * cannot attribute.
+	 */
+	i8042_init(&d);
+	check(i8042_irq_pending_flag(&d) == 0,
+	      "interrupt disabled: a pending byte raises no line");
+	i8042_queue_make(&d, r, 1);
+
+	/*
+	 * Enable it the way the guest does: write the config byte with bit 0
+	 * set over the controller command port, not by poking the struct.
+	 */
+	i8042_init(&d);
+	wr(&d, I8042_STATUS_PORT, 0x60);
+	wr(&d, I8042_DATA_PORT, 0x01);
+	check(i8042_irq_enabled(&d) == 1, "config byte 0x01 enables the interrupt");
+	i8042_queue_make(&d, r, 1);
+	check(i8042_irq_pending_flag(&d) == 1,
+	      "interrupt enabled: the make requests IRQ 1");
+	i8042_irq_clear_flag(&d);
+	i8042_queue_break(&d, r, 1);
+	check(i8042_irq_pending_flag(&d) == 1,
+	      "interrupt enabled: the break requests IRQ 1 too");
+}
+
 /* --- the command byte round trip -------------------------------------- */
 static void test_command_byte_roundtrip(void)
 {
@@ -280,6 +352,7 @@ int main(void)
 {
 	test_status_is_not_data();
 	test_type_produces_make_and_break();
+	test_make_and_break_are_separable();
 	test_command_byte_roundtrip();
 	test_self_test();
 	test_irq_pending();

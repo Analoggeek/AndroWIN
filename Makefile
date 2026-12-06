@@ -114,6 +114,10 @@ $(foreach g,$(GUESTS),$(eval $(call GUEST_RULE,$(g))))
 GUEST_DEBUGCON := $(BUILD)/guest/debugcon.bin
 GUEST_I8042    := $(BUILD)/guest/i8042.bin
 
+# M13 step 2: a guest that navigates a menu by keyboard rather than reporting
+# one key. Same no-NASM-twin reasoning as debugcon.bin -- a test payload.
+GUEST_BOOTMENU := $(BUILD)/guest/bootmenu.bin
+
 # M12 step 5 payload: scan PCI config space the way firmware does.
 GUEST_PCISCAN := $(BUILD)/guest/pciscan.bin
 
@@ -186,6 +190,14 @@ else
 		-o $@ $(BUILD)/guest/i8042.o
 	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
 endif
+
+# The menu-navigation payload: a sequence of keystrokes, arrows included.
+$(GUEST_BOOTMENU): guest/bootmenu_gas.s
+	@mkdir -p $(BUILD)/guest
+	as --32 -o $(BUILD)/guest/bootmenu.o guest/bootmenu_gas.s
+	ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary \
+		-o $@ $(BUILD)/guest/bootmenu.o
+	@echo "  AS      $@ ($$(wc -c < $@) bytes)"
 
 $(GUEST_DEBUGCON): guest/debugcon_gas.s
 	@mkdir -p $(BUILD)/guest
@@ -360,13 +372,13 @@ test: $(TARGET) $(GUEST_BIN) $(GUEST_PM) $(GUEST_IDT) $(GUEST_CRASH) \
       $(GUEST_LM) $(GUEST_E820) $(GUEST_BOOT) $(FAKEKVM_SO) $(LINUXBOOT_TEST) \
       $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
       $(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
-      $(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042)
+      $(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042) $(GUEST_BOOTMENU)
 	@sh tests/run_tests.sh $(TARGET) $(GUEST_BIN) $(FAKEKVM_SO) $(GUEST_PM) \
 		$(GUEST_IDT) $(GUEST_CRASH) $(GUEST_LM) $(GUEST_E820) \
 		$(GUEST_BOOT) $(BOOT_MBR) $(GUEST_S16) $(LINUXBOOT_TEST) \
 		$(INITRAMFS) $(GUEST_DEBUGCON) $(DEBUGCON_TEST) $(GUEST_FWRESET) \
 		$(FWCFG_TEST) $(GUEST_FWCFG) $(KVM_ORDER_TEST) $(GUEST_PCISCAN) \
-		$(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042)
+		$(AHCI_TEST) $(I8042_TEST) $(GUEST_I8042) $(GUEST_BOOTMENU)
 
 # The Linux boot-protocol checks on their own: seconds, no KVM, no kernel.
 linuxboot-test: $(LINUXBOOT_TEST)
