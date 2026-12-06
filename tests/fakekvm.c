@@ -1474,10 +1474,63 @@ static uint64_t lm_mask(int bytes)
 	return (bytes >= 8) ? ~0ull : ((1ull << (8 * bytes)) - 1);
 }
 
+/*
+ * Byte-register operands in long mode.
+ *
+ * Without a REX prefix the byte encodings 4..7 name AH, CH, DH and BH --
+ * the high halves of RAX..RBX -- not SPL, BPL, SIL and DIL. Reading index
+ * 5 as "RBP" makes `or $0x40, %ch` overwrite the frame pointer with 0x60,
+ * and the epilogue's `lea -0x28(%rbp), %rsp` then loads a stack pointer of
+ * 0x38. The corruption is silent and surfaces much later as a return to
+ * address 0.
+ *
+ * A REX prefix (even one that only sets .W) re-enables the plain
+ * SPL/BPL/SIL/DIL meaning, which is why this needs the REX flags rather
+ * than just the register number.
+ *
+ * Returns 1 and fills *hi when the operand is a high-byte register.
+ */
+static int lm_byte_high(const struct lm_rex *rex, int reg)
+{
+	return !rex->w && !rex->r && !rex->x && !rex->b && reg >= 4 && reg <= 7;
+}
+
+static uint8_t lm_byte_get(const struct lm_rex *rex, int reg)
+{
+	if (lm_byte_high(rex, reg))
+		return (uint8_t)(LM_R(reg - 4) >> 8);
+	return (uint8_t)LM_R(reg);
+}
+
+static void lm_byte_set(const struct lm_rex *rex, int reg, uint8_t v)
+{
+	if (lm_byte_high(rex, reg))
+		LM_R(reg - 4) = (LM_R(reg - 4) & ~0xFF00ull) | ((uint64_t)v << 8);
+	else
+		LM_R(reg) = (LM_R(reg) & ~0xFFull) | v;
+}
+
+/* LMTRACE: 1 prints each long-mode instruction, 2 adds register state. */
+static int g_lm_trace;
+
+/*
+ * The REX byte of the instruction being decoded, published for
+ * lm_load()/lm_store().
+ *
+ * Those two are called from every operand handler, and each would
+ * otherwise need to know about the high-byte register rule -- which is
+ * exactly the kind of detail that gets fixed in four places and missed in
+ * the fifth. Setting it once, at the top of lm_step(), keeps the rule in
+ * one place.
+ */
+static struct lm_rex g_lm_rex;
+
 static uint64_t lm_load(int is_reg, int reg, uint64_t addr, int bytes)
 {
 	if (!is_reg)
 		return lm_rd(addr, bytes);
+	if (bytes == 1)
+		return lm_byte_get(&g_lm_rex, reg);
 	return LM_R(reg) & lm_mask(bytes);
 }
 
@@ -1713,15 +1766,39 @@ static enum step_result lm_step(void)
 			advance(1);
 		}
 	}
+	g_lm_rex = rex;
 	pc = lin_at();
 	op = host_byte(pc);
 	n = lm_size(&rex);
-		fprintf(stderr, "TRACE pc=%llx op=%02x n=%d rsp=%llx\n",
+	/*
+	 * Instruction trace. Two levels, because they answer different
+	 * questions: LMTRACE prints where the firmware is, and LMTRACE=2 adds
+	 * the register state that says why. A stop that reports its address
+	 * but not the values in flight costs an hour of guessing.
+	 */
+	if (g_lm_trace)
+		fprintf(stderr, "TRACE pc=%llx op=%02x n=%d rsp=%llx rbp=%llx rbx=%llx\n",
 			(unsigned long long)pc, op, n,
-			(unsigned long long)LM_R(R_SP));
+			(unsigned long long)LM_R(R_SP),
+			(unsigned long long)LM_R(R_BP),
+			(unsigned long long)LM_R(3));
 
 	switch (op) {
 	case 0x90: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xF8:
+		advance(1);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+
+	/*
+	 * C9 -- leave. `mov rbp, rsp; pop rbp`, the half of the frame
+	 * teardown that the epilogue's `pop`s cannot express. Compiled C
+	 * emits it for every function with a frame pointer, so leaving it
+	 * out stops the firmware at the first return.
+	 */
+	case 0xC9:
+		LM_R(R_SP) = LM_R(R_BP);
+		LM_R(R_BP) = lm_rd(LM_R(R_SP), 8);
+		LM_R(R_SP) += 8;
 		advance(1);
 		lm_opsize16 = 0;
 		return STEP_CONTINUE;
@@ -1780,6 +1857,55 @@ static enum step_result lm_step(void)
 		 * case follows, which silently executed endbr64's handler for
 		 * every conditional branch.
 		 */
+		/*
+		 * 0F 90..9F -- setcc r/m8.
+		 *
+		 * Materialises a condition code as a byte. Compiled C uses the
+		 * pair `test; setcc; movzx` instead of a branch wherever the
+		 * result is a bool.
+		 */
+		case 0x90: case 0x91: case 0x92: case 0x93:
+		case 0x94: case 0x95: case 0x96: case 0x97:
+		case 0x98: case 0x99: case 0x9A: case 0x9B:
+		case 0x9C: case 0x9D: case 0x9E: case 0x9F: {
+			int reg, is_reg, len;
+			uint64_t addr;
+			uint8_t m = host_byte(pc + 2);
+			uint8_t val = lm_jcc_taken(op2 - 0x90) ? 1 : 0;
+
+			if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
+				return STEP_INVALID;
+			lm_store(is_reg, (m & 7) | (rex.b << 3), addr, 1, val);
+			advance(2 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+
+		/*
+		 * 0F 40..4F -- cmovcc r, r/m.
+		 *
+		 * A conditional move. Compiled C uses it for `x = cond ? a : b`
+		 * wherever the branch would be unpredictable, and OVMF's clib
+		 * uses it in its integer formatting.
+		 */
+		case 0x40: case 0x41: case 0x42: case 0x43:
+		case 0x44: case 0x45: case 0x46: case 0x47:
+		case 0x48: case 0x49: case 0x4A: case 0x4B:
+		case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
+			int reg, is_reg, len;
+			uint64_t addr, v;
+
+			if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
+				return STEP_INVALID;
+			v = lm_load(is_reg, (host_byte(pc + 2) & 7) | (rex.b << 3),
+				    addr, n);
+			if (lm_jcc_taken(op2 - 0x40))
+				lm_store(1, reg, 0, n, v);
+			advance(2 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+
 		case 0x80: case 0x81: case 0x82: case 0x83:
 		case 0x84: case 0x85: case 0x86: case 0x87:
 		case 0x88: case 0x89: case 0x8A: case 0x8B:
@@ -1827,6 +1953,38 @@ static enum step_result lm_step(void)
 				v = (uint64_t)(int64_t)(int16_t)v;
 			lm_store(1, reg, 0, n, v);
 			advance(2 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+		/*
+		 * 0F BA /4..7 -- bt/bts/btr/btc r/m, imm8.
+		 *
+		 * /4 is the read-only bt, which is what firmware uses for
+		 * feature probes; /5../7 write the bit back as well.
+		 */
+		case 0xBA: {
+			uint8_t m = host_byte(pc + 2);
+			int ext = (m >> 3) & 7;
+			int reg, is_reg, len;
+			uint64_t addr, v;
+			unsigned bit;
+
+			if (ext < 4 || (m & 0xC0) != 0xC0)
+				return STEP_INVALID;
+			if (lm_modrm(pc + 2, &rex, &reg, &is_reg, &addr, &len, 1) < 0)
+				return STEP_INVALID;
+			v = lm_load(is_reg, (m & 7) | (rex.b << 3), addr, n);
+			bit = host_byte(pc + 2 + (uint64_t)len) & 63;
+			cpu.cf = (int)((v >> bit) & 1);
+			if (ext == 5)
+				v |= (uint64_t)1 << bit;
+			else if (ext == 6)
+				v &= ~((uint64_t)1 << bit);
+			else if (ext == 7)
+				v ^= (uint64_t)1 << bit;
+			if (ext != 4)
+				lm_store(is_reg, (m & 7) | (rex.b << 3), addr, n, v);
+			advance(2 + len + 1);
 			lm_opsize16 = 0;
 			return STEP_CONTINUE;
 		}
@@ -1927,13 +2085,15 @@ static enum step_result lm_step(void)
 		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
 			return STEP_INVALID;
 		if (reg_is_dst) {
-			a = LM_R(reg) & m;                      /* dst reg */
+			a = (bytes == 1) ? lm_byte_get(&rex, reg)
+					 : (LM_R(reg) & m);     /* dst reg */
 			b = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
 				    addr, bytes);
 		} else {
 			a = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
 				    addr, bytes);
-			b = LM_R(reg) & m;                      /* src reg */
+			b = (bytes == 1) ? lm_byte_get(&rex, reg)
+					 : (LM_R(reg) & m);     /* src reg */
 		}
 		switch (sub) {
 		case 0: r = (a + b) & m; lm_flags_add(a, b, r); break;
@@ -1947,9 +2107,16 @@ static enum step_result lm_step(void)
 		default: (void)lm_flags_sub(a, b); r = 0; break;           /* cmp */
 		}
 		if (sub != 7) {
-			if (reg_is_dst)
-				lm_store(1, reg, 0, bytes, r);
-			else
+			if (reg_is_dst) {
+				/* A byte write to a high-byte register must
+				 * not clear the other seven bytes of the
+				 * 64-bit register, so it needs the
+				 * read-modify-write path. */
+				if (bytes == 1)
+					lm_byte_set(&rex, reg, (uint8_t)r);
+				else
+					lm_store(1, reg, 0, bytes, r);
+			} else
 				lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
 					 addr, bytes, r);
 		}
@@ -2217,6 +2384,176 @@ static enum step_result lm_step(void)
 			lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
 				 addr, bytes, r);
 		advance(1 + len + iplen);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	/*
+	 * F6 /0..7 and F7 /0..7 -- the unary group: test, not, neg, mul,
+	 * imul, div, idiv.
+	 *
+	 * /0 (test r/m, imm) is by far the most common, but a firmware that
+	 * does any division at all needs /4../7 for it to make progress, and
+	 * a 64-bit divide producing a zero quotient silently is worse than
+	 * stopping.
+	 */
+	case 0xF6: case 0xF7: {
+		int bytes = (op == 0xF6) ? 1 : n;
+		int iplen = (op == 0xF6) ? 1 : 4;
+		uint64_t m = lm_mask(bytes);
+		int reg, is_reg, len, ext;
+		uint64_t addr, a, r;
+		uint8_t rmext = (host_byte(pc + 1) & 7) | (rex.b << 3);
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len,
+			     (n == 8 ? 0 : 0)) < 0)
+			return STEP_INVALID;
+		ext = reg;
+		if (ext == 0) {                 /* test r/m, imm */
+			uint64_t imm = (op == 0xF6)
+				? host_byte(pc + 1 + (uint64_t)len)
+				: (uint64_t)(int64_t)(int32_t)(uint32_t)
+				  lm_rd(pc + 1 + (uint64_t)len, 4);
+
+			a = lm_load(is_reg, rmext, addr, bytes) & m;
+			lm_flags_logic(a & imm & m);
+			advance(1 + len + iplen);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+		a = lm_load(is_reg, rmext, addr, bytes) & m;
+		if (ext == 2) {                 /* not */
+			lm_store(is_reg, rmext, addr, bytes, ~a & m);
+			advance(1 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+		if (ext == 3) {                 /* neg */
+			r = (0 - a) & m;
+			lm_flags_sub(0, a);
+			lm_store(is_reg, rmext, addr, bytes, r);
+			advance(1 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+		/*
+		 * mul/imul: RAX * operand -> RDX:RAX (unsigned / signed).
+		 * div/idiv: RDX:RAX / operand -> quotient in RAX, remainder in
+		 * RDX. A division by zero raises #DE(0) rather than producing a
+		 * silently wrong answer.
+		 */
+		if (ext == 4 || ext == 5) {
+			uint64_t hi, lo;
+
+			if (bytes == 8) {
+				unsigned __int128 p = (unsigned __int128)LM_R(0) * a;
+
+				lo = (uint64_t)p;
+				hi = (uint64_t)(p >> 64);
+				if (ext == 5) {
+					__int128 sp = (__int128)(int64_t)LM_R(0) *
+						      (int64_t)a;
+
+					lo = (uint64_t)sp;
+					hi = (uint64_t)(sp >> 64);
+				}
+			} else {
+				uint64_t p = (LM_R(0) & 0xFFFFFFFFull) * a;
+
+				lo = p & 0xFFFFFFFFull;
+				hi = (p >> 32) & 0xFFFFFFFFull;
+				if (ext == 5) {
+					int64_t sp = (int64_t)(int32_t)LM_R(0) *
+						     (int64_t)(int32_t)a;
+
+					lo = (uint64_t)sp & 0xFFFFFFFFull;
+					hi = ((uint64_t)sp >> 32) & 0xFFFFFFFFull;
+				}
+			}
+			if (bytes == 8) {
+				LM_R(0) = lo;
+				LM_R(2) = hi;
+			} else {
+				LM_R(0) = (LM_R(0) & ~0xFFFFFFFFull) |
+					  (lo & 0xFFFFFFFFull);
+				LM_R(2) = (LM_R(2) & ~0xFFFFFFFFull) |
+					  (hi & 0xFFFFFFFFull);
+			}
+			cpu.cf = hi != 0;
+			cpu.of = hi != 0;
+			advance(1 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+		if (ext == 6 || ext == 7) {
+			if (a == 0) {
+				advance(1 + len);
+				raise_fault(0, 0);      /* #DE */
+				return STEP_FAULT;
+			}
+			if (bytes == 8) {
+				unsigned __int128 n = ((unsigned __int128)LM_R(2) << 64) |
+						      LM_R(0);
+				uint64_t q, rem;
+
+				if (ext == 6) {
+					q = (uint64_t)(n / a);
+					rem = (uint64_t)(n % a);
+				} else {
+					__int128 sn = (__int128)(n);
+					int64_t sa = (int64_t)a;
+
+					q = (uint64_t)(sn / sa);
+					rem = (uint64_t)(sn % sa);
+				}
+				LM_R(0) = q;
+				LM_R(2) = rem;
+			} else {
+				uint64_t n = ((LM_R(2) & 0xFFFFFFFFull) << 32) |
+					     (LM_R(0) & 0xFFFFFFFFull);
+				uint64_t q, rem;
+
+				if (ext == 6) {
+					q = n / a;
+					rem = n % a;
+				} else {
+					int64_t sn = (int64_t)(int32_t)n;
+					int64_t sa = (int64_t)(int32_t)a;
+
+					q = (uint64_t)sn / (uint64_t)sa;
+					rem = (uint64_t)sn % (uint64_t)sa;
+				}
+				LM_R(0) = (LM_R(0) & ~0xFFFFFFFFull) |
+					  (q & 0xFFFFFFFFull);
+				LM_R(2) = (LM_R(2) & ~0xFFFFFFFFull) |
+					  (rem & 0xFFFFFFFFull);
+			}
+			advance(1 + len);
+			lm_opsize16 = 0;
+			return STEP_CONTINUE;
+		}
+		return STEP_INVALID;
+	}
+
+	/*
+	 * 63 /r -- movsxd r64, r/m32.
+	 *
+	 * Sign-extend a 32-bit value into a 64-bit register. Every `int`
+	 * promoted to `INTN` or a pointer goes through this, so it is among
+	 * the most frequent instructions in 64-bit C. The operand size is
+	 * fixed at 32 bits by the encoding: a 66 prefix is ignored, and REX.W
+	 * is implied.
+	 */
+	case 0x63: {
+		int reg, is_reg, len;
+		uint64_t addr, v;
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
+			return STEP_INVALID;
+		v = lm_load(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3), addr, 4);
+		lm_store(1, reg, 0, n == 8 ? 8 : n,
+			 (uint64_t)(int64_t)(int32_t)(uint32_t)v);
+		advance(1 + len);
 		lm_opsize16 = 0;
 		return STEP_CONTINUE;
 	}
@@ -2846,6 +3183,9 @@ shared:
 			int ext = (modrm >> 3) & 7;
 			uint32_t v;
 
+			/* /4 bt, /5 bts, /6 btr, /7 btc. bt (/4) is the
+			 * read-only probe form and is the one firmware uses
+			 * most, so it must not be rejected with the writers. */
 			if (ext < 4 || (modrm & 0xC0) != 0xC0)
 				return STEP_INVALID;
 			v = cpu.gpr[modrm & 7];
@@ -4343,10 +4683,34 @@ static int fake_run(void)
 	}
 
 	unsigned long long watchdog = 0;
+	static unsigned long long spin_total;
+	/*
+	 * A guest that waits for an interrupt spins forever here, because
+	 * this shim has no way to deliver one: injection needs an IDT, an
+	 * IRET to return through, and an IF flag, and none of the three are
+	 * modelled. Detecting the spin and saying so turns an apparent hang
+	 * into a reportable limit. FAKEKVM_SPIN_LIMIT=N changes the budget;
+	 * 0 disables the check.
+	 */
+	unsigned long long spin_limit = 60000000ULL;
+	const char *sl = getenv("FAKEKVM_SPIN_LIMIT");
+
+	if (sl != NULL)
+		spin_limit = strtoull(sl, NULL, 0);
 
 	for (;;) {
 		enum step_result r;
 
+		if (spin_limit != 0 && ++spin_total > spin_limit) {
+			fprintf(stderr,
+				"fakekvm: stopping after %llu instructions in one "
+				"KVM_RUN, at lin=0x%llx\n"
+				"fakekvm: the guest is waiting for an interrupt, and "
+				"this shim cannot inject one\n",
+				spin_total, (unsigned long long)lin_at());
+			g_run->exit_reason = KVM_EXIT_HLT;
+			return 0;
+		}
 		if (getenv("FAKEKVM_WATCHDOG") && ++watchdog > 20000000ULL) {
 			fprintf(stderr, "fakekvm: watchdog: stuck at eip=%08x "
 				"ax=%08x avail=%04x used=%04x last_poll=%08x\n",

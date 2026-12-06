@@ -228,12 +228,39 @@ long mode, and into the DXE core executing from RAM:
 reset vector -> E9 rel16 -> real mode -> lgdt/lidt -> 66 EA far jump
   -> 32-bit protected mode -> CPUID vendor probe -> address-space sizing
   -> EA into the L=1 code segment at GDT index 7  -> long mode
-  -> DXE core at 0038:00007008 (paging on)
+  -> DXE core -> real C: string formatting, division, bit probes
+  -> timer wait loop at 0xfffcc3b1
 ```
 
-The current frontier is `FF FF 00 00 00 9A ...` at `0038:00007008` -- an `FF`
-group-5 encoding over a ModRM the decoder does not resolve. That is the *next*
-shim gap, and it is inside DXE, not in the VMM.
+**The frontier is no longer a decoder gap.** The last decoded stop was an
+undecoded opcode; what stops the run now is a *wait*, not an instruction the
+shim cannot read:
+
+```
+fffcc3b1: mov -0x8(%rbp),%rdx
+fffcc3b5: mov 0xe7a8(%rip),%rax      # a timer tick counter
+fffcc3bc: cmp %rax,%rdx
+fffcc3bf: jne fffcc3c5
+fffcc3c1: pause
+fffcc3c3: jmp fffcc3b1
+```
+
+That is DXE's timer library spinning until the tick counter changes, and the
+tick counter only changes in an interrupt handler. **The shim cannot inject an
+interrupt**: injection needs an IDT (which the firmware has), an `iret` to
+return through (not decoded) and an IF flag (not modelled). So the run ends with
+an explicit report rather than a hang:
+
+```
+fakekvm: stopping after N instructions in one KVM_RUN, at lin=0xfffcc3bc
+fakekvm: the guest is waiting for an interrupt, and this shim cannot inject one
+```
+
+`FAKEKVM_SPIN_LIMIT=N` changes the budget and `0` disables the check. To get
+past this point the shim needs interrupt delivery -- IDT gate selection, an
+exception/IRQ frame, stack switching, and `iret`. That is the next piece of
+work, and it is a larger one than any single opcode: nothing after it can be
+tested until it exists.
 
 It is worth recording how the earlier wall was misdiagnosed. What looked like
 "the shim's address space is `uint32_t`, so a 64-bit read above 4 GiB comes back
@@ -262,9 +289,11 @@ Deliberate limitations, all of which can only cause a clean stop:
 * **SF and OF are tracked, but parity is not.** `jp`/`jnp` are treated as not
   taken. Nothing in this firmware path tests parity.
 * **Only the flags CF, ZF, SF, OF are set by arithmetic.** No AF, no PF.
-* **No interrupts.** A `hlt` ends the run with `KVM_EXIT_HLT` rather than waiting
-  for a device to wake the CPU, which is why a table printer that waits on timer
-  ticks stops instead of printing.
+* **No interrupts, and no `iret`.** A `hlt` ends the run with `KVM_EXIT_HLT`
+  rather than waiting for a device to wake the CPU. A guest that *polls* a timer
+  counter updated by an interrupt spins until the shim's instruction budget runs
+  out and reports the wait explicitly (see above). This is now the one limit
+  that actually blocks OVMF: it has an IDT and is waiting for a tick.
 * **`rdrand` returns a fixed value with CF set.** The CPUID table does not
   advertise the feature, but OVMF probes the instruction before trusting the bit;
   the alternative was an undecoded instruction, not a better random number.
