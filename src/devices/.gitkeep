@@ -1,0 +1,2 @@
+# devices/ - one file per emulated device (serial.c first, milestone 2).
+# Kept so the Makefile source glob always matches at least one directory.

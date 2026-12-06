@@ -1,0 +1,60 @@
+#!/bin/sh
+#
+# init - the first userspace program the kernel runs.
+#
+# Why this file and not "give me a shell": the kernel does not know what a
+# shell is. When it finishes bringing itself up it executes /init, and if that
+# fails it panics with "No working init found". So the initramfs needs an
+# /init that does three things -- prepare a writable /proc and /sys, print
+# something that proves the whole toolchain got here, and hand the console to
+# a shell.
+#
+# Every step below is a place a minimal initramfs usually breaks:
+#
+#   * /proc must exist before it can be mounted, and mounting it needs /proc
+#     itself to be a directory in the cpio image, not something created here.
+#   * A shell on the console only behaves like a shell if there is a
+#     controlling terminal. /dev/console has to exist and be the thing we
+#     open; setsid + TIOCSCTTY (which busybox does for us when the console is
+#     its stdin) is what makes ^C and job control work.
+#   * If the machine has no /dev/console the shell will still start but reads
+#     will never return, which looks exactly like a hang in the boot path.
+#
+# Set INITRAMFS_PANIC=1 to exit instead of starting a shell. The kernel then
+# panics with "Attempted to kill init", which is how the test proves that the
+# shell really is what is keeping the guest alive.
+echo
+echo "vmmon initramfs: init started (pid 1)"
+echo "vmmon initramfs: this message came from /init, not from the kernel"
+echo
+
+mount -t proc     none /proc 2>/dev/null || echo "vmmon initramfs: could not mount /proc"
+mount -t sysfs    none /sys  2>/dev/null || echo "vmmon initramfs: could not mount /sys"
+mount -t devtmpfs none /dev  2>/dev/null || echo "vmmon initramfs: no devtmpfs, /dev is static"
+
+echo "vmmon initramfs: kernel $(uname -r), $(uname -m)"
+echo "vmmon initramfs: /proc says $(grep -c '^processor' /proc/cpuinfo) cpu(s)"
+echo
+
+# Prove the root filesystem is readable before handing over: an initramfs that
+# cannot list its own root is a broken image, and finding that out now is much
+# easier than finding it out from a shell prompt that does not appear.
+if ls / >/dev/null 2>&1; then
+	echo "vmmon initramfs: root filesystem is readable"
+else
+	echo "vmmon initramfs: WARNING: root filesystem is not readable"
+fi
+
+if [ -n "$INITRAMFS_PANIC" ]; then
+	echo "vmmon initramfs: INITRAMFS_PANIC set, exiting so the kernel panics"
+	exit 1
+fi
+
+echo "vmmon initramfs: starting busybox shell on the console"
+echo "vmmon initramfs: try 'echo hello', 'ls /', 'uname -a', 'cat /proc/version'"
+echo
+
+# exec, so the shell replaces init and owns the console directly: no wrapper
+# process to confuse the kernel's "is init still alive" check, and no extra
+# layer between the keystroke and the line discipline.
+exec /bin/sh
