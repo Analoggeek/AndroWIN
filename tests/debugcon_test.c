@@ -90,13 +90,21 @@ static void test_long_line(void)
 	check(d.len == 0, "the over-long line was flushed at its newline");
 }
 
-/* 0x402 is write-only. A read must not look like a plausible status byte. */
+/*
+ * 0x402 reads back 0xE9.
+ *
+ * Not a status register -- a presence check. OVMF's DebugLib gates every
+ * DEBUG print, and the explanation an ASSERT prints before halting, on
+ * DebugPortIsEnabled(), which returns true only when this port reads 0xE9.
+ * A console that answers 0xFF is silent by construction: the firmware then
+ * fails with no message at all, which is indistinguishable from a hang.
+ */
 static void test_read(void)
 {
 	uint32_t v;
 
 	v = debugcon_ops.pio_in(NULL, NULL, 0x402, 1);
-	check((v & 0xFF) == 0xFF, "reading 0x402 returns 0xFF, not 0");
+	check((v & 0xFF) == 0xE9, "reading 0x402 returns 0xE9, the debug-port marker");
 }
 
 /* A destroy with a partial line pending must flush it: the last thing the

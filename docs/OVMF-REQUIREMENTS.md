@@ -258,24 +258,71 @@ fakekvm: the guest is waiting for an interrupt, and this shim cannot inject one
 
 `FAKEKVM_SPIN_LIMIT=N` changes the budget and `0` disables the check.
 
-**Interrupt delivery is now implemented and is not the blocker.** The shim
-pushes the long-mode frame, selects the gate, and decodes `iretq`; it also
-ticks IRQ0 every 4096 instructions when IF is set. What stops the run is that
-the firmware is *not yet asking for an interrupt*:
+### The silence was the bug: 0x402 reads back 0xE9
 
-* the IDT the guest loaded has `base=0, limit=0` -- no gate is present at all,
-  so there is nowhere to deliver to;
-* `IF` is 0, because the spin loop runs with interrupts disabled;
-* the counter at `0xfffdab64` is never written by any instruction the guest
-  executes.
+`CpuDeadLoop()` (`0xfffcc39e`) is EDK2's deliberate hang --
 
-So this is a genuine wait on state that only initialization would change, and
-it happens *before* DXE installs its IDT. The next step is to find which
-installation step OVMF is waiting on -- the `0xfffdab64` symbol and its
-writer -- rather than to add more decoder coverage.
+```
+fffcc39e: push %rbp
+fffcc3a6: mov  0xfffdab64,%rax     ; Index = 0
+fffcc3b1: mov  -0x8(%rbp),%rdx
+fffcc3b5: mov  0xfffdab64,%rax
+fffcc3bc: cmp  %rax,%rdx
+fffcc3bf: jne  fffcc3c5            ; only a write to that word breaks out
+fffcc3c1: pause
+fffcc3c3: jmp  fffcc3b1
+```
+
+so the firmware had *asserted* and stopped. The trace confirmed it: `DebugAssert`
+(`0xfffce911`) ran once, then `CpuDeadLoop`. The assert was
+
+```
+ASSERT [AmdSev.c] ... ((BOOLEAN)(0==1))
+```
+
+which is the "Should never reach here" tail of `VmgExit()`, so something had
+executed `vmgexit` (`f3 0f 01 d9` at `0xfffd6a84`).
+
+**None of that was the actual defect.** The defect was that the assert printed
+*nothing*, and the reason is OVMF's `DebugPortIsEnabled()`:
+
+```
+fffcdbf7: mov  $0x402,%ecx
+fffcdc04: call fffcdb94        ; -> in (%dx),%al
+fffcdc0a: cmp  $0xe9,%al
+fffcdc0c: sete %al
+```
+
+The firmware only considers the debug console present if **port `0x402` reads
+back `0xE9`**. This VMM answered `0xFF` ("write-only, nothing there"), so every
+DEBUG print and every ASSERT explanation was suppressed, and a firmware that had
+failed with a message looked exactly like a decoder that could not proceed. A
+one-byte read response was hiding a whole boot stage.
+
+With `0xE9` the firmware has something to say. Two more real gaps appeared
+immediately, both in the debug output path itself:
+
+* **`86`/`87` (`xchg r/m, r`)** -- undefined; now decoded as a two-operand swap.
+* **`6C..6F` (string I/O)** -- `rep outsb` is how DebugLib writes a message.
+  Two mistakes here, both worth recording: the instruction must *not* advance
+  EIP while RCX remains (REP repeats the same instruction -- advancing once
+  sent a single byte and skipped the rest of the string), and a bare `outsb`
+  inside a `loop` must not touch RCX (doing so halved the count and printed
+  every other character). F2/F3 is now recorded as a prefix by `g_lm_rep` so
+  the handler can tell the two cases apart.
+
+The output is still cut short at the first `%a` directive of
+`AsciiVSPrint`, so the message truncates at `ASSERT`. That is the next gap, and
+it is in string formatting rather than in the boot path.
+
+Interrupt delivery (`iretq`, IF tracking, IRQ0 injection) remains implemented
+and correct, and remains unused: the IDT the guest has loaded is still
+`base=0, limit=0`, so there is no gate to deliver through. It is not the
+blocker.
 
 `FAKEKVM_WATCH=<address>` reports writes to one guest address, which is what
-found that nothing writes this one.
+established that nothing writes `0xfffdab64` -- that is, that the loop really
+is `CpuDeadLoop` and the run is not merely slow.
 
 It is worth recording how the earlier wall was misdiagnosed. What looked like
 "the shim's address space is `uint32_t`, so a 64-bit read above 4 GiB comes back

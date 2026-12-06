@@ -460,18 +460,55 @@ int kvm_vcpu_set_cpuid(struct kvm_system *sys, struct kvm_vcpu *vcpu,
 	}
 
 	/*
-	 * The one leaf that must change: the physical address width the guest
-	 * is told about has to match the identity map we actually build. A
-	 * kernel told "40 bits of physical addresses" will happily use an
-	 * address our tables do not cover; one told a smaller number stays
-	 * inside it.
+	 * Filter the host's capability set down to what this VMM provides.
+	 *
+	 * KVM_GET_SUPPORTED_CPUID describes the *maximum* this kernel can do,
+	 * not what any particular VM has been given; userspace is expected to
+	 * remove the features it does not intend to support. Passing the set
+	 * through verbatim tells the guest that everything the host can do is
+	 * available, which is a lie the guest then acts on.
 	 */
 	for (i = 0; i < cpuid->nent; i++) {
 		struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
 
-		if (e->function != 0x80000008)
+		/*
+		 * Physical address width. This one has to match the identity
+		 * map we actually build: a kernel told "40 bits" will happily
+		 * use an address our tables do not cover, while one told a
+		 * smaller number stays inside it.
+		 */
+		if (e->function == 0x80000008) {
+			e->eax = (e->eax & 0xffffff00u) | (phys_bits & 0xffu);
 			continue;
-		e->eax = (e->eax & 0xffffff00u) | (phys_bits & 0xffu);
+		}
+
+		/*
+		 * AMD SEV (leaf 8000001F).
+		 *
+		 * This VMM does not implement memory encryption and cannot
+		 * provide an SEV-ES guest, so the guest must not be told it
+		 * can. OVMF's AmdSev.c is the reason this matters: on seeing
+		 * the SEV-ES capability it routes every MMIO access through a
+		 * `vmgexit` (#VC) helper, reaches the end of `VmgExit()`
+		 * where the source says "Should never reach here", and
+		 * asserts:
+		 *
+		 *     ASSERT [AmdSev.c] ... (False)
+		 *     -> CpuDeadLoop()
+		 *
+		 * A firmware that deadloops 40,000 instructions into DXE looks
+		 * exactly like a decoder bug, and cost several sessions of
+		 * reading disassembly to identify. Zero the whole leaf: SEV
+		 * support, the C-bit position, the encryption bit count and
+		 * the SEV-ES/SNP bits all live in it, and none of them apply.
+		 */
+		if (e->function == 0x8000001F) {
+			e->eax = 0;
+			e->ebx = 0;
+			e->ecx = 0;
+			e->edx = 0;
+			continue;
+		}
 	}
 
 	if (kvm_ioctl(vcpu->fd, KVM_SET_CPUID2, cpuid,

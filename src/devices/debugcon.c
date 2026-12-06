@@ -104,9 +104,21 @@ static uint32_t debugcon_dev_pio_in(struct vm *vm, void *dev, uint16_t port,
 	(void)dev;
 	(void)port;
 	(void)width;
-	/* Write-only device. 0xFF reads as "nothing there", not as a status
-	 * bit a driver could poll for readiness. */
-	return 0xFF;
+	/*
+	 * The debug console reads back 0xE9. It is not a status register and
+	 * nothing polls it for readiness -- it is a presence check, and the
+	 * value is the first byte of the `out 0xE9, al` debug-port
+	 * instruction this console stands in for.
+	 *
+	 * Returning 0xFF here is what a "write-only, nothing there" device
+	 * does, and it is why OVMF printed nothing at all. Its DebugLib gates
+	 * every DEBUG output on DebugPortIsEnabled(), which reads this port
+	 * and returns `read == 0xE9`. With 0xFF the check is false, so debug
+	 * output is suppressed *and* an ASSERT prints no explanation before
+	 * halting -- the firmware deadlooped inside DXE having said nothing,
+	 * which looks exactly like a decoding bug and is not one.
+	 */
+	return 0xE9;
 }
 
 static void debugcon_dev_destroy(struct vm *vm, void *dev)

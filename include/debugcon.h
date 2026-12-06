@@ -20,6 +20,12 @@
  * Output is line-buffered and prefixed "uefi-dbg:", distinctly from both
  * "dbgport:" (0xE9) and "serial:" so a log can be read without guessing which
  * channel a line came from.
+ *
+ * The port reads back 0xE9. That is not a status register: DebugLib's
+ * DebugPortIsEnabled() gates every DEBUG print and every ASSERT explanation on
+ * reading this port and getting 0xE9 back. A console that answers anything else
+ * is silent by construction, so a firmware failure arrives with no message --
+ * see the note in devices/debugcon.c.
  */
 
 #define DEBUGCON_BASE 0x402

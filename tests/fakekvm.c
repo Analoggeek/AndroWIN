@@ -662,6 +662,7 @@ static unsigned g_cpuid_nent;
 static void cpuid_execute(void)
 {
 	uint32_t leaf = (uint32_t)cpu.gpr[0];
+
 	uint32_t sub = (uint32_t)cpu.gpr[1];
 	unsigned i;
 
@@ -682,6 +683,7 @@ static void cpuid_execute(void)
 			cpu.gpr[3] = e->ebx;
 			cpu.gpr[1] = e->ecx;
 			cpu.gpr[2] = e->edx;
+
 			return;
 		}
 	}
@@ -1561,6 +1563,15 @@ static int g_lm_trace = -1;
  */
 static struct lm_rex g_lm_rex;
 
+/*
+ * Set when the instruction about to execute carried an F2/F3 REP prefix.
+ *
+ * The string I/O family needs it: a plain `outsb` inside a `loop` must leave
+ * RCX alone, while `rep outsb` must consume it. Decrementing unconditionally
+ * halved the count and printed every other character.
+ */
+static int g_lm_rep;
+
 static uint64_t lm_load(int is_reg, int reg, uint64_t addr, int bytes)
 {
 	if (!is_reg)
@@ -1778,6 +1789,13 @@ static enum step_result lm_step(void)
 	uint8_t op;
 	int n;
 
+	/*
+	 * Clear the REP flag before the prefix loop that sets it, not after:
+	 * clearing it once the loop has run wipes the very thing being
+	 * recorded, and the string moves then behave as if unprefixed.
+	 */
+	g_lm_rep = 0;
+
 	/* Prefixes, then REX. Both can repeat and the last one wins, which is
 	 * how compilers emit `66 48 8b ...` and how they pad out of a loop. */
 	for (;;) {
@@ -1785,7 +1803,13 @@ static enum step_result lm_step(void)
 
 		if (b == 0x66) { lm_opsize16 = 1; advance(1); continue; }
 		if (b == 0x67) { advance(1); continue; }  /* addr-size: not used */
-		if (b == 0xF2 || b == 0xF3) { advance(1); continue; }
+		/*
+		 * F2/F3 -- REPNE/REPE. Record it: the only instruction here
+		 * that distinguishes the two is the string family, where a
+		 * plain `outsb` inside a `loop` must leave RCX alone while a
+		 * `rep outsb` must consume it.
+		 */
+		if (b == 0xF2 || b == 0xF3) { g_lm_rep = 1; advance(1); continue; }
 		if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 ||
 		    b == 0x64 || b == 0x65) { advance(1); continue; }
 		if (b == 0xF0) { advance(1); continue; }
@@ -1818,11 +1842,14 @@ static enum step_result lm_step(void)
 		g_lm_trace = (t != NULL) ? atoi(t) : 0;
 	}
 	if (g_lm_trace)
-		fprintf(stderr, "TRACE pc=%llx op=%02x n=%d rsp=%llx rbp=%llx rbx=%llx\n",
+		fprintf(stderr, "TRACE pc=%llx op=%02x n=%d rsp=%llx rbp=%llx "
+			"rbx=%llx rcx=%llx rdx=%llx w=%d\n",
 			(unsigned long long)pc, op, n,
 			(unsigned long long)LM_R(R_SP),
 			(unsigned long long)LM_R(R_BP),
-			(unsigned long long)LM_R(3));
+			(unsigned long long)LM_R(3),
+			(unsigned long long)LM_R(1),
+			(unsigned long long)LM_R(2), rex.w);
 
 	switch (op) {
 	case 0x90: case 0xFC: case 0xFD: case 0xF8:
@@ -2217,6 +2244,121 @@ static enum step_result lm_step(void)
 				lm_store(is_reg, (host_byte(pc + 1) & 7) | (rex.b << 3),
 					 addr, bytes, r);
 		}
+		advance(1 + len);
+		lm_opsize16 = 0;
+		return STEP_CONTINUE;
+	}
+
+	/*
+	 * 6C..6F -- string I/O: insb/insw/outsb/outsw.
+	 *
+	 * OVMF's DebugLib falls back to writing its message one byte at a time
+	 * with `outsb` when it decides the port is a plain `out 0xE9` style
+	 * console. The whole loop is `lodsb; out dx, al; loop`, so this has to
+	 * move RSI/RDI as well as perform the port access -- advancing only
+	 * the port would re-send the same byte forever.
+	 *
+	 * In long mode the source/destination index is the 64-bit register,
+	 * and the address-size prefix (0x67) is what selects ESI/EDI. That
+	 * prefix is consumed above without being recorded, so this uses the
+	 * 64-bit form, which is the one the firmware emits.
+	 */
+	case 0x6C: case 0x6D: case 0x6E: case 0x6F: {
+		int bytes = (op & 1) ? 2 : 1;
+		int is_out = (op >= 0x6E);
+		int step = (bytes == 2) ? 2 : 1;
+		uint16_t port = (uint16_t)(LM_R(2) & 0xFFFF);
+		int count = 0;
+
+		/*
+		 * With a REP prefix this repeats ECX times. The prefix is
+		 * consumed above and not recorded, so the loop runs while ECX
+		 * is non-zero: a bare instruction has whatever ECX the caller
+		 * left, which for a non-REP use is not the count. Guard with
+		 * both ECX and a hard bound so a wrapped count cannot hang the
+		 * run.
+		 */
+		/*
+		 * A REP prefix consumes RCX; a bare instruction does not touch
+		 * it. The firmware writes characters with `outsb` inside a
+		 * `loop`, so decrementing RCX here without a REP present
+		 * halved the count and printed every other byte.
+		 */
+		count = g_lm_rep ? (int)(LM_R(R_CX) & 0xFFFFFFFFull) : 1;
+		if (count <= 0)
+			return STEP_CONTINUE;
+		if (count > 0x10000)
+			count = 0x10000;
+		(void)count;
+
+		/*
+		 * One byte per KVM_RUN exit, the way `out dx, al` already
+		 * works: the source byte is loaded into AL and the exit is
+		 * raised, so the port write goes to the VMM exactly as a
+		 * single-byte `out` would. The index register and the repeat
+		 * count are advanced *before* the exit so that resuming the
+		 * instruction after the exit continues at the next byte
+		 * instead of sending this one again.
+		 */
+		if (!is_out) {
+			/*
+			 * insb/insw need a port read, which this decoder has
+			 * no path for that also writes memory. Nothing in this
+			 * firmware path uses it; refusing is better than
+			 * writing zeroes and calling it input.
+			 */
+			return STEP_INVALID;
+		}
+		{
+			uint32_t v = (bytes == 2)
+				? (uint32_t)lm_rd(LM_R(R_SI), 2)
+				: (uint32_t)host_byte(LM_R(R_SI));
+
+			LM_R(R_SI) += (uint64_t)step;
+			/*
+			 * REP repeats the instruction, so the guest must resume
+			 * at the same EIP until the count runs out. Advancing
+			 * unconditionally sent one byte and then jumped past
+			 * the rest of the string -- which is why a debug
+			 * message arrived as a single character.
+			 */
+			if (g_lm_rep)
+				LM_R(R_CX) = LM_R(R_CX) - 1;
+			if (lm_opsize16) {
+					}
+			LM_R(0) = (LM_R(0) & ~0xFFull) | (v & 0xFF);
+			if (bytes == 2)
+				LM_R(0) = (LM_R(0) & ~0xFFFFull) | (v & 0xFFFF);
+			g_io_width = bytes;
+			g_io_port = port;
+			if (!g_lm_rep || LM_R(R_CX) == 0)
+				advance(1);
+			lm_io_is_64bit = 1;
+			g_io_in_target = R_AX;
+			return STEP_IO_OUT;
+		}
+	}
+
+	/*
+	 * 86/87 -- xchg r/m, r.
+	 *
+	 * Both operands are read and both are written, which is why this
+	 * cannot ride on the mov handler. Compiled C uses it to swap two
+	 * locals, and OVMF's DebugLib reaches it while picking its output
+	 * device.
+	 */
+	case 0x86: case 0x87: {
+		int bytes = (op == 0x86) ? 1 : n;
+		int reg, is_reg, len;
+		uint64_t addr, a, b;
+		int rm = (host_byte(pc + 1) & 7) | (rex.b << 3);
+
+		if (lm_modrm(pc + 1, &rex, &reg, &is_reg, &addr, &len, 0) < 0)
+			return STEP_INVALID;
+		a = lm_load(is_reg, rm, addr, bytes);
+		b = lm_load(1, reg, 0, bytes);
+		lm_store(is_reg, rm, addr, bytes, b);
+		lm_store(1, reg, 0, bytes, a);
 		advance(1 + len);
 		lm_opsize16 = 0;
 		return STEP_CONTINUE;

@@ -1225,12 +1225,12 @@ if have_runner && [ -f "$DEBUGCON_GUEST" ]; then
 	else
 		bad "[$label] M12 debugcon payload HLTed (exit $rc)"
 	fi
-	# The verdict is on stdout (COM1), proving the write-only port returned
-	# 0xFF rather than some other device's answer.
+	# The verdict is on stdout (COM1), proving the port returned the 0xE9
+	# presence marker rather than some other device's answer.
 	if [ "$out" = "OK" ]; then
-		pass "[$label] M12 0x402 read back as 0xFF (write-only)"
+		pass "[$label] M12 0x402 read back as 0xE9 (debug console)"
 	else
-		bad "[$label] M12 0x402 read back as 0xFF (got: $out)"
+		bad "[$label] M12 0x402 read back as 0xE9 (got: $out)"
 	fi
 
 	trace=$(run_guest "$DEBUGCON_GUEST" -vv 2>&1 >/dev/null)

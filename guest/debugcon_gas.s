@@ -129,13 +129,14 @@ _start:
         movb    $10, %al
         outb    %al, %dx
 
-/* ---- read the write-only port back. 0x402 has no read side, so the VMM must
- * answer 0xFF. Compare rather than print the byte: computing hex needs a shift,
- * which is another opcode tests/fakekvm.c does not model, and the answer is a
- * yes/no anyway. Either branch emits its verdict on COM1. */
+/* ---- read the port back. 0x402 is the debug console, and it reads 0xE9: that
+ * byte is the presence marker OVMF's DebugLib checks before it will print
+ * anything at all. Compare rather than print the byte: computing hex needs a
+ * shift, which is another opcode tests/fakekvm.c does not model, and the answer
+ * is a yes/no anyway. Either branch emits its verdict on COM1. */
         movw    $DEBUGCON, %dx
         inb     %dx, %al
-        cmpb    $0xFF, %al
+        cmpb    $0xE9, %al
         jz      1f
         movw    $COM1, %dx
         movb    $'N', %al
