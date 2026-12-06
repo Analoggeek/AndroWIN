@@ -506,9 +506,68 @@ shim keeps CF/ZF/SF/OF/IF in separate fields and had no packer, so
 `SevEsIsEnabled`'s `pushfq; pop rax; shr $9,ax; and $1,eax` had no correct
 answer to give.
 
-`guest/lm_gas.s` now exercises all three encodings and prints
-`long-mode immediates ok` before its greeting, so the M4 test catches a
-regression here instead of leaving it to a firmware run to notice.
+Two more the same shape, from the I/O side:
+
+```
+66 ED                          in ax, dx                     2 bytes, not 5
+```
+
+Declaring the word forms of `in`/`out` as four bytes asks the host for a
+32-bit port read that a 16-bit register pair cannot satisfy, so the access is
+reported unhandled and the register lands zero-extended from a two-byte
+answer. OVMF read a PCI device ID as 0.
+
+And one that is not about widths but about where a repeated string op
+resumes. `F3 6E` (`rep outsb`) is executed one byte at a time through the
+I/O-exit path, and EIP is already past the `F3` because the prefix loop
+consumed it. The resume therefore re-decodes a *bare* `outsb`, which advances
+past the instruction instead of repeating it. A debug line arrives as its
+first two bytes (`\r` and the first character) and stops. The prefix length
+is now recorded so a completed repeat steps over `F3 6E` rather than the
+opcode alone. Resuming *within* a repeat still lands on the opcode rather
+than the prefix, which is the remaining piece -- and it cannot be seen today
+because the length that reaches this loop is bogus (below).
+
+`guest/lm_gas.s` exercises the immediate encodings and a `66 ED` whose upper
+half of EAX must survive, and prints `long-mode immediates ok` before its
+greeting, so the M4 test catches a regression instead of leaving it to a
+firmware run to notice. Reverting either fix makes it print `BROKEN`.
+
+### The one still open
+
+`AsciiVSPrint` (at `0xfffcde4a`) returns a negative length here, and that
+length is what the debug writer hands to `rep outsb` as its count. The
+consequence is visible: the debug console receives `\r` and the first
+character of the message and nothing else.
+
+The evidence is specific and worth writing down so it is not re-derived.
+`0xfffce8d3` is the epilogue; at that point `rax` is
+`0xffffffffff7e1468`, and the value is produced earlier by
+
+```
+fffce861: mov -0x78(%rbp),%rax
+fffce865: mov -0xa8(%rbp),%rdi
+fffce86c: sub %rdi,%rax
+```
+
+`-0xa8` holds the output buffer (`0x81eba0`, correct). `-0x78` holds **8**,
+not a pointer. It is written by `0xfffce850` (`mov %rdi,-0x78(%rbp)`) with
+`rdi` = 8, and `rdi` there came from `0xfffce807` (`mov %rax,%rdi`), the
+return value of the byte writer at `0xfffcc417`. That writer returns the
+advanced *pointer* -- unless it took the early exit at `0xfffcc427`
+(`cmp %rdx,%rdi` / `jge`), in which case it returns whatever `rax` held on
+entry, which is a count.
+
+So the shape of the bug is: some path reaches the epilogue with a count in a
+slot the epilogue expects to hold a pointer. Locating *which* path needs the
+format-string field walker followed instruction by instruction, and
+`AsciiVSPrint` is a large function with several entry paths into the same
+tail. This is recorded rather than guessed at -- the fixes above are
+verified, this one is not diagnosed.
+
+Until it is, the firmware's `ASSERT` text is formatted correctly in memory
+(`\r\nASSERT_RETURN_ERROR (Status = ` was read out of the buffer at
+`rbp-0x210`) but only its first two bytes reach port `0x402`.
 
 The AHCI disk does not change any of this. OVMF's own AHCI driver
 (`MdeModulePkg/Bus/Ata/AtaAtapiPassThru`) is reached only after the boot manager

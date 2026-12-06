@@ -1365,6 +1365,20 @@ static int g_prefix16;  /* a 66 prefix is pending for the next instruction */
  */
 
 static int lm_opsize16;      /* 0x66 in 64-bit mode: 16-bit operands */
+/*
+ * Number of REP-prefix bytes consumed before the opcode. The prefix loop
+ * advances EIP past F2/F3, so `pc` is the opcode and the whole instruction
+ * starts `g_lm_rep_len` bytes earlier. When a repeated string op finishes
+ * it has to step over the prefix as well as the opcode; advancing one byte
+ * would leave EIP on the opcode and re-run it with no REP at all.
+ *
+ * A repeated string op that still has count left must also resume in front
+ * of the prefix rather than on the opcode, or the next decode sees a bare
+ * instruction. That case is not handled yet -- see the note in
+ * docs/OVMF-REQUIREMENTS.md -- because a bogus REP count is what the debug
+ * path currently reaches it with.
+ */
+static int g_lm_rep_len;
 
 static uint64_t lm_rd(uint64_t addr, int bytes)
 {
@@ -1817,6 +1831,7 @@ static enum step_result lm_step(void)
 	 * recorded, and the string moves then behave as if unprefixed.
 	 */
 	g_lm_rep = 0;
+	g_lm_rep_len = 0;
 
 	/* Prefixes, then REX. Both can repeat and the last one wins, which is
 	 * how compilers emit `66 48 8b ...` and how they pad out of a loop. */
@@ -1831,7 +1846,12 @@ static enum step_result lm_step(void)
 		 * plain `outsb` inside a `loop` must leave RCX alone while a
 		 * `rep outsb` must consume it.
 		 */
-		if (b == 0xF2 || b == 0xF3) { g_lm_rep = 1; advance(1); continue; }
+		if (b == 0xF2 || b == 0xF3) {
+			g_lm_rep = 1;
+			g_lm_rep_len += 1;
+			advance(1);
+			continue;
+		}
 		if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 ||
 		    b == 0x64 || b == 0x65) { advance(1); continue; }
 		if (b == 0xF0) { advance(1); continue; }
@@ -2354,10 +2374,28 @@ static enum step_result lm_step(void)
 		 * halved the count and printed every other byte.
 		 */
 		count = g_lm_rep ? (int)(LM_R(R_CX) & 0xFFFFFFFFull) : 1;
-		if (count <= 0)
+		/*
+		 * RCX is unsigned in the ISA, so a "negative" low half is a
+		 * large count, not a reason to stop. Returning here without
+		 * advancing EIP left the instruction to be re-executed
+		 * forever on a count it would never reach.
+		 */
+		if (g_lm_rep && LM_R(R_CX) == 0) {
+			advance(1 + g_lm_rep_len);
 			return STEP_CONTINUE;
-		if (count > 0x10000)
+		}
+		/*
+		 * A REP count that does not fit a sane string is not a string;
+		 * it is a length the caller computed wrong. Clamping the
+		 * *count* alone is not enough, because the source index keeps
+		 * walking and would read past the buffer into whatever
+		 * follows. Stopping the repeat at the clamp is what keeps a
+		 * bad length from turning into a read of unmapped memory.
+		 */
+		if (count > 0x10000) {
+			LM_R(R_CX) = 0x10000;
 			count = 0x10000;
+		}
 		(void)count;
 
 		/*
@@ -3102,8 +3140,23 @@ static enum step_result lm_step(void)
 		}
 		return STEP_IO_OUT;
 
+	/*
+	 * `in`/`out` with an immediate-sized port. The operand width is
+	 * AL, AX or EAX depending on the 66 prefix, and DX (not an imm8)
+	 * supplies the port number.
+	 *
+	 * Hardcoding 4 for the word forms made `66 ed` -- `in ax, dx`,
+	 * a two-byte instruction -- request a four-byte port read, which
+	 * the VMM cannot satisfy for a 16-bit register pair and reports as
+	 * unhandled. The register landed zero-extended from a 2-byte
+	 * answer, so the firmware read a device ID as 0 and everything
+	 * downstream of that comparison took the wrong branch.
+	 */
 	case 0xEC: case 0xED: case 0xEE: case 0xEF:
-		g_io_width = (op == 0xEC || op == 0xEE) ? 1 : 4;
+		if (op == 0xEC || op == 0xEE)
+			g_io_width = 1;
+		else
+			g_io_width = lm_opsize16 ? 2 : 4;
 		g_io_port = (uint16_t)(LM_R(R_DX) & 0xFFFF);
 		advance(1);
 		lm_io_is_64bit = 1;
@@ -4818,20 +4871,20 @@ shared:
 
 	case 0xEE: /* out dx, al */
 	case 0xEF: /* out dx, eax */
-		g_io_width = (op == 0xEF) ? 4 : 1;
+		g_io_width = (op == 0xEF) ? (g_opsize16 ? 2 : 4) : 1;
 		advance(1);
 		return STEP_IO_OUT;
 
 	case 0xE6: /* out imm8, al */
 	case 0xE7: /* out imm8, eax */
-		g_io_width = (op == 0xE7) ? 4 : 1;
+		g_io_width = (op == 0xE7) ? (g_opsize16 ? 2 : 4) : 1;
 		cpu.gpr[R_DX] = mem_rd((uint32_t)(at() + 1));
 		advance(2);
 		return STEP_IO_OUT;
 
 	case 0xE4: /* in al, imm8 */
 	case 0xE5: /* in eax, imm8 */
-		g_io_width = (op == 0xE5) ? 4 : 1;
+		g_io_width = (op == 0xE5) ? (g_opsize16 ? 2 : 4) : 1;
 		g_io_in_target = R_AX;
 		cpu.gpr[R_DX] = mem_rd((uint32_t)(at() + 1));
 		advance(2);
@@ -4839,7 +4892,7 @@ shared:
 
 	case 0xEC: /* in al, dx */
 	case 0xED: /* in eax, dx */
-		g_io_width = (op == 0xED) ? 4 : 1;
+		g_io_width = (op == 0xED) ? (g_opsize16 ? 2 : 4) : 1;
 		g_io_in_target = R_AX;
 		advance(1);
 		return STEP_IO_IN;

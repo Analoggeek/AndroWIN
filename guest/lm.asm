@@ -99,6 +99,19 @@ lm64:
     db 0x81, 0x7D, 0xF8                 ; cmpl imm32, -8(%rbp)
     dd 0x0000ABCD
     jne .bad_imm
+    ; `66 ED` is `in ax, dx`, a two-byte instruction. Sizing the operand
+    ; from the opcode instead of the 66 prefix asks the host for four
+    ; bytes and clobbers the upper half of EAX.
+    mov eax, 0xDEADBEEF
+    mov dx, 0x3FD                       ; COM1 line status
+    db 0x66, 0xED
+    test al, al
+    jz .bad_imm
+    cmp eax, 0xDEAD0000
+    jb .bad_imm
+    shr eax, 16
+    cmp eax, 0xDEAD
+    jne .bad_imm
     pop rax
     mov esi, imm_ok
     jmp .say

@@ -100,6 +100,26 @@ lm64:
         /* the unprefixed form must still take four bytes of immediate,
          * so 0x0000ABCD is what the 32-bit compare sees here */
         .byte   0x81, 0x7D, 0xF8, 0xCD, 0xAB, 0x00, 0x00
+        jne     bad_imm
+        /*
+         * `66 ED` is `in ax, dx` -- a two-byte instruction. A decoder that
+         * takes the operand width from the opcode instead of the 66 prefix
+         * asks the host for four bytes, which a 16-bit register pair
+         * cannot satisfy, and the exit is reported unhandled. Read COM1's
+         * LSR: THRE is set on an idle transmitter, so AL must be non-zero.
+         */
+        movl    $0xDEADBEEF, %eax
+        movw    $0x3FD, %dx
+        .byte   0x66, 0xED              /* in ax, dx */
+        testb   %al, %al
+        jz      bad_imm
+        /* a word IN writes AX and must leave the upper half of EAX
+         * untouched; a four-byte IN would overwrite all of it */
+        cmpl    $0xDEAD0000, %eax
+        jb      bad_imm
+        shrl    $16, %eax
+        cmpl    $0xDEAD, %eax
+        jne     bad_imm
         popq    %rax
         movl    $0x7C00 + (imm_ok - _start), %esi
         jmp     say
